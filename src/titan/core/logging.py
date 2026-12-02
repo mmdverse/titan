@@ -17,6 +17,10 @@ def redact_sensitive(_: Any, __: str, event_dict: MutableMapping[str, Any]) -> M
 
 def configure_logging(level: str = "INFO", *, json_output: bool = False) -> None:
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=getattr(logging, level))
+    # HTTPX logs full request URLs. Telegram places the bot token in the URL path,
+    # so keep its request logs at WARNING to avoid credential leakage.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     renderer = structlog.processors.JSONRenderer() if json_output else structlog.dev.ConsoleRenderer()
     structlog.configure(
         processors=[

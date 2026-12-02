@@ -24,14 +24,17 @@ services:
       timeout: 3s
       retries: 20
 
+  # Optional local-only web/API profile. Telegram-only deployments do not start it.
   api:
+    profiles: ["web"]
     build: .
     env_file: .env
     environment:
+      TITAN_API_HOST: 0.0.0.0
       TITAN_DATABASE_URL: postgresql+asyncpg://titan:${POSTGRES_PASSWORD:-titan-local-only}@postgres:5432/titan
       TITAN_REDIS_URL: redis://redis:6379/0
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy

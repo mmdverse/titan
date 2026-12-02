@@ -471,6 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("scheduled-floor-evaluation", help="Run one rotating evaluation batch")
     sub.add_parser("retention", help="Apply configured market-data retention")
     sub.add_parser("worker", help="Run the scheduled worker")
+    sub.add_parser("bot", help="Run only the Telegram control plane (long polling)")
     return parser
 
 
@@ -592,6 +593,20 @@ def main() -> None:
         from titan.workers.runner import main as worker_main
 
         worker_main()
+        return
+    elif args.command == "bot":
+        from titan.modules.notifications.bot import TelegramCommandBot
+
+        async def run_bot() -> None:
+            database = Database(settings)
+            locks = JobLockManager(database)
+            try:
+                async with ToobitPublicClient(settings) as client:
+                    await TelegramCommandBot(settings, database, client, locks).run()
+            finally:
+                await database.dispose()
+
+        asyncio.run(run_bot())
         return
     else:
         raise ValueError(f"unsupported command: {args.command}")

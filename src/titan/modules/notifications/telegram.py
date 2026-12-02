@@ -20,6 +20,14 @@ from titan.db.models import (
 CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES")
 
 
+def _safe_error(exc: Exception, token: str) -> str:
+    """Avoid persisting the Telegram bot token embedded in HTTPX request URLs."""
+    text = str(exc)
+    if token:
+        text = text.replace(token, "[REDACTED]")
+    return text[:1000]
+
+
 async def get_notification_settings(
     session: AsyncSession, settings: Settings
 ) -> dict[str, NotificationSetting]:
@@ -118,9 +126,10 @@ async def _deliver(
                 delivery.error = None
                 results.append({"chat_id": chat_id, "status": "SENT"})
             except Exception as exc:
+                error = _safe_error(exc, settings.telegram_bot_token)
                 delivery.status = "FAILED"
-                delivery.error = str(exc)[:1000]
-                results.append({"chat_id": chat_id, "status": "FAILED", "error": str(exc)})
+                delivery.error = error
+                results.append({"chat_id": chat_id, "status": "FAILED", "error": error})
     await session.flush()
     return {"status": "PROCESSED", "deliveries": results}
 

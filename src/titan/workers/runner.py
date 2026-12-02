@@ -160,6 +160,13 @@ class TitanWorker:
     async def run(self) -> None:
         self.configure()
         self.scheduler.start()
+        if self.settings.telegram_enabled and self.settings.telegram_polling_enabled:
+            from titan.modules.notifications.bot import TelegramCommandBot
+
+            self._start_background(
+                TelegramCommandBot(self.settings, self.database, self.client, self.locks).run()
+            )
+            self.log.info("telegram_control_plane_enabled", mode="long-polling")
         self._start_background(self._bootstrap())
         self.log.info("worker_started", jobs=[job.id for job in self.scheduler.get_jobs()])
         stop = asyncio.Event()

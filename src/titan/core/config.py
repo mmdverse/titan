@@ -69,11 +69,14 @@ class Settings(BaseSettings):
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_chat_ids: list[int] = []
+    telegram_admin_chat_ids: list[int] = []
+    telegram_polling_enabled: bool = True
+    telegram_poll_timeout_seconds: int = Field(default=30, ge=5, le=60)
 
     # Safety invariant: this build has no order-routing implementation.
     trading_enabled: bool = False
 
-    @field_validator("telegram_chat_ids", mode="before")
+    @field_validator("telegram_chat_ids", "telegram_admin_chat_ids", mode="before")
     @classmethod
     def parse_chat_ids(cls, value: object) -> list[int]:
         if value is None or value == "":
@@ -87,7 +90,7 @@ class Settings(BaseSettings):
             return [int(item.strip()) for item in stripped.split(",") if item.strip()]
         if isinstance(value, (list, tuple)):
             return [int(item) for item in value]
-        raise TypeError("telegram_chat_ids must be a list or comma-separated string")
+        raise TypeError("Telegram chat ids must be a list or comma-separated string")
 
     @field_validator("log_level")
     @classmethod
@@ -108,6 +111,8 @@ class Settings(BaseSettings):
                 raise ValueError("production requires PostgreSQL")
         if self.telegram_enabled and (not self.telegram_bot_token or not self.telegram_chat_ids):
             raise ValueError("enabled Telegram delivery requires a bot token and at least one chat id")
+        if self.telegram_polling_enabled and self.telegram_enabled and not self.telegram_bot_token:
+            raise ValueError("Telegram polling requires a bot token")
         return self
 
     @property
