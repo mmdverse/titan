@@ -522,6 +522,8 @@ class TelegramCommandBot:
         async with self.database.session() as session:
             rows = await get_notification_settings(session, self.settings)
             rows[category].enabled = enabled
+            if enabled and not rows[category].chat_ids:
+                rows[category].chat_ids = list(self.settings.telegram_chat_ids)
         return f"اعلان {category} {'روشن' if enabled else 'خاموش'} شد."
 
     async def _scan_and_report(self, chat_id: int, target: str) -> None:

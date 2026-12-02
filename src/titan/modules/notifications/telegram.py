@@ -149,7 +149,7 @@ async def notify_signal(
         message_type="SIGNAL",
         text=_signal_text(signal, symbol),
         payload={"signal_id": signal.id, "symbol": symbol, "direction": signal.direction},
-        chat_ids=list(category.chat_ids) if category is not None else None,
+        chat_ids=(list(category.chat_ids or settings.telegram_chat_ids) if category is not None else None),
     )
 
 
@@ -208,7 +208,7 @@ async def notify_floor_alert(session: AsyncSession, settings: Settings, alert_id
             "stage": row.stage,
             "score": float(row.score),
         },
-        chat_ids=list(category.chat_ids),
+        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         row.notified_at = datetime.now(tz=UTC)
@@ -242,7 +242,7 @@ async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: 
         message_type="MARKET_ANOMALY",
         text=text,
         payload={"anomaly_id": row.id, "symbol": contract.symbol, "type": row.anomaly_type},
-        chat_ids=list(category.chat_ids),
+        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         row.notified_at = datetime.now(tz=UTC)
@@ -291,7 +291,7 @@ async def notify_market_condition(
             "type": row.condition_type,
             "score": float(row.score),
         },
-        chat_ids=list(category.chat_ids),
+        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         row.notified_at = datetime.now(tz=UTC)
@@ -338,7 +338,7 @@ async def notify_short_term_signal(
             "setup": row.setup,
             "score": float(row.score),
         },
-        chat_ids=list(category.chat_ids),
+        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         row.notified_at = datetime.now(tz=UTC)
@@ -352,6 +352,57 @@ async def dispatch_short_term_signals(
     return [await notify_short_term_signal(session, settings, signal_id) for signal_id in signal_ids]
 
 
+async def notify_short_term_transition(
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    signal_id: str,
+    previous_status: str,
+    status: str,
+) -> dict[str, Any]:
+    if status not in {"ACTIVE", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED"}:
+        return {"status": "IGNORED", "reason": "non-notifiable lifecycle transition"}
+    row = await session.get(ShortTermSignal, signal_id)
+    if row is None:
+        return {"status": "NOT_FOUND"}
+    contract = await session.get(Contract, row.contract_id)
+    if contract is None:
+        return {"status": "NOT_FOUND"}
+    category = await session.scalar(
+        select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
+    )
+    if category is not None and not category.enabled:
+        return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
+    labels = {
+        "ACTIVE": "ورود به محدوده ورود",
+        "TP1_HIT": "هدف اول برخورد کرد",
+        "TP2_HIT": "هدف دوم برخورد کرد",
+        "TP3_HIT": "هدف سوم برخورد کرد؛ سناریو کامل شد",
+        "STOPPED": "حد ضرر برخورد کرد",
+    }
+    text = (
+        f"TITAN بروزرسانی سیگنال {contract.symbol} [{row.timeframe}]\n"
+        f"{row.direction} · {row.setup}\n"
+        f"وضعیت: {labels[status]} ({previous_status} → {status})\n"
+        f"Entry: {row.entry_low} - {row.entry_high}\n"
+        f"SL: {row.stop_loss} · TP1: {row.tp1} · TP2: {row.tp2 or '-'} · TP3: {row.tp3 or '-'}"
+    )
+    return await _deliver(
+        session,
+        settings,
+        dedupe_key=f"short-term-event:{row.id}:{status}",
+        message_type="SHORT_TERM_OUTCOME",
+        text=text,
+        payload={
+            "signal_id": row.id,
+            "symbol": contract.symbol,
+            "previous_status": previous_status,
+            "status": status,
+        },
+        chat_ids=list(category.chat_ids or settings.telegram_chat_ids) if category is not None else None,
+    )
+
+
 async def notify_trade_event(
     session: AsyncSession,
     settings: Settings,
@@ -361,7 +412,12 @@ async def notify_trade_event(
     event_type: str,
     details: dict[str, Any],
 ) -> dict[str, Any]:
-    text = f"TITAN paper {event_type} {symbol}\n" + "\n".join(
+    category = await session.scalar(
+        select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
+    )
+    if category is not None and not category.enabled:
+        return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
+    text = f"TITAN نتیجه معامله آزمایشی · {event_type} · {symbol}\n" + "\n".join(
         f"{key}: {value}" for key, value in details.items()
     )
     return await _deliver(
@@ -371,6 +427,7 @@ async def notify_trade_event(
         message_type="PAPER_TRADE",
         text=text,
         payload={"trade_id": trade_id, "symbol": symbol, "event_type": event_type, **details},
+        chat_ids=list(category.chat_ids or settings.telegram_chat_ids) if category is not None else None,
     )
 
 
@@ -398,6 +455,7 @@ __all__ = [
     "notify_floor_alert",
     "notify_market_condition",
     "notify_short_term_signal",
+    "notify_short_term_transition",
     "notify_signal",
     "notify_trade_event",
 ]

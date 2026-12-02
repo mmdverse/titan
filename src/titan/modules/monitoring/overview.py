@@ -7,7 +7,7 @@ from decimal import Decimal
 from statistics import median
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.db.models import Contract, MarketCondition, MarketOverviewSnapshot, MarketTicker
@@ -27,7 +27,7 @@ def _latest_ticker_query():
     latest = (
         select(
             MarketTicker.contract_id.label("contract_id"),
-            MarketTicker.observed_at.label("observed_at"),
+            func.max(MarketTicker.observed_at).label("observed_at"),
         )
         .group_by(MarketTicker.contract_id)
         .subquery()

@@ -171,10 +171,37 @@ async def run_strategy_signals(database: Database, settings: Settings) -> dict[s
 
 
 async def run_paper_trading(database: Database, settings: Settings) -> dict[str, Any]:
+    from titan.modules.notifications.telegram import notify_trade_event
     from titan.modules.paper.engine import get_or_create_account, run_paper_cycle
     from titan.modules.risk.manager import capture_risk_snapshot
 
     result = await run_paper_cycle(database, settings)
+    outcome_events = result.pop("outcome_events", [])
+    notifications: list[dict[str, Any]] = []
+    if outcome_events:
+        async with database.session() as session:
+            for event in outcome_events:
+                event_type = str(event.get("event_type", ""))
+                if event_type not in {"TP1", "TP2", "TP3", "STOP_LOSS"}:
+                    continue
+                notifications.append(
+                    await notify_trade_event(
+                        session,
+                        settings,
+                        trade_id=int(event["trade_id"]),
+                        symbol=str(event["symbol"]),
+                        event_type=event_type,
+                        details={
+                            key: value
+                            for key, value in event.items()
+                            if key not in {"trade_id", "signal_id", "symbol", "event_type"}
+                        },
+                    )
+                )
+    result["outcome_notifications"] = {
+        "attempted": len(notifications),
+        "sent": sum(1 for item in notifications if item.get("status") == "PROCESSED"),
+    }
     async with database.session() as session:
         account = await get_or_create_account(session, settings)
         result["risk"] = await capture_risk_snapshot(session, account)
@@ -473,13 +500,33 @@ async def run_short_term_signals(
     )
 
     lifecycle = await update_short_term_lifecycle(database)
+    lifecycle_notifications: list[dict[str, Any]] = []
+    transitions = lifecycle.get("transitions", [])
+    if transitions:
+        from titan.modules.notifications.telegram import notify_short_term_transition
+
+        async with database.session() as session:
+            for transition in transitions:
+                lifecycle_notifications.append(
+                    await notify_short_term_transition(
+                        session,
+                        settings,
+                        signal_id=transition["signal_id"],
+                        previous_status=transition["previous_status"],
+                        status=transition["status"],
+                    )
+                )
     result = await scan_short_term_market(database, settings, timeframes=timeframes)
     notifications: list[Any] = []
     if result.get("signal_ids"):
         async with database.session() as session:
             notifications = await dispatch_short_term_signals(session, settings, list(result["signal_ids"]))
     summary = {key: value for key, value in result.items() if key not in {"reports", "signal_ids"}}
-    summary["lifecycle"] = lifecycle
+    summary["lifecycle"] = {key: value for key, value in lifecycle.items() if key != "transitions"}
+    summary["lifecycle"]["notifications"] = {
+        "attempted": len(lifecycle_notifications),
+        "sent": sum(1 for item in lifecycle_notifications if item.get("status") == "PROCESSED"),
+    }
     summary["notifications"] = {
         "attempted": len(notifications),
         "statuses": {

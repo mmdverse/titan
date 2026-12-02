@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.core.config import Settings
@@ -98,7 +98,7 @@ async def _latest_tickers(session: AsyncSession) -> dict[int, MarketTicker]:
     latest = (
         select(
             MarketTicker.contract_id.label("contract_id"),
-            MarketTicker.observed_at.label("observed_at"),
+            func.max(MarketTicker.observed_at).label("observed_at"),
         )
         .group_by(MarketTicker.contract_id)
         .subquery()
@@ -399,7 +399,8 @@ async def update_short_term_lifecycle(
     not reveal the intrabar ordering.
     """
     now = now or datetime.now(tz=UTC)
-    counts = {"checked": 0, "activated": 0, "expired": 0, "stopped": 0, "targets": 0}
+    counts: dict[str, Any] = {"checked": 0, "activated": 0, "expired": 0, "stopped": 0, "targets": 0}
+    transitions: list[dict[str, str]] = []
     async with database.session() as session:
         rows = (
             await session.scalars(
@@ -410,6 +411,7 @@ async def update_short_term_lifecycle(
             )
         ).all()
         for row in rows:
+            previous_status = row.status
             counts["checked"] += 1
             candles = await recent_candles(
                 session, row.contract_id, row.timeframe, limit=80, closed_only=True
@@ -464,7 +466,16 @@ async def update_short_term_lifecycle(
             if row.status == "NEW" and _aware(row.expires_at) < now:
                 row.status = "EXPIRED"
                 counts["expired"] += 1
+            if row.status != previous_status:
+                transitions.append(
+                    {
+                        "signal_id": row.id,
+                        "previous_status": previous_status,
+                        "status": row.status,
+                    }
+                )
         await session.flush()
+    counts["transitions"] = transitions
     return counts
 
 

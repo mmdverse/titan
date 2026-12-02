@@ -302,6 +302,8 @@ async def update_open_positions(
     ).all()
     events: list[dict[str, Any]] = []
     for trade in trades:
+        contract = await session.get(Contract, trade.contract_id)
+        symbol = contract.symbol if contract is not None else str(trade.contract_id)
         candles = (
             await session.scalars(
                 select(MarketCandle)
@@ -376,6 +378,14 @@ async def update_open_positions(
                             holding_seconds=result["holding_seconds"],
                         )
                     )
+                result.update(
+                    {
+                        "trade_id": trade.id,
+                        "signal_id": trade.signal_id,
+                        "symbol": symbol,
+                        "event_type": "STOP_LOSS",
+                    }
+                )
                 events.append(result)
                 break
             targets = list(trade.take_profits or [])
@@ -487,9 +497,10 @@ async def run_paper_cycle(
     symbols: list[str] | None = None,
 ) -> dict[str, Any]:
     opened: list[dict[str, Any]] = []
+    outcome_events: list[dict[str, Any]] = []
     async with database.session() as session:
         account = await get_or_create_account(session, settings)
-        await update_open_positions(session, settings, account)
+        outcome_events = await update_open_positions(session, settings, account)
         now = datetime.now(tz=UTC)
         expired = (
             await session.scalars(
@@ -514,7 +525,12 @@ async def run_paper_cycle(
                 continue
             opened.append(await execute_signal(session, settings, account, signal, contract))
         await session.flush()
-    return {"account": account.name, "processed": len(opened), "results": opened}
+    return {
+        "account": account.name,
+        "processed": len(opened),
+        "results": opened,
+        "outcome_events": outcome_events,
+    }
 
 
 __all__ = [
