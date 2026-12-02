@@ -354,26 +354,56 @@ async def run_floor_monitor(
     from titan.modules.notifications.telegram import dispatch_floor_alerts
 
     cursor = await _cursor(database, "floor-monitor") if after_id is None else after_id
-    result = await scan_market_floors(
-        database,
-        timeframes=timeframes,
-        batch_size=batch_size or settings.floor_scan_batch_size,
-        after_id=cursor,
-    )
-    await _save_cursor(database, "floor-monitor", int(result["next_after_id"]))
-    notifications: list[Any] = []
-    if result["notify_alert_ids"]:
-        async with database.session() as session:
-            notifications = await dispatch_floor_alerts(session, settings, result["notify_alert_ids"])
-    summary = {key: value for key, value in result.items() if key not in {"reports", "notify_alert_ids"}}
-    summary["notifications"] = {
-        "attempted": len(notifications),
-        "statuses": {
-            status: sum(1 for item in notifications if item.get("status") == status)
-            for status in {item.get("status") for item in notifications}
+    requested_after_id = cursor
+    total_monitorable = 0
+    batch_contracts = 0
+    failed_contracts = 0
+    levels_created = 0
+    alerts = 0
+    notification_attempts = 0
+    notification_statuses: dict[str, int] = {}
+    # Commit and dispatch contract-by-contract. This avoids withholding all floor alerts
+    # until a long rotating-market batch has finished, and preserves cursor progress if a
+    # later contract in the batch fails or the worker restarts.
+    for _ in range(max(1, batch_size or settings.floor_scan_batch_size)):
+        result = await scan_market_floors(
+            database,
+            timeframes=timeframes,
+            batch_size=1,
+            after_id=cursor,
+        )
+        if not result.get("batch_contracts"):
+            break
+        batch_contracts += int(result["batch_contracts"])
+        failed_contracts += int(result["failed_contracts"])
+        levels_created += int(result["levels_created"])
+        alerts += int(result["alerts"])
+        total_monitorable = int(result["total_monitorable_crypto_contracts"])
+        cursor = int(result["next_after_id"])
+        await _save_cursor(database, "floor-monitor", cursor)
+        alert_ids = list(result.get("notify_alert_ids", []))
+        if alert_ids:
+            async with database.session() as session:
+                notifications = await dispatch_floor_alerts(session, settings, alert_ids)
+            notification_attempts += len(notifications)
+            for item in notifications:
+                status = str(item.get("status", "UNKNOWN"))
+                notification_statuses[status] = notification_statuses.get(status, 0) + 1
+    return {
+        "observed_at": datetime.now(tz=UTC),
+        "requested_after_id": requested_after_id,
+        "next_after_id": cursor,
+        "batch_contracts": batch_contracts,
+        "failed_contracts": failed_contracts,
+        "total_monitorable_crypto_contracts": total_monitorable,
+        "timeframes": list(timeframes),
+        "levels_created": levels_created,
+        "alerts": alerts,
+        "notifications": {
+            "attempted": notification_attempts,
+            "statuses": notification_statuses,
         },
     }
-    return summary
 
 
 async def retry_telegram_notifications(database: Database, settings: Settings) -> dict[str, Any]:
