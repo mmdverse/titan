@@ -376,6 +376,13 @@ async def run_floor_monitor(
     return summary
 
 
+async def retry_telegram_notifications(database: Database, settings: Settings) -> dict[str, Any]:
+    from titan.modules.notifications.telegram import retry_failed_deliveries
+
+    async with database.session() as session:
+        return await retry_failed_deliveries(session, settings, limit=10)
+
+
 async def run_anomaly_monitor(database: Database, settings: Settings) -> dict[str, Any]:
     from titan.modules.monitoring.anomalies import detect_market_anomalies
     from titan.modules.notifications.telegram import dispatch_anomalies

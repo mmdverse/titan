@@ -12,6 +12,7 @@ from titan.workers.jobs import (
     apply_retention,
     capture_snapshot,
     discover_universe,
+    retry_telegram_notifications,
     run_anomaly_monitor,
     run_core_intelligence,
     run_floor_evaluation,
@@ -134,6 +135,12 @@ class TitanWorker:
             3600,
         )
         self._add("retention", lambda: apply_retention(self.database), 86_400, 3600)
+        self._add(
+            "telegram-notification-retries",
+            lambda: retry_telegram_notifications(self.database, self.settings),
+            60,
+            180,
+        )
 
     async def _bootstrap(self) -> None:
         """Populate an empty deployment immediately instead of waiting for interval jobs."""

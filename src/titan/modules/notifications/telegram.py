@@ -1,4 +1,6 @@
+import asyncio
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 import httpx
@@ -18,6 +20,8 @@ from titan.db.models import (
 )
 
 CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES")
+_send_lock = asyncio.Lock()
+_last_chat_send: dict[int, float] = {}
 
 
 def _safe_error(exc: Exception, token: str) -> str:
@@ -113,13 +117,34 @@ async def _deliver(
             if existing is None:
                 session.add(delivery)
             delivery.attempts += 1
+            delivery.payload = {**payload, "_text": text}
             try:
-                response = await client.post(
-                    f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
-                    json={"chat_id": chat_id, "text": text},
-                )
-                response.raise_for_status()
-                body = response.json()
+                body: dict[str, Any] | None = None
+                async with _send_lock:
+                    for attempt in range(6):
+                        wait = 1.1 - (monotonic() - _last_chat_send.get(chat_id, 0.0))
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                        response = await client.post(
+                            f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
+                            json={"chat_id": chat_id, "text": text},
+                        )
+                        _last_chat_send[chat_id] = monotonic()
+                        if response.status_code == 429 and attempt < 5:
+                            try:
+                                retry_after = int(response.json().get("parameters", {}).get("retry_after", 2))
+                            except (ValueError, TypeError):
+                                retry_after = 2
+                            await asyncio.sleep(min(max(retry_after, 1), 30) + 0.2)
+                            continue
+                        response.raise_for_status()
+                        response_body = response.json()
+                        if not response_body.get("ok"):
+                            raise RuntimeError(str(response_body.get("description", "Telegram send failed")))
+                        body = response_body
+                        break
+                if body is None:
+                    raise RuntimeError("Telegram send retries exhausted")
                 delivery.status = "SENT"
                 delivery.sent_at = datetime.now(tz=UTC)
                 delivery.telegram_message_id = str(body.get("result", {}).get("message_id", ""))
@@ -431,6 +456,40 @@ async def notify_trade_event(
     )
 
 
+async def retry_failed_deliveries(
+    session: AsyncSession, settings: Settings, *, limit: int = 10
+) -> dict[str, int]:
+    rows = (
+        await session.scalars(
+            select(TelegramDelivery)
+            .where(TelegramDelivery.status == "FAILED", TelegramDelivery.attempts < 6)
+            .order_by(TelegramDelivery.created_at)
+            .limit(max(1, limit * 3))
+        )
+    ).all()
+    attempted = 0
+    sent = 0
+    for delivery in rows:
+        text = (delivery.payload or {}).get("_text")
+        if not text:
+            continue
+        base_key = delivery.dedupe_key.rsplit(":", 1)[0]
+        result = await _deliver(
+            session,
+            settings,
+            dedupe_key=base_key,
+            message_type=delivery.message_type,
+            text=str(text),
+            payload=dict(delivery.payload or {}),
+            chat_ids=[int(delivery.chat_id)],
+        )
+        attempted += 1
+        sent += sum(1 for item in result.get("deliveries", []) if item.get("status") == "SENT")
+        if attempted >= limit:
+            break
+    return {"attempted": attempted, "sent": sent}
+
+
 async def dispatch_floor_alerts(
     session: AsyncSession, settings: Settings, alert_ids: list[int]
 ) -> list[dict[str, Any]]:
@@ -458,4 +517,5 @@ __all__ = [
     "notify_short_term_transition",
     "notify_signal",
     "notify_trade_event",
+    "retry_failed_deliveries",
 ]
