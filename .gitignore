@@ -1,0 +1,34 @@
+# Python and tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+*.egg-info/
+.coverage
+htmlcov/
+
+# Local data and secrets
+data/*
+!data/.gitkeep
+*.db
+*.sqlite*
+.env
+.env.*
+!.env.example
+secrets/
+*.log
+
+# Frontend/build artifacts
+node_modules/
+.next/
+out/
+dist/
+build/
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/

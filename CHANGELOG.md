@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to TITAN are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+semantic versioning once releases are tagged.
+
+## [Unreleased]
+
+### Added
+
+- Independent short-term futures scenario engine and lifecycle tracking.
+- Full-market crypto floor discovery, confluence clustering, alerts, and causal replay.
+- General market monitoring: breadth snapshots, market conditions, and anomaly detection.
+- Shared candle acquisition for all engines.
+- API, CLI, worker schedules, notification categories, and operational documentation.
+- Alembic migrations through `919792e09556`.
+- Professional documentation set and repository hygiene files.
+
+### Fixed
+
+- Short-term market scans now tolerate stale/illiquid ticker skips.
+- Short-term entries require actual candle overlap with the entry zone.
+- Broken/expired floor identities can be reactivated without unique-key failures.
+- Floor clusters require common overlap instead of transitive pairwise chaining.
+- Quiet floor alerts retain validity without repeated notifications.
+- Stale candles and old tickers are excluded from anomaly/breadth calculations.
+- Per-contract failures are isolated with savepoints during market scans.
+
+## [0.1.0] — 2026-12-02
+
+### Added
+
+- Toobit universe discovery, metadata classification, and public market snapshots.
+- Validated candle storage, derivation, gap repair, and retention.
+- Asset scoring, multi-timeframe intelligence, and regime detection.
+- Causal strategies, event-driven backtesting, chronological research, and validation.
+- Risk management, paper trading, signal lifecycle, and Telegram delivery.
+- FastAPI dashboard, protected operational endpoints, and worker scheduling.

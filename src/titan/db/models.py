@@ -1,0 +1,696 @@
+from datetime import datetime
+from decimal import Decimal
+from uuid import uuid4
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from titan.db.base import Base, BigIntId, TimestampMixin
+
+JSONType = JSON().with_variant(JSONB, "postgresql")
+Price = Numeric(38, 18)
+
+
+class Exchange(Base, TimestampMixin):
+    __tablename__ = "exchanges"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    rest_url: Mapped[str] = mapped_column(String(255), nullable=False)
+    websocket_url: Mapped[str | None] = mapped_column(String(255))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class Contract(Base, TimestampMixin):
+    __tablename__ = "contracts"
+    __table_args__ = (
+        UniqueConstraint("exchange_id", "symbol", name="uq_contract_exchange_symbol"),
+        Index("ix_contracts_tier_score", "tier", "asset_score"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    exchange_id: Mapped[int] = mapped_column(ForeignKey("exchanges.id"), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(80), nullable=False)
+    internal_symbol: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    base_asset: Mapped[str] = mapped_column(String(40), nullable=False)
+    quote_asset: Mapped[str] = mapped_column(String(20), nullable=False)
+    settle_asset: Mapped[str] = mapped_column(String(20), nullable=False)
+    contract_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    trading_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    tier: Mapped[str] = mapped_column(String(20), default="UNIVERSE", nullable=False)
+    tick_size: Mapped[Decimal | None] = mapped_column(Price)
+    step_size: Mapped[Decimal | None] = mapped_column(Price)
+    min_quantity: Mapped[Decimal | None] = mapped_column(Price)
+    max_quantity: Mapped[Decimal | None] = mapped_column(Price)
+    min_notional: Mapped[Decimal | None] = mapped_column(Price)
+    contract_size: Mapped[Decimal | None] = mapped_column(Price)
+    max_leverage: Mapped[Decimal | None] = mapped_column(Price)
+    listed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    asset_score: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    rank: Mapped[int | None] = mapped_column(Integer)
+    data_quality_score: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    selection_reason: Mapped[str | None] = mapped_column(Text)
+    exclusion_reason: Mapped[str | None] = mapped_column(Text)
+    asset_class: Mapped[str] = mapped_column(String(30), default="CRYPTO", nullable=False)
+    is_crypto: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+    metadata_json: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    exchange = relationship("Exchange", lazy="joined")
+
+
+class MarketCandle(Base):
+    __tablename__ = "market_candles"
+    __table_args__ = (
+        UniqueConstraint("contract_id", "timeframe", "open_time", name="uq_candle_identity"),
+        Index("ix_candles_lookup", "contract_id", "timeframe", "open_time"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    open_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    close_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    open: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    close: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    volume: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    quote_volume: Mapped[Decimal | None] = mapped_column(Price)
+    trade_count: Mapped[int | None] = mapped_column(Integer)
+    taker_buy_base_volume: Mapped[Decimal | None] = mapped_column(Price)
+    taker_buy_quote_volume: Mapped[Decimal | None] = mapped_column(Price)
+    is_closed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    quality_flags: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    source: Mapped[str] = mapped_column(String(30), default="toobit-rest", nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MarketTicker(Base):
+    __tablename__ = "market_tickers"
+    __table_args__ = (Index("ix_tickers_contract_time", "contract_id", "observed_at"),)
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    exchange_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_price: Mapped[Decimal | None] = mapped_column(Price)
+    mark_price: Mapped[Decimal | None] = mapped_column(Price)
+    index_price: Mapped[Decimal | None] = mapped_column(Price)
+    open_24h: Mapped[Decimal | None] = mapped_column(Price)
+    high_24h: Mapped[Decimal | None] = mapped_column(Price)
+    low_24h: Mapped[Decimal | None] = mapped_column(Price)
+    volume_24h: Mapped[Decimal | None] = mapped_column(Price)
+    quote_volume_24h: Mapped[Decimal | None] = mapped_column(Price)
+    price_change_percent: Mapped[Decimal | None] = mapped_column(Price)
+    bid_price: Mapped[Decimal | None] = mapped_column(Price)
+    ask_price: Mapped[Decimal | None] = mapped_column(Price)
+    bid_quantity: Mapped[Decimal | None] = mapped_column(Price)
+    ask_quantity: Mapped[Decimal | None] = mapped_column(Price)
+    spread_bps: Mapped[Decimal | None] = mapped_column(Price)
+    funding_rate: Mapped[Decimal | None] = mapped_column(Price)
+    open_interest: Mapped[Decimal | None] = mapped_column(Price)
+    quality_flags: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    is_stale: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class OrderBookSnapshot(Base):
+    __tablename__ = "orderbook_snapshots"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    bids: Mapped[list] = mapped_column(JSONType, nullable=False)
+    asks: Mapped[list] = mapped_column(JSONType, nullable=False)
+    spread_bps: Mapped[Decimal | None] = mapped_column(Price)
+    bid_depth_notional: Mapped[Decimal | None] = mapped_column(Price)
+    ask_depth_notional: Mapped[Decimal | None] = mapped_column(Price)
+    imbalance: Mapped[Decimal | None] = mapped_column(Price)
+
+
+class FundingHistory(Base):
+    __tablename__ = "funding_history"
+    __table_args__ = (UniqueConstraint("contract_id", "funding_time", name="uq_funding_contract_time"),)
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    funding_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    rate: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    period: Mapped[str | None] = mapped_column(String(20))
+
+
+class OpenInterestHistory(Base):
+    __tablename__ = "open_interest_history"
+    __table_args__ = (UniqueConstraint("contract_id", "observed_at", name="uq_oi_contract_time"),)
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    open_interest: Mapped[Decimal] = mapped_column(Price, nullable=False)
+
+
+class DataQualityReport(Base):
+    __tablename__ = "data_quality_reports"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    timeframe: Mapped[str | None] = mapped_column(String(8))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    checks: Mapped[dict] = mapped_column(JSONType, nullable=False)
+
+
+class AssetScore(Base):
+    __tablename__ = "asset_scores"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    total_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    components: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    hard_filter_failures: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+
+
+class AssetRanking(Base):
+    __tablename__ = "asset_rankings"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    tier: Mapped[str] = mapped_column(String(20), nullable=False)
+    rank: Mapped[int | None] = mapped_column(Integer)
+    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class AssetRotationHistory(Base):
+    __tablename__ = "asset_rotation_history"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    from_tier: Mapped[str | None] = mapped_column(String(20))
+    to_tier: Mapped[str] = mapped_column(String(20), nullable=False)
+    old_rank: Mapped[int | None] = mapped_column(Integer)
+    new_rank: Mapped[int | None] = mapped_column(Integer)
+    old_score: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    new_score: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class MarketRegime(Base):
+    __tablename__ = "market_regimes"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    regime: Mapped[str] = mapped_column(String(40), nullable=False)
+    confidence: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    features: Mapped[dict] = mapped_column(JSONType, nullable=False)
+
+
+class StrategyDefinition(Base, TimestampMixin):
+    __tablename__ = "strategy_definitions"
+    __table_args__ = (UniqueConstraint("name", "version", name="uq_strategy_name_version"),)
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    version: Mapped[str] = mapped_column(String(30), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="RESEARCH", nullable=False)
+    parameters: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    compatible_regimes: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    source_reference: Mapped[str | None] = mapped_column(String(500))
+
+
+class BacktestRun(Base):
+    __tablename__ = "backtest_runs"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    strategy_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_definitions.id"), nullable=False, index=True
+    )
+    contract_id: Mapped[int | None] = mapped_column(ForeignKey("contracts.id"), index=True)
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    data_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    data_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    parameters: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    metrics: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    data_fingerprint: Mapped[str] = mapped_column(String(128), nullable=False)
+    error: Mapped[str | None] = mapped_column(Text)
+    trades = relationship("BacktestTrade", back_populates="run", cascade="all, delete-orphan")
+
+
+class BacktestTrade(Base):
+    __tablename__ = "backtest_trades"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("backtest_runs.id"), nullable=False, index=True)
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    entry_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    exit_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    entry_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    exit_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    leverage: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    gross_pnl: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    fees: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    slippage_cost: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    funding_cost: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    net_pnl: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    exit_reason: Mapped[str] = mapped_column(String(30), nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    run = relationship("BacktestRun", back_populates="trades")
+
+
+class ValidationResult(Base):
+    __tablename__ = "validation_results"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    strategy_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_definitions.id"), nullable=False, index=True
+    )
+    contract_id: Mapped[int | None] = mapped_column(ForeignKey("contracts.id"), index=True)
+    method: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    metrics: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class StrategyAssignment(Base, TimestampMixin):
+    __tablename__ = "strategy_assignments"
+    __table_args__ = (
+        UniqueConstraint(
+            "contract_id", "strategy_id", "direction", "timeframe", name="uq_strategy_assignment_scope"
+        ),
+        Index("ix_strategy_assignment_status", "status", "contract_id"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    strategy_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_definitions.id"), nullable=False, index=True
+    )
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="RESEARCH", nullable=False)
+    score: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    validation_metrics: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class Signal(Base):
+    __tablename__ = "signals"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_signal_dedupe_key"),
+        Index("ix_signals_status_created", "status", "created_at"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    strategy_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_definitions.id"), nullable=False, index=True
+    )
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="PENDING", nullable=False)
+    entry_low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    entry_high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    stop_loss: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    tp1: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    tp2: Mapped[Decimal | None] = mapped_column(Price)
+    tp3: Mapped[Decimal | None] = mapped_column(Price)
+    risk_reward: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    signal_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    asset_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    market_regime: Mapped[str] = mapped_column(String(40), nullable=False)
+    confirmations: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    risk_details: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    invalidation_condition: Mapped[str] = mapped_column(Text, nullable=False)
+    data_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    events = relationship("SignalEvent", back_populates="signal", cascade="all, delete-orphan")
+
+
+class SignalEvent(Base):
+    __tablename__ = "signal_events"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    signal_id: Mapped[str] = mapped_column(ForeignKey("signals.id"), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    event_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    price: Mapped[Decimal | None] = mapped_column(Price)
+    quantity_fraction: Mapped[Decimal | None] = mapped_column(Price)
+    realized_pnl: Mapped[Decimal | None] = mapped_column(Price)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    signal = relationship("Signal", back_populates="events")
+
+
+class SignalPerformance(Base):
+    __tablename__ = "signal_performance"
+    signal_id: Mapped[str] = mapped_column(ForeignKey("signals.id"), primary_key=True)
+    closed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(30), nullable=False)
+    gross_pnl: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    fees: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    slippage_cost: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    funding_cost: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    net_pnl: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    r_multiple: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    roi_percent: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    holding_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class PaperAccount(Base, TimestampMixin):
+    __tablename__ = "paper_accounts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    currency: Mapped[str] = mapped_column(String(20), default="USDT", nullable=False)
+    starting_balance: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    balance: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    equity: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    realized_pnl: Mapped[Decimal] = mapped_column(Price, default=0, nullable=False)
+    max_drawdown: Mapped[Decimal] = mapped_column(Price, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class PaperTrade(Base):
+    __tablename__ = "paper_trades"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("paper_accounts.id"), nullable=False, index=True)
+    signal_id: Mapped[str | None] = mapped_column(ForeignKey("signals.id"), index=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="OPEN", nullable=False)
+    entry_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    exit_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    entry_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    exit_price: Mapped[Decimal | None] = mapped_column(Price)
+    quantity: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    leverage: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    stop_loss: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    take_profits: Mapped[list] = mapped_column(JSONType, nullable=False)
+    fees: Mapped[Decimal] = mapped_column(Price, default=0, nullable=False)
+    slippage_cost: Mapped[Decimal] = mapped_column(Price, default=0, nullable=False)
+    funding_cost: Mapped[Decimal] = mapped_column(Price, default=0, nullable=False)
+    net_pnl: Mapped[Decimal] = mapped_column(Price, default=0, nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class PortfolioRiskSnapshot(Base):
+    __tablename__ = "portfolio_risk_snapshots"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    active_signals: Mapped[int] = mapped_column(Integer, nullable=False)
+    gross_exposure: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    net_exposure: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    aggregate_risk: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    daily_pnl: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    weekly_pnl: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    max_drawdown: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class SystemEvent(Base):
+    __tablename__ = "system_events"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    level: Mapped[str] = mapped_column(String(20), nullable=False)
+    component: Mapped[str] = mapped_column(String(80), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class ApiHealthLog(Base):
+    __tablename__ = "api_health_logs"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    service: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    healthy: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    latency_ms: Mapped[Decimal | None] = mapped_column(Price)
+    status_code: Mapped[int | None] = mapped_column(Integer)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class JobRun(Base):
+    __tablename__ = "job_runs"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    job_name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    cpu_seconds: Mapped[Decimal | None] = mapped_column(Price)
+    memory_mb: Mapped[Decimal | None] = mapped_column(Price)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class JobLock(Base):
+    __tablename__ = "job_locks"
+    job_name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class TelegramDelivery(Base):
+    __tablename__ = "telegram_deliveries"
+    __table_args__ = (UniqueConstraint("dedupe_key", name="uq_telegram_dedupe"),)
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    chat_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    message_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    telegram_message_id: Mapped[str | None] = mapped_column(String(80))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FloorLevel(Base, TimestampMixin):
+    __tablename__ = "floor_levels"
+    __table_args__ = (
+        UniqueConstraint("identity_key", name="uq_floor_identity"),
+        Index("ix_floor_contract_tf_active", "contract_id", "timeframe", "is_active"),
+        Index("ix_floor_score", "strength_score", "is_active"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    identity_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    floor_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="ACTIVE", nullable=False)
+    price_low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    price_high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    reference_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    strength_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    components: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    touches: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reaction_percent: Mapped[Decimal | None] = mapped_column(Price)
+    origin_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class FloorAlert(Base, TimestampMixin):
+    __tablename__ = "floor_alerts"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_floor_alert_dedupe"),
+        Index("ix_floor_alert_status_stage", "status", "stage", "created_at"),
+        Index("ix_floor_alert_contract_tf", "contract_id", "timeframe", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    floor_level_id: Mapped[int | None] = mapped_column(ForeignKey("floor_levels.id"), index=True)
+    timeframe: Mapped[str] = mapped_column(String(20), nullable=False)
+    floor_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    stage: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="NEW", nullable=False)
+    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    floor_low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    floor_high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    distance_percent: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    touches: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reaction_percent: Mapped[Decimal | None] = mapped_column(Price)
+    volume_state: Mapped[str | None] = mapped_column(String(80))
+    momentum_state: Mapped[str | None] = mapped_column(String(80))
+    confirming_timeframes: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    reasons: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FloorAlertEvent(Base):
+    __tablename__ = "floor_alert_events"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    alert_id: Mapped[int] = mapped_column(ForeignKey("floor_alerts.id"), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    event_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    price: Mapped[Decimal | None] = mapped_column(Price)
+    score: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class FloorSettings(Base, TimestampMixin):
+    __tablename__ = "floor_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    profile: Mapped[str] = mapped_column(String(20), default="BALANCED", nullable=False)
+    min_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=55, nullable=False)
+    max_distance_percent: Mapped[Decimal] = mapped_column(Price, default=1, nullable=False)
+    min_confirmations: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    timeframes: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    floor_types: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    stages: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    min_alert_interval_seconds: Mapped[int] = mapped_column(Integer, default=900, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class NotificationSetting(Base, TimestampMixin):
+    __tablename__ = "notification_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    category: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    sensitivity: Mapped[str] = mapped_column(String(20), default="BALANCED", nullable=False)
+    min_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=55, nullable=False)
+    timeframes: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    stages: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    chat_ids: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+
+
+class MarketAnomaly(Base):
+    __tablename__ = "market_anomalies"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_market_anomaly_dedupe"),
+        Index("ix_anomaly_type_time", "anomaly_type", "observed_at"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    anomaly_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False)
+    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FloorEvaluationRun(Base):
+    __tablename__ = "floor_evaluation_runs"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    horizon_bars: Mapped[int] = mapped_column(Integer, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    metrics: Mapped[dict] = mapped_column(JSONType, nullable=False)
+    data_fingerprint: Mapped[str] = mapped_column(String(128), nullable=False)
+
+
+class ShortTermSignal(Base, TimestampMixin):
+    """Independent short-horizon technical signal; not a validated strategy assignment."""
+
+    __tablename__ = "short_term_signals"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_short_term_signal_dedupe"),
+        Index("ix_short_term_signal_status_time", "status", "signal_time"),
+        Index("ix_short_term_signal_scope", "contract_id", "timeframe", "direction"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    setup: Mapped[str] = mapped_column(String(40), nullable=False)
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="NEW", nullable=False)
+    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    entry_low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    entry_high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    stop_loss: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    tp1: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    tp2: Mapped[Decimal | None] = mapped_column(Price)
+    tp3: Mapped[Decimal | None] = mapped_column(Price)
+    risk_reward: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    signal_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    data_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reasons: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    indicators: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    context: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ShortTermSettings(Base, TimestampMixin):
+    __tablename__ = "short_term_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    min_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=68, nullable=False)
+    min_risk_reward: Mapped[Decimal] = mapped_column(Price, default=1.5, nullable=False)
+    timeframes: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    max_signals_per_scan: Mapped[int] = mapped_column(Integer, default=25, nullable=False)
+    max_spread_bps: Mapped[Decimal] = mapped_column(Price, default=30, nullable=False)
+    min_quote_volume_24h: Mapped[Decimal] = mapped_column(Price, default=100_000, nullable=False)
+
+
+class MarketOverviewSnapshot(Base):
+    __tablename__ = "market_overview_snapshots"
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    contracts_observed: Mapped[int] = mapped_column(Integer, nullable=False)
+    advancers: Mapped[int] = mapped_column(Integer, nullable=False)
+    decliners: Mapped[int] = mapped_column(Integer, nullable=False)
+    unchanged: Mapped[int] = mapped_column(Integer, nullable=False)
+    median_change_percent: Mapped[Decimal | None] = mapped_column(Price)
+    average_change_percent: Mapped[Decimal | None] = mapped_column(Price)
+    total_quote_volume_24h: Mapped[Decimal | None] = mapped_column(Price)
+    btc_change_percent: Mapped[Decimal | None] = mapped_column(Price)
+    eth_change_percent: Mapped[Decimal | None] = mapped_column(Price)
+    stale_tickers: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    strongest: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    weakest: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class MarketCondition(Base):
+    __tablename__ = "market_conditions"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_market_condition_dedupe"),
+        Index("ix_market_condition_type_time", "condition_type", "observed_at"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    condition_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False)
+    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
