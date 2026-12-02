@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, select
 from titan.core.config import Settings
 from titan.db.models import (
     Contract,
+    FloorSettings,
     MarketCandle,
     MarketTicker,
     OrderBookSnapshot,
@@ -352,6 +353,11 @@ async def run_floor_monitor(
 ) -> dict[str, Any]:
     from titan.modules.floors.service import scan_market_floors
     from titan.modules.notifications.telegram import dispatch_floor_alerts
+
+    async with database.session() as session:
+        floor_settings = await session.scalar(select(FloorSettings).order_by(FloorSettings.id).limit(1))
+    if floor_settings is None or not floor_settings.is_active:
+        return {"status": "DISABLED", "batch_contracts": 0, "notifications": {"attempted": 0, "statuses": {}}}
 
     cursor = await _cursor(database, "floor-monitor") if after_id is None else after_id
     requested_after_id = cursor
