@@ -77,7 +77,7 @@ class TitanWorker:
         )
         self._add(
             "atl-monitor",
-            lambda: run_atl_monitor(self.database, self.client, self.settings, batch_size=100),
+            lambda: run_atl_monitor(self.database, self.client, self.settings, batch_size=15),
             60,
             180,
         )
