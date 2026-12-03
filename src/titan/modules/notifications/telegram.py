@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
@@ -17,6 +18,13 @@ from titan.db.models import (
     ShortTermSignal,
     Signal,
     TelegramDelivery,
+)
+from titan.modules.notifications.templates import (
+    floor_message,
+    market_message,
+    price,
+    signal_message,
+    signal_outcome,
 )
 
 CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES")
@@ -70,15 +78,25 @@ def notification_dict(row: NotificationSetting) -> dict[str, Any]:
 
 
 def _signal_text(signal: Signal, symbol: str) -> str:
-    return (
-        f"TITAN {signal.direction} {symbol} [{signal.timeframe}]\n"
-        f"Strategy: {signal.strategy_id}\n"
-        f"Entry: {signal.entry_low} - {signal.entry_high}\n"
-        f"Stop: {signal.stop_loss}\n"
-        f"TP1: {signal.tp1}  TP2: {signal.tp2 or '-'}  TP3: {signal.tp3 or '-'}\n"
-        f"Score: {signal.signal_score}  Regime: {signal.market_regime}\n"
-        f"Invalidation: {signal.invalidation_condition}"
+    targets = [value for value in (signal.tp1, signal.tp2, signal.tp3) if value is not None]
+    target_text = " / ".join(price(value) for value in targets) or "—"
+    return signal_message(
+        direction=signal.direction,
+        symbol=symbol,
+        entry=(signal.entry_low + signal.entry_high) / 2,
+        target=target_text,
+        stop=signal.stop_loss,
+        score=signal.signal_score,
+        score_scale=1.0,
     )
+
+
+def _origin_reply_map(deliveries: Sequence[TelegramDelivery], targets: list[int]) -> dict[int, int]:
+    by_chat: dict[int, int] = {}
+    for row in deliveries:
+        if row.telegram_message_id:
+            by_chat[int(row.chat_id)] = int(row.telegram_message_id)
+    return {chat_id: by_chat[chat_id] for chat_id in targets if chat_id in by_chat}
 
 
 async def _deliver(
@@ -90,6 +108,7 @@ async def _deliver(
     text: str,
     payload: dict[str, Any],
     chat_ids: list[int] | None = None,
+    reply_to_by_chat: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     if not settings.telegram_enabled:
         return {"status": "DISABLED"}
@@ -117,7 +136,12 @@ async def _deliver(
             if existing is None:
                 session.add(delivery)
             delivery.attempts += 1
-            delivery.payload = {**payload, "_text": text}
+            reply_to_message_id = (reply_to_by_chat or {}).get(chat_id)
+            delivery.payload = {
+                **payload,
+                "_text": text,
+                **({"reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}),
+            }
             try:
                 body: dict[str, Any] | None = None
                 async with _send_lock:
@@ -125,9 +149,17 @@ async def _deliver(
                         wait = 1.1 - (monotonic() - _last_chat_send.get(chat_id, 0.0))
                         if wait > 0:
                             await asyncio.sleep(wait)
+                        send_payload: dict[str, Any] = {
+                            "chat_id": chat_id,
+                            "text": text,
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": True,
+                        }
+                        if reply_to_message_id:
+                            send_payload["reply_to_message_id"] = reply_to_message_id
                         response = await client.post(
                             f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
-                            json={"chat_id": chat_id, "text": text},
+                            json=send_payload,
                         )
                         _last_chat_send[chat_id] = monotonic()
                         if response.status_code == 429 and attempt < 5:
@@ -179,21 +211,22 @@ async def notify_signal(
 
 
 def _floor_text(alert: FloorAlert, symbol: str) -> str:
-    components = (alert.details or {}).get("score_components") or {}
-    ranked = sorted(components.items(), key=lambda item: float(item[1].get("points", 0)), reverse=True)
-    explanation = ", ".join(
-        f"{name}={float(values.get('points', 0)):.1f}/{float(values.get('max_points', 0)):.0f}"
-        for name, values in ranked[:4]
-    )
-    return (
-        f"TITAN FLOOR {alert.stage} {symbol} [{alert.timeframe}]\n"
-        f"Type: {alert.floor_type}  Score: {alert.score}/100 (uncalibrated)\n"
-        f"Price: {alert.price}  Zone: {alert.floor_low} - {alert.floor_high}\n"
-        f"Distance: {alert.distance_percent}%  Touches: {alert.touches}\n"
-        f"Timeframes: {', '.join(alert.confirming_timeframes or [])}\n"
-        f"Factors: {explanation}\n"
-        f"Reasons: {'; '.join((alert.reasons or [])[:4])}\n"
-        "Analytical alert, not a definitive buy signal."
+    cluster_tfs = list((alert.details or {}).get("cluster_timeframes") or alert.confirming_timeframes or [])
+    reasons = list(alert.reasons or [])
+    if len(cluster_tfs) > 1:
+        reasons.insert(0, f"هم‌پوشانی سطوح در تایم‌فریم‌های {', '.join(cluster_tfs)}")
+    return floor_message(
+        symbol=symbol,
+        timeframe=alert.timeframe,
+        stage=alert.stage,
+        current_price=alert.price,
+        floor_low=alert.floor_low,
+        floor_high=alert.floor_high,
+        distance=alert.distance_percent,
+        score=alert.score,
+        floor_type=alert.floor_type,
+        reasons=reasons,
+        confirming_timeframes=cluster_tfs,
     )
 
 
@@ -254,11 +287,14 @@ async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: 
         return {"status": "DISABLED", "category": "MARKET_ANOMALIES"}
     if float(row.score) < float(category.min_score):
         return {"status": "FILTERED", "reason": "score"}
-    text = (
-        f"TITAN MARKET {row.severity} {contract.symbol}\n"
-        f"Type: {row.anomaly_type}  Score: {row.score}\n"
-        + "\n".join(f"{key}: {value}" for key, value in (row.details or {}).items() if key != "symbol")
-        + "\nMarket-data observation; verify freshness before acting."
+    text = market_message(
+        "⚠️ ناهنجاری بازار",
+        [
+            f"ارز: {contract.symbol}",
+            f"نوع: {row.anomaly_type}",
+            f"شدت: {row.severity}",
+            f"امتیاز: {float(row.score):.1f} از ۱۰۰",
+        ],
     )
     result = await _deliver(
         session,
@@ -275,15 +311,16 @@ async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: 
 
 
 def _short_term_text(signal: ShortTermSignal, symbol: str) -> str:
-    return (
-        f"TITAN SHORT-TERM {signal.direction} {symbol} [{signal.timeframe}]\n"
-        f"Setup: {signal.setup}  Score: {signal.score}/100\n"
-        f"Entry zone: {signal.entry_low} - {signal.entry_high}\n"
-        f"Stop: {signal.stop_loss}  TP1: {signal.tp1}  TP2: {signal.tp2 or '-'}  "
-        f"TP3: {signal.tp3 or '-'}\n"
-        f"R:R to TP2: {signal.risk_reward}  Valid until: {signal.expires_at.isoformat()}\n"
-        f"Reasons: {'; '.join((signal.reasons or [])[:4])}\n"
-        "Short-lived technical scenario, not a validated strategy or order."
+    targets = [value for value in (signal.tp1, signal.tp2, signal.tp3) if value is not None]
+    target_text = " / ".join(price(value) for value in targets) or "—"
+    return signal_message(
+        direction=signal.direction,
+        symbol=symbol,
+        entry=(signal.entry_low + signal.entry_high) / 2,
+        target=target_text,
+        stop=signal.stop_loss,
+        score=signal.score,
+        score_scale=100.0,
     )
 
 
@@ -299,11 +336,13 @@ async def notify_market_condition(
         return {"status": "DISABLED", "category": "MARKET_ANOMALIES"}
     if float(row.score) < float(category.min_score):
         return {"status": "FILTERED", "reason": "score"}
-    text = (
-        f"TITAN MARKET CONDITION {row.severity} {row.condition_type}\n"
-        f"Score: {row.score}\n"
-        + "\n".join(f"{key}: {value}" for key, value in (row.details or {}).items())
-        + "\nMarket-wide observation; verify data freshness before acting."
+    text = market_message(
+        "📊 وضعیت کلی بازار",
+        [
+            f"شرط بازار: {row.condition_type}",
+            f"شدت: {row.severity}",
+            f"امتیاز: {float(row.score):.1f} از ۱۰۰",
+        ],
     )
     result = await _deliver(
         session,
@@ -385,7 +424,8 @@ async def notify_short_term_transition(
     previous_status: str,
     status: str,
 ) -> dict[str, Any]:
-    if status not in {"ACTIVE", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED"}:
+    allowed = {"ACTIVE", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "EXPIRED", "INVALIDATED"}
+    if status not in allowed:
         return {"status": "IGNORED", "reason": "non-notifiable lifecycle transition"}
     row = await session.get(ShortTermSignal, signal_id)
     if row is None:
@@ -398,33 +438,45 @@ async def notify_short_term_transition(
     )
     if category is not None and not category.enabled:
         return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
-    labels = {
-        "ACTIVE": "ورود به محدوده ورود",
-        "TP1_HIT": "هدف اول برخورد کرد",
-        "TP2_HIT": "هدف دوم برخورد کرد",
-        "TP3_HIT": "هدف سوم برخورد کرد؛ سناریو کامل شد",
-        "STOPPED": "حد ضرر برخورد کرد",
-    }
-    text = (
-        f"TITAN بروزرسانی سیگنال {contract.symbol} [{row.timeframe}]\n"
-        f"{row.direction} · {row.setup}\n"
-        f"وضعیت: {labels[status]} ({previous_status} → {status})\n"
-        f"Entry: {row.entry_low} - {row.entry_high}\n"
-        f"SL: {row.stop_loss} · TP1: {row.tp1} · TP2: {row.tp2 or '-'} · TP3: {row.tp3 or '-'}"
+    target_prices = {"TP1_HIT": row.tp1, "TP2_HIT": row.tp2, "TP3_HIT": row.tp3, "STOPPED": row.stop_loss}
+    origin_rows = (
+        await session.scalars(
+            select(TelegramDelivery).where(
+                TelegramDelivery.dedupe_key.like(f"short-term:{row.id}:%"),
+                TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
+                TelegramDelivery.status == "SENT",
+            )
+        )
+    ).all()
+    targets = (
+        list(category.chat_ids or settings.telegram_chat_ids)
+        if category is not None
+        else list(settings.telegram_chat_ids)
     )
+    reply_map = _origin_reply_map(origin_rows, targets)
+    if not reply_map:
+        return {"status": "ORIGINAL_MESSAGE_NOT_FOUND"}
+    targets = list(reply_map)
     return await _deliver(
         session,
         settings,
         dedupe_key=f"short-term-event:{row.id}:{status}",
         message_type="SHORT_TERM_OUTCOME",
-        text=text,
+        text=signal_outcome(
+            direction=row.direction,
+            symbol=contract.symbol,
+            event=status,
+            exit_price=target_prices.get(status),
+            timeframe=row.timeframe,
+        ),
         payload={
             "signal_id": row.id,
             "symbol": contract.symbol,
             "previous_status": previous_status,
             "status": status,
         },
-        chat_ids=list(category.chat_ids or settings.telegram_chat_ids) if category is not None else None,
+        chat_ids=targets,
+        reply_to_by_chat=_origin_reply_map(origin_rows, targets),
     )
 
 
@@ -436,23 +488,59 @@ async def notify_trade_event(
     symbol: str,
     event_type: str,
     details: dict[str, Any],
+    signal_id: str | None = None,
 ) -> dict[str, Any]:
     category = await session.scalar(
         select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
     )
     if category is not None and not category.enabled:
         return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
-    text = f"TITAN نتیجه معامله آزمایشی · {event_type} · {symbol}\n" + "\n".join(
-        f"{key}: {value}" for key, value in details.items()
+    targets = (
+        list(category.chat_ids or settings.telegram_chat_ids)
+        if category is not None
+        else list(settings.telegram_chat_ids)
+    )
+    origin_rows: list[TelegramDelivery] = []
+    if signal_id:
+        origin_rows = list(
+            (
+                await session.scalars(
+                    select(TelegramDelivery).where(
+                        TelegramDelivery.dedupe_key.like(f"signal:{signal_id}:%"),
+                        TelegramDelivery.message_type == "SIGNAL",
+                        TelegramDelivery.status == "SENT",
+                    )
+                )
+            ).all()
+        )
+    reply_map = _origin_reply_map(origin_rows, targets)
+    if not reply_map:
+        return {"status": "ORIGINAL_MESSAGE_NOT_FOUND"}
+    targets = list(reply_map)
+    exit_price = details.get("price", details.get("exit_price"))
+    text = signal_outcome(
+        direction=str(details.get("direction", "LONG")),
+        symbol=symbol,
+        event=event_type,
+        exit_price=exit_price,
     )
     return await _deliver(
         session,
         settings,
-        dedupe_key=f"trade:{trade_id}:{event_type}",
+        dedupe_key=(
+            f"signal-outcome:{signal_id}:{event_type}" if signal_id else f"trade:{trade_id}:{event_type}"
+        ),
         message_type="PAPER_TRADE",
         text=text,
-        payload={"trade_id": trade_id, "symbol": symbol, "event_type": event_type, **details},
-        chat_ids=list(category.chat_ids or settings.telegram_chat_ids) if category is not None else None,
+        payload={
+            "trade_id": trade_id,
+            "signal_id": signal_id,
+            "symbol": symbol,
+            "event_type": event_type,
+            **details,
+        },
+        chat_ids=targets,
+        reply_to_by_chat=_origin_reply_map(origin_rows, targets),
     )
 
 
@@ -474,6 +562,7 @@ async def retry_failed_deliveries(
         if not text:
             continue
         base_key = delivery.dedupe_key.rsplit(":", 1)[0]
+        reply_to = (delivery.payload or {}).get("reply_to_message_id")
         result = await _deliver(
             session,
             settings,
@@ -482,6 +571,7 @@ async def retry_failed_deliveries(
             text=str(text),
             payload=dict(delivery.payload or {}),
             chat_ids=[int(delivery.chat_id)],
+            reply_to_by_chat=({int(delivery.chat_id): int(reply_to)} if reply_to is not None else None),
         )
         attempted += 1
         sent += sum(1 for item in result.get("deliveries", []) if item.get("status") == "SENT")

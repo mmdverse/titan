@@ -272,6 +272,10 @@ async def test_short_term_service_persists_and_manages_lifecycle(database) -> No
         lifecycle = await update_short_term_lifecycle(database, now=now + timedelta(hours=1))
         assert lifecycle["checked"] >= 1
         assert lifecycle["stopped"] >= 1
+        assert any(
+            event["signal_id"] == signal.id and event["status"] == "STOPPED"
+            for event in lifecycle["transitions"]
+        )
         await session.refresh(signal)
         assert signal.status == "STOPPED"
 

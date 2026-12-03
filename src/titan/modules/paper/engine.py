@@ -378,11 +378,17 @@ async def update_open_positions(
                             holding_seconds=result["holding_seconds"],
                         )
                     )
+                if trade.signal_id:
+                    signal = await session.get(Signal, trade.signal_id)
+                    if signal is not None:
+                        signal.status = "STOPPED"
+                        signal.closed_at = close_time
                 result.update(
                     {
                         "trade_id": trade.id,
                         "signal_id": trade.signal_id,
                         "symbol": symbol,
+                        "direction": trade.direction,
                         "event_type": "STOP_LOSS",
                     }
                 )
@@ -419,6 +425,12 @@ async def update_open_positions(
                 trade.take_profits = targets
                 trade.details = state
                 if trade.signal_id:
+                    signal = await session.get(Signal, trade.signal_id)
+                    if signal is not None:
+                        signal.status = f"TP{state['tp_hits']}_HIT"
+                        if state["tp_hits"] >= 3:
+                            signal.status = "TP3_HIT"
+                            signal.closed_at = close_time
                     await _add_event(
                         session,
                         trade.signal_id,
@@ -431,6 +443,10 @@ async def update_open_positions(
                 events.append(
                     {
                         "trade_id": trade.id,
+                        "signal_id": trade.signal_id,
+                        "symbol": symbol,
+                        "direction": trade.direction,
+                        "event_type": f"TP{state['tp_hits']}",
                         "status": "PARTIAL",
                         "reason": f"TP{state['tp_hits']}",
                         "quantity": close_quantity,
@@ -510,6 +526,17 @@ async def run_paper_cycle(
         for signal in expired:
             signal.status = "EXPIRED"
             signal.closed_at = now
+            contract = await session.get(Contract, signal.contract_id)
+            outcome_events.append(
+                {
+                    "trade_id": 0,
+                    "signal_id": signal.id,
+                    "symbol": contract.symbol if contract else str(signal.contract_id),
+                    "direction": signal.direction,
+                    "event_type": "EXPIRED",
+                    "price": None,
+                }
+            )
         signals = (
             await session.scalars(
                 select(Signal).where(Signal.status.in_(["NEW", "PENDING"])).order_by(Signal.created_at)
@@ -522,8 +549,30 @@ async def run_paper_cycle(
             if not contract.is_crypto or not contract.is_active:
                 signal.status = "CANCELLED"
                 signal.closed_at = now
+                outcome_events.append(
+                    {
+                        "trade_id": 0,
+                        "signal_id": signal.id,
+                        "symbol": contract.symbol,
+                        "direction": signal.direction,
+                        "event_type": "CANCELLED",
+                        "price": None,
+                    }
+                )
                 continue
-            opened.append(await execute_signal(session, settings, account, signal, contract))
+            outcome = await execute_signal(session, settings, account, signal, contract)
+            opened.append(outcome)
+            if outcome.get("status") == "REJECTED":
+                outcome_events.append(
+                    {
+                        "trade_id": 0,
+                        "signal_id": signal.id,
+                        "symbol": contract.symbol,
+                        "direction": signal.direction,
+                        "event_type": "REJECTED",
+                        "price": None,
+                    }
+                )
         await session.flush()
     return {
         "account": account.name,

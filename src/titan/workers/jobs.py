@@ -183,15 +183,25 @@ async def run_paper_trading(database: Database, settings: Settings) -> dict[str,
         async with database.session() as session:
             for event in outcome_events:
                 event_type = str(event.get("event_type", ""))
-                if event_type not in {"TP1", "TP2", "TP3", "STOP_LOSS"}:
+                if event_type not in {
+                    "TP1",
+                    "TP2",
+                    "TP3",
+                    "STOP_LOSS",
+                    "EXPIRED",
+                    "INVALIDATED",
+                    "CANCELLED",
+                    "REJECTED",
+                }:
                     continue
                 notifications.append(
                     await notify_trade_event(
                         session,
                         settings,
-                        trade_id=int(event["trade_id"]),
+                        trade_id=int(event.get("trade_id") or 0),
                         symbol=str(event["symbol"]),
                         event_type=event_type,
+                        signal_id=str(event["signal_id"]) if event.get("signal_id") else None,
                         details={
                             key: value
                             for key, value in event.items()

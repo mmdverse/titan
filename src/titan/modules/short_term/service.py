@@ -411,7 +411,7 @@ async def update_short_term_lifecycle(
             )
         ).all()
         for row in rows:
-            previous_status = row.status
+            row_transitions: list[dict[str, str]] = []
             counts["checked"] += 1
             candles = await recent_candles(
                 session, row.contract_id, row.timeframe, limit=80, closed_only=True
@@ -422,6 +422,8 @@ async def update_short_term_lifecycle(
             if row.status == "NEW" and _aware(row.expires_at) < now and not subsequent:
                 row.status = "EXPIRED"
                 counts["expired"] += 1
+                row_transitions.append({"signal_id": row.id, "previous_status": "NEW", "status": "EXPIRED"})
+                transitions.extend(row_transitions)
                 continue
             activated = row.status != "NEW"
             target_level = {"NEW": 0, "ACTIVE": 0, "TP1_HIT": 1, "TP2_HIT": 2}.get(row.status, 0)
@@ -445,35 +447,45 @@ async def update_short_term_lifecycle(
                 tp3 = float(row.tp3) if row.tp3 is not None else None
                 if row.direction == "LONG":
                     if low <= stop:
+                        previous = row.status
                         row.status = "STOPPED"
                         counts["stopped"] += 1
+                        row_transitions.append(
+                            {"signal_id": row.id, "previous_status": previous, "status": "STOPPED"}
+                        )
                         break
                     reached = (
                         3 if tp3 and high >= tp3 else 2 if tp2 and high >= tp2 else 1 if high >= tp1 else 0
                     )
                 else:
                     if high >= stop:
+                        previous = row.status
                         row.status = "STOPPED"
                         counts["stopped"] += 1
+                        row_transitions.append(
+                            {"signal_id": row.id, "previous_status": previous, "status": "STOPPED"}
+                        )
                         break
                     reached = 3 if tp3 and low <= tp3 else 2 if tp2 and low <= tp2 else 1 if low <= tp1 else 0
                 if reached > target_level:
+                    previous = row.status
+                    target_status = {1: "TP1_HIT", 2: "TP2_HIT", 3: "TP3_HIT"}
+                    for level in range(target_level + 1, reached + 1):
+                        next_status = target_status[level]
+                        row.status = next_status
+                        row_transitions.append(
+                            {"signal_id": row.id, "previous_status": previous, "status": next_status}
+                        )
+                        previous = next_status
+                    counts["targets"] += reached - target_level
                     target_level = reached
-                    row.status = {1: "TP1_HIT", 2: "TP2_HIT", 3: "TP3_HIT"}[reached]
-                    counts["targets"] += 1
                     if reached == 3:
                         break
             if row.status == "NEW" and _aware(row.expires_at) < now:
                 row.status = "EXPIRED"
                 counts["expired"] += 1
-            if row.status != previous_status:
-                transitions.append(
-                    {
-                        "signal_id": row.id,
-                        "previous_status": previous_status,
-                        "status": row.status,
-                    }
-                )
+                row_transitions.append({"signal_id": row.id, "previous_status": "NEW", "status": "EXPIRED"})
+            transitions.extend(row_transitions)
         await session.flush()
     counts["transitions"] = transitions
     return counts
