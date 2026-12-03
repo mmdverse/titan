@@ -11,6 +11,11 @@ class Database:
         options: dict[str, object] = {"echo": settings.database_echo, "pool_pre_ping": True}
         if settings.is_sqlite:
             options["connect_args"] = {"timeout": 30}
+        else:
+            options["pool_size"] = settings.db_pool_size
+            options["max_overflow"] = settings.db_max_overflow
+            options["pool_timeout"] = settings.db_pool_timeout
+            options["pool_recycle"] = settings.db_pool_recycle
         self.engine: AsyncEngine = create_async_engine(settings.database_url, **options)
         self.session_factory = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
 
