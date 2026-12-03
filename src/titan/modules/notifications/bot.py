@@ -671,6 +671,8 @@ class TelegramCommandBot:
         return "\n".join(lines)
 
     async def _short_text(self, _: str = "") -> str:
+        from zoneinfo import ZoneInfo
+
         async with self.database.session() as session:
             rows = (
                 await session.execute(
@@ -678,17 +680,29 @@ class TelegramCommandBot:
                     .join(Contract, Contract.id == ShortTermSignal.contract_id)
                     .where(ShortTermSignal.status.in_(["NEW", "ACTIVE", "TP1_HIT", "TP2_HIT"]))
                     .order_by(ShortTermSignal.signal_time.desc())
-                    .limit(10)
+                    .limit(8)
                 )
             ).all()
         if not rows:
             return "سیگنال فعال کوتاه‌مدت وجود ندارد."
-        lines = ["سیگنال‌های کوتاه‌مدت"]
+
+        def fmt_num(val: Any) -> str:
+            if val is None:
+                return "-"
+            s = f"{float(val):.8f}".rstrip("0").rstrip(".")
+            return s or "0"
+
+        tehran_tz = ZoneInfo("Asia/Tehran")
+        lines = ["⚡ سیگنال‌های کوتاه‌مدت فعال\n"]
         for signal, contract in rows:
+            dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
+            sig_time = signal.signal_time.astimezone(tehran_tz).strftime("%Y-%m-%d %H:%M")
             lines.append(
-                f"{contract.symbol} [{signal.timeframe}] {signal.direction} {signal.setup}\n"
-                f"  score={signal.score} entry={signal.entry_low}..{signal.entry_high} "
-                f"SL={signal.stop_loss} TP1={signal.tp1} status={signal.status}"
+                f"{dir_fa} | {contract.symbol} [{signal.timeframe}]\n"
+                f"📊 امتیاز: {float(signal.score):.1f} | وضعیت: {signal.status}\n"
+                f"🎯 ورود: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
+                f"🛑 حد ضرر: {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
+                f"🕒 زمان (تهران): {sig_time}\n"
             )
         return "\n".join(lines)
 
