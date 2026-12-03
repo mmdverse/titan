@@ -71,3 +71,13 @@ async def test_universe_sync_discovers_new_and_deactivates_missing(database) -> 
         old = await session.scalar(select(Contract).where(Contract.symbol == "OLD-SWAP-USDT"))
         assert old is not None and not old.is_active
         assert old.tier == "EXCLUDED"
+
+    async with database.session() as session:
+        await sync_universe(
+            session,
+            {"contracts": [raw_contract("OLD-SWAP-USDT"), raw_contract("AAA-SWAP-USDT")]},
+            observed_at=observed,
+        )
+        relisted = await session.scalar(select(Contract).where(Contract.symbol == "OLD-SWAP-USDT"))
+        assert relisted is not None and relisted.is_active
+        assert relisted.metadata_json["_atl_generation"] == 1

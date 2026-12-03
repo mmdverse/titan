@@ -390,6 +390,7 @@ async def update_open_positions(
                         "symbol": symbol,
                         "direction": trade.direction,
                         "event_type": "STOP_LOSS",
+                        "final": True,
                     }
                 )
                 events.append(result)
@@ -465,6 +466,17 @@ async def update_open_positions(
                         when=close_time,
                         reason="TAKE_PROFIT",
                     )
+                    if events and events[-1].get("event_type") == f"TP{state['tp_hits']}":
+                        events[-1].update(
+                            {
+                                "final": True,
+                                "net_pnl_final": result["net_pnl"],
+                                "gross_pnl_final": result["gross_pnl"],
+                                "fees_final": result["fees"],
+                                "funding_final": result["funding"],
+                                "r_multiple_final": result["r_multiple"],
+                            }
+                        )
                     if trade.signal_id:
                         session.add(
                             SignalPerformance(

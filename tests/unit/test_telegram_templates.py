@@ -6,34 +6,62 @@ from sqlalchemy import select
 
 from titan.db.models import TelegramDelivery
 from titan.modules.notifications.telegram import _deliver, _origin_reply_map
-from titan.modules.notifications.templates import floor_message, signal_message, signal_outcome
+from titan.modules.notifications.templates import (
+    atl_message,
+    floor_message,
+    price,
+    signal_message,
+    signal_outcome,
+)
 
 
-def test_persian_signal_templates_are_short_and_structured() -> None:
-    long = signal_message(
-        direction="LONG",
-        symbol="BTC-SWAP-USDT",
-        entry=95000,
-        target=96200,
-        stop=94500,
-        score=85,
-        score_scale=100,
-    )
-    short = signal_message(
-        direction="SHORT",
-        symbol="BTC-SWAP-USDT",
-        entry=95000,
-        target=93800,
-        stop=95500,
-        score=0.85,
-        score_scale=1,
-    )
+def _signal(**overrides):
+    values = {
+        "direction": "LONG",
+        "symbol": "BTC-SWAP-USDT",
+        "timeframe": "5m",
+        "entry_low": 95000,
+        "entry_high": 95100,
+        "targets": [95400, 95800, 96300],
+        "stop": 94700,
+        "risk_reward": 2.5,
+        "score": 0.85,
+        "issued_at": "2026-12-02T12:00:00+00:00",
+        "expires_at": "2026-12-02T12:05:00+00:00",
+        "tick_size": "0.01",
+        "score_scale": 1,
+    }
+    values.update(overrides)
+    return signal_message(**values)
+
+
+def test_price_format_does_not_strip_integer_placeholders() -> None:
+    assert price(1_000_000) == "1,000,000"
+    assert price(95_000) == "95,000"
+    assert price("0.012300") == "0.0123"
+
+
+def test_signal_templates_include_only_real_fields_and_available_targets() -> None:
+    long = _signal()
+    short = _signal(direction="SHORT", targets=[93800, None, None], score=None, expires_at=None)
     assert "🟢 موقعیت لانگ" in long
     assert "ارز: <b>BTC/USDT</b>" in long
-    assert "نقطه ورود" in long and "نقطه خروج (TP)" in long and "حد ضرر (SL)" in long
-    assert "8.5 از ۱۰" in long
+    assert "تایم‌فریم: ۵ دقیقه" in long
+    assert "محدوده ورود: <b>95,000 – 95,100</b>" in long
+    assert "هدف سود ۱ (TP1)" in long and "هدف سود ۳ (TP3)" in long
+    assert "نسبت سود به ضرر: <b>۱:2.5</b>" in long
+    assert "اعتبار سیگنال: <b>8.5 از ۱۰</b>" in long
+    assert "زمان صدور:" in long and "اعتبار زمانی سیگنال تا:" in long
+    assert "به‌وقت تهران" in long
     assert "🔴 موقعیت شورت" in short
-    assert "8.5 از ۱۰" in short
+    assert "هدف سود ۱ (TP1)" in short
+    assert "هدف سود ۲ (TP2)" not in short
+    assert "اعتبار سیگنال" not in short and "اعتبار زمانی سیگنال تا" not in short
+    precise = _signal(
+        entry_low="1.234", entry_high="1.234", targets=["1.567", None, None], stop="1.111", tick_size="0.001"
+    )
+    assert "محدوده ورود: <b>1.234</b>" in precise
+    assert "TP1): <b>1.567</b>" in precise
 
 
 def test_floor_message_templates_are_persian_by_stage() -> None:
@@ -64,9 +92,27 @@ def test_floor_message_templates_are_persian_by_stage() -> None:
     assert "تایم‌فریم: ۱۵ دقیقه" in near
     assert "وضعیت: نزدیک‌شدن به سطح" in near
     assert "🟡 احتمال تشکیل کف قیمت" in probable
+    assert "دلایل شناسایی" in probable
     assert "جمع‌آوری نقدینگی" in probable
-    assert "هنوز برگشت قیمت تأیید نشده است" in probable
-    assert "Liquidity sweep" not in probable
+
+
+def test_atl_template_distinguishes_partial_history_and_uses_contract_tick_precision() -> None:
+    message = atl_message(
+        event_type="ATL_CONFIRMED",
+        symbol="XYZ-SWAP-USDT",
+        current_price="0.1234",
+        previous_atl="0.125",
+        new_atl="0.123",
+        history_first_at="2024-01-01 UTC",
+        history_complete=False,
+        timeframe="1m",
+        tick_size="0.001",
+    )
+    assert "ثبت پایین‌ترین قیمت جدید در داده‌های موجود" in message
+    assert "کف تاریخی قبلی: <b>0.125</b>" in message
+    assert "کف تاریخی جدید: <b>0.123</b>" in message
+    assert "پایین‌ترین قیمت در داده‌های موجود از" in message
+    assert "برگشت صعودی نیست" in message
 
 
 def test_signal_outcome_templates_cover_tp_stop_expiry_and_invalidation() -> None:
@@ -76,71 +122,71 @@ def test_signal_outcome_templates_cover_tp_stop_expiry_and_invalidation() -> Non
     stop = signal_outcome(direction="LONG", symbol="BTC-SWAP-USDT", event="STOPPED", exit_price=94500)
     expired = signal_outcome(direction="SHORT", symbol="ETH-SWAP-USDT", event="EXPIRED", exit_price=None)
     invalid = signal_outcome(direction="SHORT", symbol="ETH-SWAP-USDT", event="INVALIDATED", exit_price=None)
-    assert "حد سود اول فعال شد" in tp1 and "قیمت خروج: <b>96,200</b>" in tp1
+    assert "حد سود اول فعال شد" in tp1 and "قیمت تحقق: <b>96,200</b>" in tp1
     assert "حد سود دوم فعال شد" in tp2 and "شورت" in tp2
     assert "حد سود سوم فعال شد" in tp3
-    assert "حد ضرر فعال شد" in stop and "نتیجه: <b>ناموفق</b>" in stop
-    assert "سیگنال منقضی شد" in expired
-    assert "سیگنال باطل شد" in invalid
+    assert "حد ضرر فعال شد" in stop
+    assert "منقضی شد" in expired
+    assert "باطل شد" in invalid
+    final_loss = signal_outcome(
+        direction="LONG",
+        symbol="BTC-SWAP-USDT",
+        event="STOP_LOSS",
+        exit_price=94500,
+        realized_pnl="-12.5",
+        final=True,
+        tick_size="0.1",
+    )
+    assert "سود/زیان نهایی: <b>-12.5 USDT</b>" in final_loss
+    assert "نتیجه معامله: <b>زیان</b>" in final_loss
 
 
-async def test_telegram_delivery_replies_to_original_and_dedupes(settings, database) -> None:
+async def test_telegram_reply_payload_and_delivery_dedupe(settings, database) -> None:
     configured = settings.model_copy(
-        update={
-            "telegram_enabled": True,
-            "telegram_bot_token": "test-token",
-            "telegram_chat_ids": [12345],
-        }
+        update={"telegram_enabled": True, "telegram_bot_token": "test-token", "telegram_chat_ids": [12345]}
     )
-    route = respx.post("https://api.telegram.org/bottest-token/sendMessage").mock(
-        side_effect=[
-            Response(200, json={"ok": True, "result": {"message_id": 910}}),
-            Response(200, json={"ok": True, "result": {"message_id": 911}}),
-        ]
-    )
-    async with respx.mock:
-        async with database.session() as session:
-            original = await _deliver(
+    async with database.session() as session:
+        async with respx.mock:
+            route = respx.post("https://api.telegram.org/bottest-token/sendMessage").mock(
+                return_value=Response(200, json={"ok": True, "result": {"message_id": 900}})
+            )
+            first = await _deliver(
                 session,
                 configured,
-                dedupe_key="short-term:signal-1",
-                message_type="SHORT_TERM_SIGNAL",
-                text="<b>سیگنال</b>",
-                payload={"signal_id": "signal-1"},
+                dedupe_key="test-event",
+                message_type="SIGNAL_OUTCOME",
+                text="<b>هدف</b>",
+                payload={"signal_id": "s1"},
                 chat_ids=[12345],
+                reply_to_by_chat={12345: 812},
             )
-            original_delivery = await session.scalar(
-                select(TelegramDelivery).where(TelegramDelivery.message_type == "SHORT_TERM_SIGNAL")
-            )
-            assert original_delivery is not None
-            reply_map = _origin_reply_map([original_delivery], [12345])
-            outcome = await _deliver(
+            second = await _deliver(
                 session,
                 configured,
-                dedupe_key="short-term-event:signal-1:TP1_HIT",
-                message_type="SHORT_TERM_OUTCOME",
-                text="<b>حد سود فعال شد</b>",
-                payload={"signal_id": "signal-1", "status": "TP1_HIT"},
+                dedupe_key="test-event",
+                message_type="SIGNAL_OUTCOME",
+                text="<b>هدف</b>",
+                payload={"signal_id": "s1"},
                 chat_ids=[12345],
-                reply_to_by_chat=reply_map,
+                reply_to_by_chat={12345: 812},
             )
-            duplicate = await _deliver(
-                session,
-                configured,
-                dedupe_key="short-term-event:signal-1:TP1_HIT",
-                message_type="SHORT_TERM_OUTCOME",
-                text="<b>حد سود فعال شد</b>",
-                payload={"signal_id": "signal-1", "status": "TP1_HIT"},
-                chat_ids=[12345],
-                reply_to_by_chat=reply_map,
-            )
-        assert original["deliveries"][0]["status"] == "SENT"
-        assert outcome["deliveries"][0]["status"] == "SENT"
-        assert duplicate["deliveries"][0]["status"] == "DUPLICATE"
-        assert route.call_count == 2
-        assert route.calls[1].request.read()
+        assert first["deliveries"][0]["status"] == "SENT"
+        assert second["deliveries"][0]["status"] == "DUPLICATE"
+        assert route.call_count == 1
         import json
 
-        reply_payload = json.loads(route.calls[1].request.content)
-        assert reply_payload["reply_to_message_id"] == 910
-        assert original_delivery.telegram_message_id == "910"
+        payload = json.loads(route.calls[0].request.content)
+        assert payload["reply_to_message_id"] == 812
+        assert payload["parse_mode"] == "HTML"
+        rows = (await session.scalars(select(TelegramDelivery))).all()
+        assert rows[0].telegram_message_id == "900"
+
+
+def test_origin_message_ids_are_mapped_per_chat() -> None:
+    from types import SimpleNamespace
+
+    rows = [
+        SimpleNamespace(chat_id="100", telegram_message_id="45"),
+        SimpleNamespace(chat_id="200", telegram_message_id="88"),
+    ]
+    assert _origin_reply_map(rows, [200, 300, 100]) == {200: 88, 100: 45}

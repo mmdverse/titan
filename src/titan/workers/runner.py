@@ -14,6 +14,7 @@ from titan.workers.jobs import (
     discover_universe,
     retry_telegram_notifications,
     run_anomaly_monitor,
+    run_atl_monitor,
     run_core_intelligence,
     run_floor_evaluation,
     run_floor_monitor,
@@ -73,6 +74,12 @@ class TitanWorker:
             lambda: sync_shared_market_data(self.database, self.client, self.settings),
             self.settings.market_data_sync_interval_seconds,
             1800,
+        )
+        self._add(
+            "atl-monitor",
+            lambda: run_atl_monitor(self.database, self.client, self.settings, batch_size=100),
+            60,
+            180,
         )
         self._add(
             "floor-monitor",

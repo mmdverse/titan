@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, select
 from titan.core.config import Settings
 from titan.db.models import (
     Contract,
+    Exchange,
     FloorSettings,
     MarketCandle,
     MarketTicker,
@@ -588,6 +589,68 @@ async def run_short_term_signals(
         },
     }
     return summary
+
+
+async def run_atl_monitor(
+    database: Database,
+    client: ToobitPublicClient,
+    settings: Settings,
+    *,
+    batch_size: int = 30,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Rotate across every active crypto perpetual; page lifetime history back to its start."""
+    from titan.modules.atl.engine import scan_atl_contract
+    from titan.modules.notifications.telegram import dispatch_atl_alerts
+
+    now = now or await client.server_time()
+    cursor = await _cursor(database, "atl-monitor")
+    async with database.session() as session:
+        base_query = (
+            select(Contract)
+            .join(Exchange, Exchange.id == Contract.exchange_id)
+            .where(
+                Exchange.code == "toobit",
+                Exchange.is_active.is_(True),
+                Contract.is_active.is_(True),
+                Contract.trading_status == "TRADING",
+                Contract.is_crypto.is_(True),
+                Contract.contract_type == "PERPETUAL",
+            )
+            .order_by(Contract.id)
+        )
+        contracts = list(
+            (await session.scalars(base_query.where(Contract.id > cursor).limit(batch_size))).all()
+        )
+        if len(contracts) < batch_size:
+            remaining = batch_size - len(contracts)
+            wrapped = list(
+                (await session.scalars(base_query.where(Contract.id <= cursor).limit(remaining))).all()
+            )
+            contracts.extend(wrapped)
+        if not contracts and cursor:
+            contracts = list((await session.scalars(base_query.limit(batch_size))).all())
+        reports = [await scan_atl_contract(session, client, contract, now=now) for contract in contracts]
+        event_ids = [event_id for report in reports for event_id in report.get("events", [])]
+        notifications = await dispatch_atl_alerts(session, settings, event_ids) if event_ids else []
+        next_cursor = contracts[-1].id if contracts else cursor
+    if contracts:
+        await _save_cursor(database, "atl-monitor", next_cursor)
+    async with database.session() as session:
+        from titan.modules.atl.engine import atl_history_inventory
+
+        inventory = await atl_history_inventory(session)
+    return {
+        "status": "COMPLETED",
+        "batch_contracts": len(contracts),
+        "next_after_id": next_cursor,
+        "reports": reports,
+        "history_inventory": inventory,
+        "notifications": {
+            "attempted": len(notifications),
+            "sent": sum(1 for result in notifications if result.get("status") == "PROCESSED"),
+        },
+    }
 
 
 async def run_market_overview(database: Database, settings: Settings) -> dict[str, Any]:

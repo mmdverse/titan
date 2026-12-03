@@ -105,7 +105,7 @@ async def test_paper_opens_and_closes_on_stop(database, settings) -> None:
                 open_time=entry_time + timedelta(minutes=1),
                 close_time=entry_time + timedelta(hours=1),
                 open=Decimal("100"),
-                high=Decimal("101"),
+                high=Decimal("106"),
                 low=Decimal("94"),
                 close=Decimal("95"),
                 volume=Decimal("10"),
@@ -120,6 +120,11 @@ async def test_paper_opens_and_closes_on_stop(database, settings) -> None:
         assert trade.status == "CLOSED"
         assert trade.details["exit_reason"] == "STOP_LOSS"
         assert float(trade.net_pnl) < 0
+        assert not any(target.get("hit") for target in trade.take_profits)
+        assert any(event["reason"] == "STOP_LOSS" for event in events)
+        stop_event = next(event for event in events if event.get("event_type") == "STOP_LOSS")
+        assert stop_event["final"] is True
+        assert stop_event["net_pnl"] == float(trade.net_pnl)
         assert any(event["status"] == "CLOSED" for event in events)
 
 
@@ -150,7 +155,7 @@ async def test_paper_takes_profits_without_double_counting_entry_fee(database, s
             )
         )
         await session.flush()
-        await update_open_positions(session, settings, account)
+        events = await update_open_positions(session, settings, account)
         await session.flush()
         await session.refresh(trade)
         await session.refresh(account)
@@ -159,3 +164,6 @@ async def test_paper_takes_profits_without_double_counting_entry_fee(database, s
         assert float(trade.net_pnl) > 0
         assert float(account.balance) == pytest.approx(starting_balance + float(trade.net_pnl))
         assert float(account.equity) == pytest.approx(float(account.balance))
+        final_tp = next(event for event in events if event.get("event_type") == "TP2")
+        assert final_tp["final"] is True
+        assert final_tp["net_pnl_final"] == pytest.approx(float(trade.net_pnl))

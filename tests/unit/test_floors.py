@@ -233,4 +233,5 @@ async def test_floor_api_settings_and_monitor_are_available(api_client, database
         "TRADE_SIGNALS",
         "FLOOR_ALERTS",
         "MARKET_ANOMALIES",
+        "ATL_ALERTS",
     }

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.core.config import Settings
 from titan.db.models import (
+    ATLAlert,
     Contract,
     FloorAlert,
     MarketAnomaly,
@@ -20,14 +21,15 @@ from titan.db.models import (
     TelegramDelivery,
 )
 from titan.modules.notifications.templates import (
+    atl_message,
     floor_message,
     market_message,
-    price,
     signal_message,
     signal_outcome,
+    technical_name_fa,
 )
 
-CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES")
+CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES", "ATL_ALERTS")
 _send_lock = asyncio.Lock()
 _last_chat_send: dict[int, float] = {}
 
@@ -51,7 +53,7 @@ async def get_notification_settings(
         if category not in result:
             row = NotificationSetting(
                 category=category,
-                enabled=bool(settings.telegram_enabled),
+                enabled=bool(settings.telegram_enabled) and category != "ATL_ALERTS",
                 sensitivity="BALANCED",
                 min_score=55,
                 timeframes=[],
@@ -77,16 +79,20 @@ def notification_dict(row: NotificationSetting) -> dict[str, Any]:
     }
 
 
-def _signal_text(signal: Signal, symbol: str) -> str:
-    targets = [value for value in (signal.tp1, signal.tp2, signal.tp3) if value is not None]
-    target_text = " / ".join(price(value) for value in targets) or "—"
+def _signal_text(signal: Signal, symbol: str, tick_size: Any = None) -> str:
     return signal_message(
         direction=signal.direction,
         symbol=symbol,
-        entry=(signal.entry_low + signal.entry_high) / 2,
-        target=target_text,
+        timeframe=signal.timeframe,
+        entry_low=signal.entry_low,
+        entry_high=signal.entry_high,
+        targets=[signal.tp1, signal.tp2, signal.tp3],
         stop=signal.stop_loss,
+        risk_reward=signal.risk_reward,
         score=signal.signal_score,
+        issued_at=signal.created_at or signal.data_timestamp,
+        expires_at=signal.expires_at,
+        tick_size=tick_size,
         score_scale=1.0,
     )
 
@@ -199,12 +205,13 @@ async def notify_signal(
     )
     if category is not None and not category.enabled:
         return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
+    contract = await session.get(Contract, signal.contract_id)
     return await _deliver(
         session,
         settings,
         dedupe_key=f"signal:{signal.id}",
         message_type="SIGNAL",
-        text=_signal_text(signal, symbol),
+        text=_signal_text(signal, symbol, contract.tick_size if contract is not None else None),
         payload={"signal_id": signal.id, "symbol": symbol, "direction": signal.direction},
         chat_ids=(list(category.chat_ids or settings.telegram_chat_ids) if category is not None else None),
     )
@@ -228,6 +235,43 @@ def _floor_text(alert: FloorAlert, symbol: str) -> str:
         reasons=reasons,
         confirming_timeframes=cluster_tfs,
     )
+
+
+async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: int) -> dict[str, Any]:
+    row = await session.get(ATLAlert, alert_id)
+    if row is None:
+        return {"status": "NOT_FOUND"}
+    contract = await session.get(Contract, row.contract_id)
+    if contract is None:
+        return {"status": "NOT_FOUND"}
+    category = (await get_notification_settings(session, settings))["ATL_ALERTS"]
+    if not category.enabled:
+        return {"status": "DISABLED", "category": "ATL_ALERTS"}
+    text = atl_message(
+        event_type=row.event_type,
+        symbol=contract.symbol,
+        current_price=row.current_price,
+        previous_atl=row.previous_atl,
+        new_atl=row.new_atl,
+        history_first_at=row.history_first_at,
+        history_complete=row.history_is_complete,
+        timeframe=row.timeframe,
+        tick_size=contract.tick_size,
+        penetration_low=(row.details or {}).get("penetration_low"),
+    )
+    result = await _deliver(
+        session,
+        settings,
+        dedupe_key=f"atl-alert:{row.event_key}",
+        message_type="ATL_ALERT",
+        text=text,
+        payload={"alert_id": row.id, "contract_id": row.contract_id, "event_type": row.event_type},
+        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
+    )
+    if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
+        row.notified_at = datetime.now(tz=UTC)
+        await session.flush()
+    return result
 
 
 async def notify_floor_alert(session: AsyncSession, settings: Settings, alert_id: int) -> dict[str, Any]:
@@ -291,8 +335,8 @@ async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: 
         "⚠️ ناهنجاری بازار",
         [
             f"ارز: {contract.symbol}",
-            f"نوع: {row.anomaly_type}",
-            f"شدت: {row.severity}",
+            f"نوع: {technical_name_fa(row.anomaly_type)}",
+            f"شدت: {technical_name_fa(row.severity)}",
             f"امتیاز: {float(row.score):.1f} از ۱۰۰",
         ],
     )
@@ -310,16 +354,20 @@ async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: 
     return result
 
 
-def _short_term_text(signal: ShortTermSignal, symbol: str) -> str:
-    targets = [value for value in (signal.tp1, signal.tp2, signal.tp3) if value is not None]
-    target_text = " / ".join(price(value) for value in targets) or "—"
+def _short_term_text(signal: ShortTermSignal, symbol: str, tick_size: Any = None) -> str:
     return signal_message(
         direction=signal.direction,
         symbol=symbol,
-        entry=(signal.entry_low + signal.entry_high) / 2,
-        target=target_text,
+        timeframe=signal.timeframe,
+        entry_low=signal.entry_low,
+        entry_high=signal.entry_high,
+        targets=[signal.tp1, signal.tp2, signal.tp3],
         stop=signal.stop_loss,
+        risk_reward=signal.risk_reward,
         score=signal.score,
+        issued_at=signal.signal_time,
+        expires_at=signal.expires_at,
+        tick_size=tick_size,
         score_scale=100.0,
     )
 
@@ -339,8 +387,8 @@ async def notify_market_condition(
     text = market_message(
         "📊 وضعیت کلی بازار",
         [
-            f"شرط بازار: {row.condition_type}",
-            f"شدت: {row.severity}",
+            f"شرط بازار: {technical_name_fa(row.condition_type)}",
+            f"شدت: {technical_name_fa(row.severity)}",
             f"امتیاز: {float(row.score):.1f} از ۱۰۰",
         ],
     )
@@ -393,7 +441,7 @@ async def notify_short_term_signal(
         settings,
         dedupe_key=f"short-term:{row.id}",
         message_type="SHORT_TERM_SIGNAL",
-        text=_short_term_text(row, contract.symbol),
+        text=_short_term_text(row, contract.symbol, contract.tick_size),
         payload={
             "signal_id": row.id,
             "symbol": contract.symbol,
@@ -468,6 +516,7 @@ async def notify_short_term_transition(
             event=status,
             exit_price=target_prices.get(status),
             timeframe=row.timeframe,
+            tick_size=contract.tick_size,
         ),
         payload={
             "signal_id": row.id,
@@ -501,7 +550,11 @@ async def notify_trade_event(
         else list(settings.telegram_chat_ids)
     )
     origin_rows: list[TelegramDelivery] = []
+    outcome_tick_size = None
     if signal_id:
+        signal_row = await session.get(Signal, signal_id)
+        signal_contract = await session.get(Contract, signal_row.contract_id) if signal_row else None
+        outcome_tick_size = signal_contract.tick_size if signal_contract is not None else None
         origin_rows = list(
             (
                 await session.scalars(
@@ -523,6 +576,9 @@ async def notify_trade_event(
         symbol=symbol,
         event=event_type,
         exit_price=exit_price,
+        realized_pnl=details.get("net_pnl_final", details.get("net_pnl")),
+        final=bool(details.get("final")),
+        tick_size=outcome_tick_size,
     )
     return await _deliver(
         session,
@@ -580,6 +636,12 @@ async def retry_failed_deliveries(
     return {"attempted": attempted, "sent": sent}
 
 
+async def dispatch_atl_alerts(
+    session: AsyncSession, settings: Settings, alert_ids: list[int]
+) -> list[dict[str, Any]]:
+    return [await notify_atl_alert(session, settings, alert_id) for alert_id in alert_ids]
+
+
 async def dispatch_floor_alerts(
     session: AsyncSession, settings: Settings, alert_ids: list[int]
 ) -> list[dict[str, Any]]:
@@ -595,12 +657,14 @@ async def dispatch_anomalies(
 __all__ = [
     "CATEGORIES",
     "dispatch_anomalies",
+    "dispatch_atl_alerts",
     "dispatch_floor_alerts",
     "dispatch_market_conditions",
     "dispatch_short_term_signals",
     "get_notification_settings",
     "notification_dict",
     "notify_anomaly",
+    "notify_atl_alert",
     "notify_floor_alert",
     "notify_market_condition",
     "notify_short_term_signal",

@@ -161,6 +161,18 @@ async def sync_universe(
         else:
             updated += 1
 
+        metadata_json = dict(spec.raw)
+        if not is_new:
+            previous_metadata = contract.metadata_json or {}
+            try:
+                history_generation = int(previous_metadata.get("_atl_generation", 0) or 0)
+            except (TypeError, ValueError):
+                history_generation = 0
+            if not contract.is_active and spec.is_active:
+                history_generation += 1
+            if history_generation:
+                metadata_json["_atl_generation"] = history_generation
+
         contract.internal_symbol = spec.internal_symbol
         contract.base_asset = spec.base_asset
         contract.quote_asset = spec.quote_asset
@@ -179,7 +191,7 @@ async def sync_universe(
         contract.max_leverage = spec.max_leverage
         contract.listed_at = spec.listed_at
         contract.last_seen_at = observed_at
-        contract.metadata_json = spec.raw
+        contract.metadata_json = metadata_json
 
         if not spec.is_active:
             contract.tier = AssetTier.EXCLUDED

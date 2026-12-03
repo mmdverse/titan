@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html import escape
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 def symbol_fa(symbol: str) -> str:
@@ -38,8 +40,25 @@ def price(value: Any) -> str:
         places = 6
     else:
         places = 8
-    rendered = f"{number:,.{places}f}".rstrip("0").rstrip(".")
-    return rendered
+    rendered = f"{number:,.{places}f}"
+    return rendered.rstrip("0").rstrip(".") if places else rendered
+
+
+def price_with_tick(value: Any, tick_size: Any = None) -> str:
+    if value is None or tick_size in (None, ""):
+        return price(value)
+    try:
+        number = Decimal(str(value))
+        tick = Decimal(str(tick_size))
+        if not number.is_finite() or not tick.is_finite() or tick <= 0:
+            return price(value)
+        quantized = (number / tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
+        exponent = tick.normalize().as_tuple().exponent
+        decimals = max(0, -exponent) if isinstance(exponent, int) else 0
+        rendered = f"{quantized:,.{decimals}f}"
+        return rendered.rstrip("0").rstrip(".") if decimals else rendered
+    except (InvalidOperation, ValueError, TypeError):
+        return price(value)
 
 
 def score_out_of_ten(value: Any, *, source_scale: float = 100.0) -> str:
@@ -64,23 +83,85 @@ def timeframe_fa(value: str) -> str:
     return names.get(value, escape(value))
 
 
+def timestamp_fa(value: Any) -> str:
+    if value is None:
+        return ""
+    moment: datetime | None = value if isinstance(value, datetime) else None
+    if moment is None and isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return escape(value.replace(" UTC", " به‌وقت هماهنگ جهانی"))
+    if moment is None:
+        return escape(str(value))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return escape(moment.astimezone(ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d %H:%M")) + " به‌وقت تهران"
+
+
 def signal_message(
-    *, direction: str, symbol: str, entry: Any, target: Any, stop: Any, score: Any, score_scale: float = 100.0
+    *,
+    direction: str,
+    symbol: str,
+    timeframe: str,
+    entry_low: Any,
+    entry_high: Any,
+    targets: list[Any],
+    stop: Any,
+    risk_reward: Any,
+    score: Any,
+    issued_at: Any,
+    expires_at: Any,
+    tick_size: Any = None,
+    score_scale: float = 100.0,
 ) -> str:
     long = direction.upper() in {"LONG", "BUY"}
     title = "🟢 موقعیت لانگ" if long else "🔴 موقعیت شورت"
-    return (
-        f"<b>{title}</b>\n\n"
-        f"ارز: <b>{symbol_fa(symbol)}</b>\n"
-        f"نقطه ورود: <b>{price(entry)}</b>\n"
-        f"نقطه خروج (TP): <b>{price(target)}</b>\n"
-        f"حد ضرر (SL): <b>{price(stop)}</b>\n"
-        f"اعتبار سیگنال: <b>{score_out_of_ten(score, source_scale=score_scale)} از ۱۰</b>"
+    if entry_low == entry_high:
+        entry_text = price_with_tick(entry_low, tick_size)
+    else:
+        entry_text = f"{price_with_tick(entry_low, tick_size)} – {price_with_tick(entry_high, tick_size)}"
+    lines = [
+        f"<b>{title}</b>",
+        "",
+        f"ارز: <b>{symbol_fa(symbol)}</b>",
+        f"تایم‌فریم: {timeframe_fa(timeframe)}",
+        f"محدوده ورود: <b>{entry_text}</b>",
+    ]
+    ordinals = ("۱", "۲", "۳")
+    lines.extend(
+        f"هدف سود {ordinals[index]} (TP{index + 1}): <b>{price_with_tick(target, tick_size)}</b>"
+        for index, target in enumerate(targets[:3])
+        if target is not None
     )
+    if stop is not None:
+        lines.append(f"حد ضرر (SL): <b>{price_with_tick(stop, tick_size)}</b>")
+    if risk_reward is not None:
+        try:
+            rr = Decimal(str(risk_reward))
+            if rr.is_finite() and rr > 0:
+                lines.append(f"نسبت سود به ضرر: <b>۱:{price(rr)}</b>")
+        except (InvalidOperation, ValueError):
+            pass
+    if score is not None:
+        lines.append(f"اعتبار سیگنال: <b>{score_out_of_ten(score, source_scale=score_scale)} از ۱۰</b>")
+    if issued_at is not None:
+        lines.append(f"زمان صدور: {timestamp_fa(issued_at)}")
+    if expires_at is not None:
+        lines.append(f"اعتبار زمانی سیگنال تا: {timestamp_fa(expires_at)}")
+    return "\n".join(lines)
 
 
 def signal_outcome(
-    *, direction: str, symbol: str, event: str, exit_price: Any, timeframe: str | None = None
+    *,
+    direction: str,
+    symbol: str,
+    event: str,
+    exit_price: Any,
+    timeframe: str | None = None,
+    realized_pnl: Any = None,
+    final: bool = False,
+    tick_size: Any = None,
 ) -> str:
     direction_fa = "لانگ" if direction.upper() in {"LONG", "BUY"} else "شورت"
     normalized = event.upper()
@@ -100,12 +181,18 @@ def signal_outcome(
     else:
         title, result = "🔔 به‌روزرسانی سیگنال", "در حال پیگیری"
     suffix = f"\nتایم‌فریم: {timeframe_fa(timeframe)}" if timeframe else ""
-    return (
-        f"<b>{title}</b>\n\n"
-        f"سیگنال: {direction_fa} <b>{symbol_fa(symbol)}</b>{suffix}\n"
-        f"قیمت خروج: <b>{price(exit_price)}</b>\n"
-        f"نتیجه: <b>{result}</b>"
-    )
+    price_label = "قیمت تحقق" if normalized.startswith("TP") else "قیمت خروج"
+    lines = [f"<b>{title}</b>", "", f"سیگنال: {direction_fa} <b>{symbol_fa(symbol)}</b>{suffix}"]
+    if exit_price is not None:
+        lines.append(f"{price_label}: <b>{price_with_tick(exit_price, tick_size)}</b>")
+    if realized_pnl is not None:
+        pnl_value = Decimal(str(realized_pnl))
+        pnl_label = "سود/زیان نهایی" if final else "سود/زیان تحقق‌یافته در این مرحله"
+        lines.append(f"{pnl_label}: <b>{price(pnl_value)} USDT</b>")
+        if final:
+            result = "سود" if pnl_value > 0 else "زیان" if pnl_value < 0 else "سربه‌سر"
+    lines.append(f"نتیجه معامله: <b>{result}</b>")
+    return "\n".join(lines)
 
 
 def _reason_fa(reason: str) -> str:
@@ -212,6 +299,107 @@ def technical_name_fa(value: str) -> str:
         "HIGH": "زیاد",
     }
     return names.get(value.upper(), "رویداد بازار")
+
+
+def atl_message(
+    *,
+    event_type: str,
+    symbol: str,
+    current_price: Any,
+    previous_atl: Any,
+    new_atl: Any,
+    history_first_at: Any,
+    history_complete: bool,
+    timeframe: str,
+    tick_size: Any = None,
+    penetration_low: Any = None,
+) -> str:
+    def fmt(value: Any) -> str:
+        return price_with_tick(value, tick_size)
+
+    if history_complete:
+        history_label = f"تاریخچه بررسی‌شده از: {timestamp_fa(history_first_at)}"
+        floor_label = "کف تاریخی"
+    else:
+        first_seen = timestamp_fa(history_first_at) if history_first_at else "نامشخص"
+        history_label = f"پایین‌ترین قیمت در داده‌های موجود از: {first_seen}"
+        floor_label = "پایین‌ترین قیمت در داده‌های موجود"
+    if event_type == "ATL_NEAR":
+        title = (
+            "🔻 هشدار نزدیک‌شدن به کف تاریخی" if history_complete else "🔻 نزدیک‌شدن به پایین‌ترین قیمت موجود"
+        )
+        distance = None
+        try:
+            distance = (
+                (Decimal(str(current_price)) - Decimal(str(previous_atl))) / Decimal(str(previous_atl)) * 100
+            )
+        except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+            pass
+        lines = [
+            f"<b>{title}</b>",
+            "",
+            f"ارز: <b>{symbol_fa(symbol)}</b>",
+            f"قیمت فعلی: <b>{fmt(current_price)}</b>",
+            f"{floor_label}: <b>{fmt(previous_atl)}</b>",
+        ]
+        if distance is not None:
+            lines.append(f"فاصله تا کف تاریخی: <b>{price(distance)}٪</b>")
+        lines.extend(
+            [
+                f"تاریخچه: {history_label}",
+                f"تایم‌فریم تشخیص: {timeframe_fa(timeframe)}",
+                "وضعیت: نزدیک‌شدن به ATL؛ این هشدار سیگنال خرید نیست.",
+            ]
+        )
+    elif event_type == "ATL_POTENTIAL_BREAK":
+        title = "🟡 احتمال شکست کف تاریخی" if history_complete else "🟡 نفوذ زیر پایین‌ترین قیمت موجود"
+        lines = [
+            f"<b>{title}</b>",
+            "",
+            f"ارز: <b>{symbol_fa(symbol)}</b>",
+            f"{floor_label} قبلی: <b>{fmt(previous_atl)}</b>",
+            f"قیمت فعلی: <b>{fmt(current_price)}</b>",
+        ]
+        if penetration_low is not None:
+            lines.append(f"کمترین قیمت نفوذ: <b>{fmt(penetration_low)}</b>")
+        lines.extend(
+            [
+                f"تاریخچه: {history_label}",
+                f"تایم‌فریم تشخیص: {timeframe_fa(timeframe)}",
+                "وضعیت: قیمت به زیر سطح نفوذ کرده، اما شکست با کندل بسته‌شده تأیید نشده است.",
+            ]
+        )
+    else:
+        break_pct = None
+        try:
+            break_pct = (
+                (Decimal(str(previous_atl)) - Decimal(str(new_atl))) / Decimal(str(previous_atl)) * 100
+            )
+        except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+            pass
+        title = (
+            "🚨 ثبت کف تاریخی جدید (ATL)"
+            if history_complete
+            else "🚨 ثبت پایین‌ترین قیمت جدید در داده‌های موجود"
+        )
+        lines = [
+            f"<b>{title}</b>",
+            "",
+            f"ارز: <b>{symbol_fa(symbol)}</b>",
+            f"قیمت فعلی: <b>{fmt(current_price)}</b>",
+            f"کف تاریخی قبلی: <b>{fmt(previous_atl)}</b>",
+            f"کف تاریخی جدید: <b>{fmt(new_atl)}</b>",
+        ]
+        if break_pct is not None:
+            lines.append(f"میزان شکست کف قبلی: <b>{price(break_pct)}٪</b>")
+        lines.extend(
+            [
+                f"تاریخچه: {history_label}",
+                f"تایم‌فریم تشخیص: {timeframe_fa(timeframe)}",
+                "وضعیت: کف جدید ثبت شد؛ به‌تنهایی به‌معنای برگشت صعودی نیست.",
+            ]
+        )
+    return "\n".join(lines)
 
 
 def market_message(title: str, lines: list[str]) -> str:

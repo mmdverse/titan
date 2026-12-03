@@ -574,6 +574,79 @@ class FloorSettings(Base, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
+class ATLContractState(Base, TimestampMixin):
+    __tablename__ = "atl_contract_states"
+    __table_args__ = (UniqueConstraint("contract_id", name="uq_atl_contract_state"),)
+
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    contract_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="BOOTSTRAPPING", nullable=False)
+    history_timeframe: Mapped[str] = mapped_column(String(8), default="1d", nullable=False)
+    history_cursor_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    history_first_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    history_exhausted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    history_has_gaps: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    history_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    atl_price: Mapped[Decimal | None] = mapped_column(Price)
+    atl_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    provisional_low: Mapped[Decimal | None] = mapped_column(Price)
+    provisional_low_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_1m_candle_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_price: Mapped[Decimal | None] = mapped_column(Price)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+class ATLHistoricalCandle(Base):
+    __tablename__ = "atl_historical_candles"
+    __table_args__ = (
+        UniqueConstraint(
+            "contract_id",
+            "contract_fingerprint",
+            "timeframe",
+            "open_time",
+            name="uq_atl_history_contract_fingerprint_time",
+        ),
+        Index("ix_atl_history_lookup", "contract_id", "contract_fingerprint", "open_time"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
+    contract_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    open_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    close: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    volume: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    source: Mapped[str] = mapped_column(String(30), default="toobit-rest", nullable=False)
+
+
+class ATLAlert(Base):
+    __tablename__ = "atl_alerts"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_atl_alert_event_key"),
+        Index("ix_atl_alert_contract_time", "contract_id", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    event_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    current_price: Mapped[Decimal | None] = mapped_column(Price)
+    previous_atl: Mapped[Decimal | None] = mapped_column(Price)
+    new_atl: Mapped[Decimal | None] = mapped_column(Price)
+    history_first_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    history_is_complete: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), default="1m", nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class NotificationSetting(Base, TimestampMixin):
     __tablename__ = "notification_settings"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
