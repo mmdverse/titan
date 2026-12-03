@@ -21,7 +21,7 @@
 
 - Ruff checks passed for touched source, tests and migration.
 - Mypy passed for 78 source files.
-- Pytest: **92 passed**.
+- Pytest: **92 passed**, including the full suite after the ATL batch-size change (`5442f3b`).
 - Alembic `upgrade head` completed against a fresh SQLite database, including the new ATL tables.
 - ATL unit tests cover history bootstrap and persistence, gaps/partial coverage, missing history, API recovery, contract fingerprint reset, wick-only provisional break, confirmed close-below break, and event deduplication.
 - Telegram tests cover Persian signal formats, omitted missing TP/score/expiry values, contract tick precision, all outcome types, final PnL presentation, persisted message-ID reply payload, and deduplication.
@@ -29,4 +29,10 @@
 
 ## Deployment / safety status
 
-The local implementation is not deployed. A non-interactive SSH attempt to `root@45.146.241.205` was rejected (`Permission denied (publickey,password)`); this workspace has no installed SSH key for that host. I did not use or repeat a password, and did not change the production host. Production safety settings therefore remain as last verified: `FLOOR_ALERTS`, `TRADE_SIGNALS`, and `MARKET_ANOMALIES` disabled; floor and short-term signal engines disabled. The ATL migration/worker must be deployed after key-based access is provisioned, and the ATL notification category should remain disabled until coverage and message review are complete.
+The implementation is deployed at `/opt/titan` on `root@45.146.241.205`, commit `5442f3b` (`fix: bound ATL worker batches for timely commits`), pushed to `origin/main`. Migration `e0f6a1b2c3d4` is at head. Postgres, Redis and the worker were running after rollout; the worker started Telegram long polling for one allowed chat.
+
+A production safety check immediately after deployment confirmed every notification category (`MARKET_ANOMALIES`, `TRADE_SIGNALS`, `FLOOR_ALERTS`, `ATL_ALERTS`) disabled, and floor and short-term engines disabled. No recent Telegram deliveries were present. These settings remain paused; this deployment did not authorize alert activation.
+
+The first ATL backfill had been blocked by a large sequential contract batch. The worker batch was reduced from 100 to 15 contracts per scheduled pass so each pass commits progress and can continue on the next minute. After this change, live verification observed the ATL monitor completing a pass successfully and advancing its persisted cursor. At the last observation it had initialized **130 contract states** (all `BOOTSTRAPPING`) and stored **64,439 daily bars** across those states, with history pages still in progress. A short follow-up showed counts growing from 100 states / 49,814 bars to 130 / 64,439, while the job continued executing. This is verifiable backfill progress, not complete coverage: the production monitor does **not yet have a confirmed complete contract list or earliest-history report per contract**, and no contract should be represented as having a verified lifetime ATL until its own bootstrap marks history exhausted and validates coverage. The sampled BTC history remains partial because Toobit metadata lacks a listing-start date.
+
+The deployment is operational but coverage is still bootstrapping and requires follow-up before enabling alerts or claiming all 513 inventory contracts are covered. Recheck state statuses, per-contract history start/exhaustion/gaps, worker job completion and all safety flags after the backfill has progressed. Credential values were exposed in the conversation; rotate the server password, GitHub token, and Telegram bot token at their respective providers.

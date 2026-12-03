@@ -58,6 +58,8 @@ def config(**overrides) -> BacktestConfig:
         "risk_per_trade": 0.01,
         "max_leverage": 3,
         "max_position_fraction": 1,
+        "max_bar_volume_participation": 1,
+        "min_order_notional": 0,
         "taker_fee_rate": 0,
         "base_slippage_bps": 0,
         "max_slippage_bps": 0,
@@ -159,3 +161,43 @@ def test_liquidation_distance_rejects_unsafe_leverage() -> None:
     )
     assert report.trades == []
     assert any("liquidation" in warning for warning in report.warnings)
+
+
+def test_position_is_capped_by_bar_liquidity_and_minimum_notional() -> None:
+    bars = [(100, 101, 99, 100)] * 6 + [(100, 102, 99.5, 101)] + [(100, 101, 99, 100)] * 3
+    frame = frame_with_bars(bars).assign(quote_volume=1000.0)
+    capped = run_backtest(
+        frame,
+        OneShotStrategy(),
+        direction="LONG",
+        timeframe="1h",
+        config=config(max_bar_volume_participation=0.01),
+    )
+    assert len(capped.trades) == 1
+    assert capped.trades[0].quantity == pytest.approx(0.1)
+    assert capped.assumptions["liquidity"]["max_bar_quote_volume_participation"] == 0.01
+
+    rejected = run_backtest(
+        frame,
+        OneShotStrategy(),
+        direction="LONG",
+        timeframe="1h",
+        config=config(max_bar_volume_participation=0.01, min_order_notional=20),
+    )
+    assert rejected.trades == []
+    assert any("minimum notional" in warning for warning in rejected.warnings)
+
+
+def test_quantity_rounds_down_to_exchange_step_size() -> None:
+    bars = [(100, 101, 99, 100)] * 6 + [(100, 102, 99.5, 101)] + [(100, 101, 99, 100)] * 3
+    frame = frame_with_bars(bars).assign(quote_volume=1000.0)
+    report = run_backtest(
+        frame,
+        OneShotStrategy(),
+        direction="LONG",
+        timeframe="1h",
+        config=config(max_bar_volume_participation=0.01, quantity_step_size=0.03, minimum_quantity=0.05),
+    )
+    assert len(report.trades) == 1
+    assert report.trades[0].quantity == pytest.approx(0.09)
+    assert report.assumptions["liquidity"]["quantity_step_size"] == 0.03

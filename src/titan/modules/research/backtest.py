@@ -2,6 +2,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
+from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
 
 import numpy as np
@@ -16,6 +17,10 @@ class BacktestConfig:
     risk_per_trade: float = 0.005
     max_leverage: float = 3.0
     max_position_fraction: float = 0.20
+    max_bar_volume_participation: float = 0.01
+    min_order_notional: float = 0.0
+    quantity_step_size: float = 0.0
+    minimum_quantity: float = 0.0
     taker_fee_rate: float = 0.0006
     maker_fee_rate: float = 0.0002
     base_slippage_bps: float = 2.0
@@ -35,6 +40,10 @@ class BacktestConfig:
             raise ValueError("max_leverage must be in [1, 125]")
         if not 0 < self.max_position_fraction <= 1:
             raise ValueError("max_position_fraction must be in (0, 1]")
+        if not 0 < self.max_bar_volume_participation <= 1:
+            raise ValueError("max_bar_volume_participation must be in (0, 1]")
+        if self.min_order_notional < 0 or self.quantity_step_size < 0 or self.minimum_quantity < 0:
+            raise ValueError("contract quantity and notional limits cannot be negative")
         if self.taker_fee_rate < 0 or self.maker_fee_rate < 0 or self.base_slippage_bps < 0:
             raise ValueError("fees and slippage cannot be negative")
         if not self.tp_fractions or any(value <= 0 for value in self.tp_fractions):
@@ -378,6 +387,28 @@ class BacktestEngine:
                     quantity = risk_amount / pending.stop_distance
                     max_notional = balance * config.max_leverage * config.max_position_fraction
                     quantity = min(quantity, max_notional / entry_reference)
+                    bar_quote_volume = bar.get("quote_volume")
+                    if bar_quote_volume is None or not np.isfinite(bar_quote_volume) or bar_quote_volume <= 0:
+                        bar_quote_volume = float(bar["volume"]) * entry_reference
+                    max_liquid_notional = float(bar_quote_volume) * config.max_bar_volume_participation
+                    quantity = min(quantity, max_liquid_notional / entry_reference)
+                    if config.quantity_step_size > 0:
+                        step = Decimal(str(config.quantity_step_size))
+                        quantity = float(
+                            (Decimal(str(quantity)) / step).to_integral_value(rounding=ROUND_DOWN) * step
+                        )
+                    if quantity < config.minimum_quantity:
+                        warnings.append(
+                            f"Trade at {timestamp.isoformat()} rejected: quantity falls below "
+                            "contract minimum"
+                        )
+                        quantity = 0.0
+                    if quantity > 0 and quantity * entry_reference < config.min_order_notional:
+                        warnings.append(
+                            f"Trade at {timestamp.isoformat()} rejected: order falls below "
+                            "contract minimum notional"
+                        )
+                        quantity = 0.0
                     if quantity > 0:
                         entry_side = "BUY" if direction == "LONG" else "SELL"
                         slippage_rate = _slippage_rate(entry_reference, quantity, bar, config)
@@ -583,6 +614,12 @@ class BacktestEngine:
             "intrabar_ambiguity": "STOP_FIRST",
             "fees": "configurable_taker_fee_on_entry_and_exit",
             "slippage": "base_bps_plus_participation_impact",
+            "liquidity": {
+                "max_bar_quote_volume_participation": config.max_bar_volume_participation,
+                "min_order_notional": config.min_order_notional,
+                "quantity_step_size": config.quantity_step_size,
+                "minimum_quantity": config.minimum_quantity,
+            },
             "funding": funding_source,
             "position_sizing": "fractional_equity_risk_by_stop_distance",
             "liquidation": "isolated_margin_estimate_with_maintenance_margin",

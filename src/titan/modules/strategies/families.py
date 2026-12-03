@@ -84,6 +84,15 @@ class FamilyStrategy(Strategy):
             result["delta_proxy"] = signed_volume.rolling(5, min_periods=5).sum()
             result["volume_5"] = result["volume"].rolling(5, min_periods=5).sum()
             result["imbalance_proxy"] = result["delta_proxy"] / result["volume_5"].replace(0, np.nan)
+        elif self.family in {"taker_flow_momentum", "sweep_reclaim_taker_flow"}:
+            taker_buy = result.get("taker_buy_base_volume")
+            if taker_buy is None:
+                result["taker_delta"] = np.nan
+            else:
+                result["taker_delta"] = 2 * taker_buy - result["volume"]
+            result["taker_imbalance_5"] = result["taker_delta"].rolling(5, min_periods=5).sum() / result[
+                "volume"
+            ].rolling(5, min_periods=5).sum().replace(0, np.nan)
         return result
 
     def generate(
@@ -227,6 +236,56 @@ class FamilyStrategy(Strategy):
                 imbalance_proxy=float(row["imbalance_proxy"]),
                 data_limitation="OHLCV close-location proxy; not trade-level order flow",
             )
+        elif family == "taker_flow_momentum":
+            imbalance = row["taker_imbalance_5"]
+            if pd.isna(imbalance):
+                return None
+            htf_bias = row.get("htf_bias")
+            if pd.isna(htf_bias):
+                return None
+            valid = (
+                imbalance >= 0.15
+                and row["close"] > row["ema_20"]
+                and row["close"] > row["rolling_vwap"]
+                and htf_bias == 1
+                if long
+                else imbalance <= -0.15
+                and row["close"] < row["ema_20"]
+                and row["close"] < row["rolling_vwap"]
+                and htf_bias == -1
+            )
+            strength = 0.55 + min(abs(float(imbalance)), 0.35)
+            reasons.update(
+                taker_imbalance_5=float(imbalance),
+                data_source="Toobit OHLCV taker_buy_base_volume",
+                limitation="Aggregated bar delta; not depth, queue position, or per-trade footprint.",
+            )
+        elif family == "sweep_reclaim_taker_flow":
+            imbalance = row["taker_imbalance_5"]
+            htf_bias = row.get("htf_bias")
+            if pd.isna(imbalance) or pd.isna(htf_bias):
+                return None
+            valid = (
+                row["low"] < row["prior_low_20"]
+                and row["close"] > row["prior_low_20"]
+                and imbalance >= 0.15
+                and row["relative_volume"] >= 1.3
+                and htf_bias == 1
+                if long
+                else row["high"] > row["prior_high_20"]
+                and row["close"] < row["prior_high_20"]
+                and imbalance <= -0.15
+                and row["relative_volume"] >= 1.3
+                and htf_bias == -1
+            )
+            strength = 0.62
+            reasons.update(
+                swept_level=float(row["prior_low_20"] if long else row["prior_high_20"]),
+                taker_imbalance_5=float(imbalance),
+                relative_volume=float(row["relative_volume"]),
+                rule="20-bar prior-extreme sweep/reclaim + closed-bar taker-flow confirmation",
+                limitation="OHLCV sweep approximation; no queue, order-block, FVG, or liquidation feed.",
+            )
         elif family == "vwap_reclaim":
             valid = (
                 previous["close"] <= previous["rolling_vwap"]
@@ -345,6 +404,16 @@ _register(
     "order_flow_proxy",
     "Research-only OHLCV close-location order-flow proxy; not trade-level order flow.",
     research_only=True,
+)
+_register(
+    "taker_flow_momentum",
+    "taker_flow_momentum",
+    "Five-bar exchange-reported taker delta with EMA/VWAP direction gates; no book-depth inference.",
+)
+_register(
+    "sweep_reclaim_taker_flow",
+    "sweep_reclaim_taker_flow",
+    "Prior 20-bar extreme sweep/reclaim confirmed by five-bar taker delta and relative volume.",
 )
 _register("vwap_reclaim", "vwap_reclaim", "Rolling VWAP loss/reclaim with RSI confirmation.")
 _register(

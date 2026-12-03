@@ -126,20 +126,23 @@ async def apply_retention(
     database: Database,
     *,
     now: datetime | None = None,
-    candle_retention_days: int = 120,
     ticker_retention_days: int = 14,
     orderbook_retention_days: int = 3,
 ) -> dict[str, int]:
+    """Prune reproducible high-volume snapshots; retain all candle history by default.
+
+    Candles feed ATL/research reconstruction and may not be recoverable from the exchange later.
+    Consequently this automated policy never deletes MarketCandle rows. A future archival policy
+    must verify a durable archive and explicit recovery path before moving or pruning candles.
+    """
     now = now or datetime.now(tz=UTC)
     cutoffs = {
-        "candles": now - timedelta(days=candle_retention_days),
         "tickers": now - timedelta(days=ticker_retention_days),
         "orderbooks": now - timedelta(days=orderbook_retention_days),
     }
-    deleted: dict[str, int] = {}
+    deleted: dict[str, int] = {"candles": 0}
     async with database.session() as session:
         for name, model, column in (
-            ("candles", MarketCandle, MarketCandle.open_time),
             ("tickers", MarketTicker, MarketTicker.observed_at),
             ("orderbooks", OrderBookSnapshot, OrderBookSnapshot.observed_at),
         ):
@@ -150,7 +153,7 @@ async def apply_retention(
                 level="INFO",
                 component="retention",
                 event_type="RETENTION_APPLIED",
-                message="Expired market-data rows removed",
+                message="Expired reproducible ticker/orderbook snapshots removed; candle history preserved",
                 details={"deleted": deleted, "cutoffs": {k: v.isoformat() for k, v in cutoffs.items()}},
             )
         )

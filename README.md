@@ -123,6 +123,7 @@ Full request/response notes are in [docs/api.md](docs/api.md). OpenAPI is availa
 
 ## Documentation
 
+- [Project handbook and cross-session handover (Persian)](docs/PROJECT_HANDBOOK_FA.md)
 - [Documentation index](docs/index.md)
 - [Getting started](docs/getting-started.md)
 - [Architecture](docs/architecture.md)
@@ -147,7 +148,7 @@ ruff format --check src tests
 mypy src
 ```
 
-Current verified baseline: **75 tests passing**, Ruff clean, and Mypy clean. Tests use isolated temporary databases; production data is not required.
+Last workspace verification (after the resource-audit edits): **100 tests passing**, Ruff clean, Mypy clean, and Alembic head `f4a2c7d91e30`. Tests use isolated temporary databases; production data is not required. Re-run the quality gates after any subsequent code or migration change.
 
 ## Safety boundaries
 

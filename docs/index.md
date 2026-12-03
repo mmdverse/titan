@@ -4,6 +4,11 @@ This directory is the authoritative technical documentation for TITAN. The
 [README](../README.md) is the product entry point; these pages describe behavior,
 operations, and extension points in depth.
 
+## Session handover / project map
+
+- [جامع پروژه و راهنمای تحویل TITAN (فارسی)](PROJECT_HANDBOOK_FA.md) — start here when continuing work in a new session. It records scope, architecture, safety rules, current worktree, unresolved risks, test commands, and deployment limitations.
+- [Executed reports](reports/) — evidence and reports for completed research/operations. These do not override the live source code or current `git status`.
+
 ## Reading paths
 
 ### New operator
@@ -62,13 +67,14 @@ Short-term engine    Floor engine        Market monitoring     Research pipeline
 - Invalid/stale data blocks or is explicitly excluded from calculations.
 - There is no live order-routing implementation.
 
-## Current verified baseline
+## Current workspace verification
 
 - Python 3.12+
-- 75 automated tests
-- Ruff lint/format clean
+- 100 automated tests passed after the resource-audit code changes (documentation edits do not affect tests)
+- Ruff lint clean
 - Mypy clean
-- Alembic head: `919792e09556`
+- Current workspace Alembic head: `f4a2c7d91e30` (new duplicate-index migration is **not deployed**)
+- These are local workspace checks, not production measurements or a production migration.
 - Live public-data smoke test on 2026-12-02: 797 raw Toobit contracts,
   514 monitorable crypto perpetuals, 283 excluded non-crypto/RWA instruments.
 

@@ -75,8 +75,9 @@ class Contract(Base, TimestampMixin):
 class MarketCandle(Base):
     __tablename__ = "market_candles"
     __table_args__ = (
+        # The unique constraint creates a B-tree over the same lookup key; a second
+        # identical index only increases candle insert/update I/O and disk usage.
         UniqueConstraint("contract_id", "timeframe", "open_time", name="uq_candle_identity"),
-        Index("ix_candles_lookup", "contract_id", "timeframe", "open_time"),
     )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
     contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)

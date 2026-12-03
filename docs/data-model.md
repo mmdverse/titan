@@ -89,14 +89,13 @@ Statuses: `NEW`, `UPDATED`, `CONFIRMED`, `BROKEN`, `EXPIRED`, `CLOSED`.
 
 ## Retention
 
-The default retention job removes:
+Current workspace policy (see `src/titan/workers/jobs.py`):
 
-- Candles older than 120 days.
-- Tickers older than 14 days.
-- Order-book snapshots older than 3 days.
+- **Candles are not automatically deleted.** Historical candles support ATL, research, and reconstruction; archive/prune only after a durable archive and restore path are verified.
+- Tickers older than 14 days are pruned.
+- Order-book snapshots older than 3 days are pruned.
 
-Retention is explicit and should be aligned with research requirements before
-shortening it. PostgreSQL backups are an operator responsibility.
+The candle-preservation change has a regression test in `tests/unit/test_retention.py`. If changing any TTL, verify data criticality and recovery first. PostgreSQL backups remain an operator responsibility.
 
 ## Migration chain
 
@@ -105,6 +104,8 @@ b084507cd456  initial TITAN schema
   -> c5990975b931  strategy assignments
   -> d7e8f9a0b1c2  independent floor engine, monitoring, asset classification
   -> 919792e09556  short-term signals and market overview
+  -> e0f6a1b2c3d4  historical ATL engine
+  -> f4a2c7d91e30  drop duplicate candle lookup index (workspace only; not deployed)
 ```
 
 Always run `alembic upgrade head` during deployment and verify with
