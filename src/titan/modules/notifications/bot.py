@@ -363,10 +363,10 @@ class TelegramCommandBot:
         def icon(val: bool) -> str:
             return "✅ روشن" if val else "❌ خاموش"
 
-        atl_on = bool(notify.get("ATL_ALERTS", False))
-        floor_alert_on = bool(notify.get("FLOOR_ALERTS", False))
-        trade_on = bool(notify.get("TRADE_SIGNALS", False))
-        anom_on = bool(notify.get("MARKET_ANOMALIES", False))
+        atl_on = bool(notify["ATL_ALERTS"].enabled) if "ATL_ALERTS" in notify else False
+        floor_alert_on = bool(notify["FLOOR_ALERTS"].enabled) if "FLOOR_ALERTS" in notify else False
+        trade_on = bool(notify["TRADE_SIGNALS"].enabled) if "TRADE_SIGNALS" in notify else False
+        anom_on = bool(notify["MARKET_ANOMALIES"].enabled) if "MARKET_ANOMALIES" in notify else False
         short_on = bool(short.get("enabled", False))
         floor_eng_on = bool(floor.get("floor_engine_enabled", False))
 
@@ -467,16 +467,9 @@ class TelegramCommandBot:
             category = data.split(":", 2)[2]
             async with self.database.session() as session:
                 current = await get_notification_settings(session, self.settings)
-                new_val = not bool(current.get(category, False))
-                from titan.db.models import NotificationSetting
-
-                setting_row = await session.scalar(
-                    select(NotificationSetting).where(NotificationSetting.category == category)
-                )
-                if setting_row is None:
-                    session.add(NotificationSetting(category=category, enabled=new_val))
-                else:
-                    setting_row.enabled = new_val
+                setting_row = current.get(category)
+                if setting_row is not None:
+                    setting_row.enabled = not bool(setting_row.enabled)
             await self.answer_callback_query(cq_id, "به‌روزرسانی شد.")
             text, markup = await self._settings_view()
             await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
