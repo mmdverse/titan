@@ -133,6 +133,7 @@ class TelegramCommandBot:
         self._offset = 0
         self._stop = asyncio.Event()
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._awaiting_chat_id: set[int] = set()
 
     @property
     def _api_root(self) -> str:
@@ -405,6 +406,7 @@ class TelegramCommandBot:
                     {"text": "متعادل", "callback_data": "cb:preset:BALANCED"},
                     {"text": "سخت‌گیرانه", "callback_data": "cb:preset:STRICT"},
                 ],
+                [{"text": "➕ افزودن کاربر (Chat ID)", "callback_data": "cb:add_chat"}],
                 [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}],
             ]
         }
@@ -503,6 +505,17 @@ class TelegramCommandBot:
             await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
             return
 
+        if data == "cb:add_chat":
+            self._awaiting_chat_id.add(chat_id)
+            await self.answer_callback_query(cq_id)
+            await self.edit_message_text(
+                chat_id,
+                message_id,
+                "👤 لطفاً Chat ID عددی کاربر مورد نظر را ارسال کنید:\n(برای لغو، /menu را بزنید)",
+                reply_markup=self._back_menu_markup(),
+            )
+            return
+
         if data.startswith("cb:scan:"):
             target = data.split(":", 2)[2]
             await self.answer_callback_query(cq_id, f"اسکن {target} شروع شد.")
@@ -526,6 +539,31 @@ class TelegramCommandBot:
         if chat_id is None or not text:
             return
         chat_id = int(chat_id)
+        if chat_id in self._awaiting_chat_id and not text.startswith("/"):
+            self._awaiting_chat_id.discard(chat_id)
+            try:
+                new_chat_id = int(text.strip())
+            except ValueError:
+                await self.send_message(
+                    chat_id,
+                    "❌ Chat ID نامعتبر است. لطفاً فقط عدد وارد کنید.",
+                    reply_markup=self._back_menu_markup(),
+                )
+                return
+            self.allowed_chats.add(new_chat_id)
+            async with self.database.session() as session:
+                notify_map = await get_notification_settings(session, self.settings)
+                for row in notify_map.values():
+                    existing = list(row.chat_ids or [])
+                    if new_chat_id not in existing:
+                        row.chat_ids = [*existing, new_chat_id]
+            await self.send_message(
+                chat_id,
+                f"✅ کاربر `{new_chat_id}` اضافه شد و از این پس پیام‌ها و سیگنال‌ها را دریافت می‌کند.",
+                reply_markup=self._back_menu_markup(),
+            )
+            return
+        self._awaiting_chat_id.discard(chat_id)
         command, _, args = text.partition(" ")
         command = command.split("@", 1)[0].lower().lstrip("/")
         if command == "id":
