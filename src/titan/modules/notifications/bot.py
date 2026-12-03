@@ -158,16 +158,51 @@ class TelegramCommandBot:
             raise TelegramAPIError(f"{method}: {str(body.get('description'))[:200]}")
         return body.get("result")
 
-    async def send_message(self, chat_id: int, text: str) -> None:
-        for chunk in split_message(text):
-            await self._api(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": chunk,
-                    "disable_web_page_preview": True,
-                },
-            )
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        chunks = split_message(text)
+        for index, chunk in enumerate(chunks):
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": chunk,
+                "disable_web_page_preview": True,
+            }
+            if reply_markup is not None and index == len(chunks) - 1:
+                payload["reply_markup"] = reply_markup
+            await self._api("sendMessage", payload)
+
+    async def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": split_message(text)[0],
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            await self._api("editMessageText", payload)
+        except TelegramAPIError:
+            await self.send_message(chat_id, text, reply_markup=reply_markup)
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> None:
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text
+        try:
+            await self._api("answerCallbackQuery", payload)
+        except TelegramAPIError:
+            pass
 
     async def _load_offset(self) -> None:
         async with self.database.session() as session:
@@ -212,7 +247,8 @@ class TelegramCommandBot:
         if self._offset:
             return
         updates = await self._api(
-            "getUpdates", {"offset": -1, "limit": 1, "timeout": 0, "allowed_updates": ["message"]}
+            "getUpdates",
+            {"offset": -1, "limit": 1, "timeout": 0, "allowed_updates": ["message", "callback_query"]},
         )
         if updates:
             self._offset = int(updates[-1]["update_id"]) + 1
@@ -237,7 +273,7 @@ class TelegramCommandBot:
                         {
                             "offset": self._offset,
                             "timeout": self.settings.telegram_poll_timeout_seconds,
-                            "allowed_updates": ["message"],
+                            "allowed_updates": ["message", "callback_query"],
                         },
                     )
                     for update in updates or []:
@@ -269,7 +305,227 @@ class TelegramCommandBot:
     async def _is_admin(self, chat_id: int) -> bool:
         return chat_id in self.admin_chats
 
+    def _main_menu_markup(self) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "📊 وضعیت سیستم", "callback_data": "cb:status"},
+                    {"text": "🌍 نمای بازار", "callback_data": "cb:market"},
+                ],
+                [
+                    {"text": "📉 هشدارهای کف", "callback_data": "cb:floors"},
+                    {"text": "⚡ سیگنال کوتاه‌مدت", "callback_data": "cb:short"},
+                ],
+                [
+                    {"text": "🎯 سیگنال استراتژی", "callback_data": "cb:signals"},
+                    {"text": "🔍 اسکن دستی", "callback_data": "cb:scan_menu"},
+                ],
+                [
+                    {"text": "⚙️ تنظیمات و اعلان‌ها", "callback_data": "cb:settings"},
+                ],
+            ]
+        }
+
+    def _back_menu_markup(self) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}]
+            ]
+        }
+
+    def _scan_menu_markup(self) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "📉 اسکن کف", "callback_data": "cb:scan:floor"},
+                    {"text": "⚡ اسکن کوتاه‌مدت", "callback_data": "cb:scan:short"},
+                ],
+                [
+                    {"text": "🌍 اسکن بازار", "callback_data": "cb:scan:market"},
+                    {"text": "🔄 اسکن همه", "callback_data": "cb:scan:all"},
+                ],
+                [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}],
+            ]
+        }
+
+    async def _settings_view(self) -> tuple[str, dict[str, Any]]:
+        async with self.database.session() as session:
+            notify = await get_notification_settings(session, self.settings)
+            short_row = await get_short_term_settings(session)
+            short = short_term_settings_dict(short_row) if short_row is not None else {"enabled": False}
+            floor_row = await session.scalar(select(FloorSettings).limit(1))
+            floor = (
+                settings_as_dict(floor_row)
+                if floor_row is not None
+                else {"floor_engine_enabled": False, "preset": "BALANCED"}
+            )
+
+        def icon(val: bool) -> str:
+            return "✅ روشن" if val else "❌ خاموش"
+
+        atl_on = bool(notify.get("ATL_ALERTS", False))
+        floor_alert_on = bool(notify.get("FLOOR_ALERTS", False))
+        trade_on = bool(notify.get("TRADE_SIGNALS", False))
+        anom_on = bool(notify.get("MARKET_ANOMALIES", False))
+        short_on = bool(short.get("enabled", False))
+        floor_eng_on = bool(floor.get("floor_engine_enabled", False))
+
+        text = (
+            "⚙️ تنظیمات سیستم و اعلان‌ها\n\n"
+            f"🔔 هشدارهای کف تاریخی (ATL): {icon(atl_on)}\n"
+            f"📉 هشدارهای کف بازار: {icon(floor_alert_on)}\n"
+            f"🎯 سیگنال‌های معاملاتی: {icon(trade_on)}\n"
+            f"⚠️ ناهنجاری‌های بازار: {icon(anom_on)}\n\n"
+            f"⚡ موتور کوتاه‌مدت: {icon(short_on)}\n"
+            f"📉 موتور کف: {icon(floor_eng_on)}\n"
+            f"🎚 پروفایل کف: {floor.get('preset', 'BALANCED')}"
+        )
+        markup = {
+            "inline_keyboard": [
+                [{"text": f"🔔 هشدار ATL: {icon(atl_on)}", "callback_data": "cb:notify:ATL_ALERTS"}],
+                [{"text": f"📉 هشدار کف: {icon(floor_alert_on)}", "callback_data": "cb:notify:FLOOR_ALERTS"}],
+                [
+                    {
+                        "text": f"🎯 سیگنال معاملاتی: {icon(trade_on)}",
+                        "callback_data": "cb:notify:TRADE_SIGNALS",
+                    }
+                ],
+                [
+                    {
+                        "text": f"⚠️ ناهنجاری بازار: {icon(anom_on)}",
+                        "callback_data": "cb:notify:MARKET_ANOMALIES",
+                    }
+                ],
+                [
+                    {"text": f"⚡ موتور کوتاه‌مدت: {icon(short_on)}", "callback_data": "cb:toggle:short"},
+                    {"text": f"📉 موتور کف: {icon(floor_eng_on)}", "callback_data": "cb:toggle:floor"},
+                ],
+                [
+                    {"text": "حساس", "callback_data": "cb:preset:SENSITIVE"},
+                    {"text": "متعادل", "callback_data": "cb:preset:BALANCED"},
+                    {"text": "سخت‌گیرانه", "callback_data": "cb:preset:STRICT"},
+                ],
+                [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}],
+            ]
+        }
+        return text, markup
+
+    async def handle_callback_query(self, callback_query: dict[str, Any]) -> None:
+        cq_id = str(callback_query.get("id") or "")
+        data = str(callback_query.get("data") or "")
+        message = callback_query.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        message_id = message.get("message_id")
+        if chat_id is None or message_id is None:
+            return
+        chat_id = int(chat_id)
+        message_id = int(message_id)
+
+        if chat_id not in self.allowed_chats:
+            await self.answer_callback_query(cq_id, "دسترسی مجاز نیست.")
+            return
+
+        if data == "cb:menu":
+            await self.answer_callback_query(cq_id)
+            await self.edit_message_text(
+                chat_id, message_id, "🤖 منوی اصلی TITAN\nلطفاً گزینه مورد نظر را انتخاب کنید:",
+                reply_markup=self._main_menu_markup(),
+            )
+            return
+
+        report_handlers = {
+            "cb:status": self._status_text,
+            "cb:market": self._market_text,
+            "cb:floors": self._floors_text,
+            "cb:short": self._short_text,
+            "cb:signals": self._signals_text,
+        }
+        if data in report_handlers:
+            await self.answer_callback_query(cq_id)
+            text = await report_handlers[data]("")
+            await self.edit_message_text(chat_id, message_id, text, reply_markup=self._back_menu_markup())
+            return
+
+        if data == "cb:settings":
+            await self.answer_callback_query(cq_id)
+            text, markup = await self._settings_view()
+            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data == "cb:scan_menu":
+            await self.answer_callback_query(cq_id)
+            await self.edit_message_text(
+                chat_id, message_id, "🔍 انتخاب نوع اسکن دستی:", reply_markup=self._scan_menu_markup()
+            )
+            return
+
+        if chat_id not in self.admin_chats:
+            await self.answer_callback_query(cq_id, "این بخش فقط برای ادمین است.")
+            return
+
+        if data.startswith("cb:notify:"):
+            category = data.split(":", 2)[2]
+            async with self.database.session() as session:
+                current = await get_notification_settings(session, self.settings)
+                new_val = not bool(current.get(category, False))
+                from titan.db.models import NotificationSetting
+
+                setting_row = await session.scalar(
+                    select(NotificationSetting).where(NotificationSetting.category == category)
+                )
+                if setting_row is None:
+                    session.add(NotificationSetting(category=category, enabled=new_val))
+                else:
+                    setting_row.enabled = new_val
+            await self.answer_callback_query(cq_id, "به‌روزرسانی شد.")
+            text, markup = await self._settings_view()
+            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data == "cb:toggle:short":
+            async with self.database.session() as session:
+                short_row = await get_short_term_settings(session)
+                if short_row is not None:
+                    short_row.enabled = not short_row.enabled
+            await self.answer_callback_query(cq_id, "تغییر وضعیت انجام شد.")
+            text, markup = await self._settings_view()
+            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data == "cb:toggle:floor":
+            async with self.database.session() as session:
+                floor_row = await session.scalar(select(FloorSettings).limit(1))
+                if floor_row is not None:
+                    floor_row.is_active = not floor_row.is_active
+            await self.answer_callback_query(cq_id, "تغییر وضعیت انجام شد.")
+            text, markup = await self._settings_view()
+            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data.startswith("cb:preset:"):
+            preset_name = data.split(":", 2)[2]
+            await self._preset(preset_name)
+            await self.answer_callback_query(cq_id, f"پروفایل {preset_name} اعمال شد.")
+            text, markup = await self._settings_view()
+            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data.startswith("cb:scan:"):
+            target = data.split(":", 2)[2]
+            await self.answer_callback_query(cq_id, f"اسکن {target} شروع شد.")
+            await self.edit_message_text(
+                chat_id,
+                message_id,
+                f"⏳ اسکن {target} شروع شد؛ نتیجه پس از اتمام ارسال می‌شود.",
+                reply_markup=self._back_menu_markup(),
+            )
+            self._start_task(self._scan_and_report(chat_id, target))
+            return
+
     async def handle_update(self, update: dict[str, Any]) -> None:
+        if "callback_query" in update:
+            await self.handle_callback_query(update["callback_query"])
+            return
         message = update.get("message") or {}
         chat = message.get("chat") or {}
         chat_id = chat.get("id")
@@ -292,8 +548,16 @@ class TelegramCommandBot:
         if command in ADMIN_COMMANDS and chat_id not in self.admin_chats:
             await self.send_message(chat_id, "این دستور فقط برای ادمین است.")
             return
-        if command in {"start", "help"}:
-            await self.send_message(chat_id, HELP_TEXT)
+        if command in {"start", "help", "menu"}:
+            await self.send_message(
+                chat_id,
+                "🤖 منوی اصلی TITAN\nلطفاً گزینه مورد نظر را انتخاب کنید:",
+                reply_markup=self._main_menu_markup(),
+            )
+            return
+        if command == "settings":
+            text, markup = await self._settings_view()
+            await self.send_message(chat_id, text, reply_markup=markup)
             return
         handlers = {
             "status": self._status_text,
