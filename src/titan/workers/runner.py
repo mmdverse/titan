@@ -175,12 +175,31 @@ class TitanWorker:
         self.configure()
         self.scheduler.start()
         if self.settings.telegram_enabled and self.settings.telegram_polling_enabled:
-            from titan.modules.notifications.bot import TelegramCommandBot
+            import threading
 
-            self._start_background(
-                TelegramCommandBot(self.settings, self.database, self.client, self.locks).run()
-            )
-            self.log.info("telegram_control_plane_enabled", mode="long-polling")
+            def _run_telegram_bot() -> None:
+                async def _runner() -> None:
+                    from titan.db.session import Database
+                    from titan.exchange.toobit.client import ToobitPublicClient
+                    from titan.modules.notifications.bot import TelegramCommandBot
+                    from titan.workers.locks import JobLockManager
+
+                    bot_db = Database(self.settings)
+                    bot_client = ToobitPublicClient(self.settings)
+                    bot_locks = JobLockManager(bot_db)
+                    try:
+                        await TelegramCommandBot(
+                            self.settings, bot_db, bot_client, bot_locks
+                        ).run()
+                    finally:
+                        await bot_client.close()
+                        await bot_db.dispose()
+
+                asyncio.run(_runner())
+
+            thread = threading.Thread(target=_run_telegram_bot, name="telegram-bot", daemon=True)
+            thread.start()
+            self.log.info("telegram_control_plane_enabled", mode="long-polling-dedicated-thread")
         self._start_background(self._bootstrap())
         self.log.info("worker_started", jobs=[job.id for job in self.scheduler.get_jobs()])
         stop = asyncio.Event()
