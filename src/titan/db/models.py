@@ -784,3 +784,26 @@ class MarketCondition(Base):
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ShortTermSelectionWindow(Base):
+    """Durable five-minute discovery window; closed only once by the selector."""
+
+    __tablename__ = "short_term_selection_windows"
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), default="OPEN", nullable=False)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ShortTermSelectionCandidate(Base):
+    __tablename__ = "short_term_selection_candidates"
+    __table_args__ = (Index("ix_short_term_selection_window", "window_start", "state"),)
+    signal_id: Mapped[str] = mapped_column(ForeignKey("short_term_signals.id"), primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(
+        ForeignKey("short_term_selection_windows.window_start"), nullable=False
+    )
+    discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    data_quality: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    state: Mapped[str] = mapped_column(String(16), default="PENDING", nullable=False)
+    dispatch_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

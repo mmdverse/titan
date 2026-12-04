@@ -126,6 +126,14 @@ class TitanWorker:
             self.settings.short_term_scan_interval_seconds,
             max(300, self.settings.short_term_scan_interval_seconds * 2),
         )
+        from titan.modules.short_term.selection import dispatch_selected
+
+        self._add(
+            "short-term-selection",
+            lambda: dispatch_selected(self.database, self.settings, client=self.client),
+            30,
+            300,
+        )
         self._add(
             "floor-evaluation",
             lambda: run_floor_evaluation(self.database),
@@ -165,7 +173,7 @@ class TitanWorker:
         self._add("retention", lambda: apply_retention(self.database), 86_400, 3600)
         self._add(
             "telegram-notification-retries",
-            lambda: retry_telegram_notifications(self.database, self.settings),
+            lambda: retry_telegram_notifications(self.database, self.settings, client=self.client),
             60,
             180,
         )

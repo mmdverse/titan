@@ -426,10 +426,14 @@ async def run_floor_monitor(
     }
 
 
-async def retry_telegram_notifications(database: Database, settings: Settings) -> dict[str, Any]:
+async def retry_telegram_notifications(
+    database: Database, settings: Settings, client: ToobitPublicClient | None = None
+) -> dict[str, Any]:
     from titan.modules.notifications.telegram import retry_failed_deliveries
 
     async with database.session() as session:
+        if client is not None:
+            session.info["short_term_market_client"] = client
         return await retry_failed_deliveries(session, settings, limit=10)
 
 
@@ -550,7 +554,6 @@ async def run_short_term_signals(
     *,
     timeframes: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    from titan.modules.notifications.telegram import dispatch_short_term_signals
     from titan.modules.short_term.service import (
         scan_short_term_market,
         update_short_term_lifecycle,
@@ -561,13 +564,7 @@ async def run_short_term_signals(
 
     lifecycle_notifications = await dispatch_pending_lifecycle_events(database, settings)
 
-    async def deliver_created(signal_ids: list[str]) -> list[dict[str, Any]]:
-        async with database.session() as session:
-            return await dispatch_short_term_signals(session, settings, signal_ids)
-
-    result = await scan_short_term_market(
-        database, settings, timeframes=timeframes, on_created=deliver_created
-    )
+    result = await scan_short_term_market(database, settings, timeframes=timeframes, queue_selection=True)
     notifications = result.get("notifications", [])
     summary = {
         key: value for key, value in result.items() if key not in {"reports", "signal_ids", "notifications"}

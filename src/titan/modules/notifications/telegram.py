@@ -51,6 +51,10 @@ class _ExpiredSignal(Exception):
     """Do not send a signal after its actionable window."""
 
 
+class _DeferredSignal(Exception):
+    """Market data is temporarily insufficient for a safe send."""
+
+
 def _safe_error(exc: Exception, token: str) -> str:
     """Avoid persisting the Telegram bot token embedded in HTTPX request URLs."""
     text = str(exc)
@@ -183,6 +187,24 @@ async def _deliver(
                                 deadline = deadline.replace(tzinfo=UTC)
                             if signal.status != "NEW" or datetime.now(tz=UTC) >= deadline:
                                 raise _ExpiredSignal("entry expired or signal no longer new")
+                            if (signal.context or {}).get("selection_queue_v1"):
+                                from titan.modules.short_term.delivery_guard import (
+                                    check_candidate_for_delivery,
+                                )
+
+                                validity = await check_candidate_for_delivery(session, signal)
+                                if validity == "INVALID":
+                                    raise _ExpiredSignal("entry no longer actionable")
+                                if validity == "DEFER":
+                                    raise _DeferredSignal("market data incomplete or stale")
+                                from titan.db.models import ShortTermSelectionCandidate
+                                from titan.modules.short_term.selection import reserve_direction_slot
+
+                                queued = await session.get(ShortTermSelectionCandidate, signal.id)
+                                if queued is None or queued.state not in {"SELECTED", "DISPATCHED"}:
+                                    raise _ExpiredSignal("signal not selected")
+                                if not await reserve_direction_slot(session, queued, signal, wait=False):
+                                    raise _DeferredSignal("directional rate limit")
                         send_payload: dict[str, Any] = {
                             "chat_id": chat_id,
                             "text": text,
@@ -401,6 +423,11 @@ def _short_term_text(signal: ShortTermSignal, symbol: str, tick_size: Any = None
         expires_at=signal.expires_at,
         tick_size=tick_size,
         score_scale=100.0,
+    ) + (
+        "\n\n⏳ مهلت بالا فقط برای ورود است؛ پس از ورود، اهداف و حد ضرر جداگانه پیگیری می‌شوند."
+        " زمان صدور، زمان بسته‌شدن کندل مبنای سیگنال است."
+        if (signal.context or {}).get("entry_policy") == "INVALIDATION_OR_24H_V1"
+        else ""
     )
 
 
@@ -537,6 +564,12 @@ async def notify_short_term_signal(
     expires = row.expires_at.replace(tzinfo=UTC) if row.expires_at.tzinfo is None else row.expires_at
     if row.status != "NEW" or datetime.now(tz=UTC) >= expires:
         return {"status": "FILTERED", "reason": "entry_opportunity_expired_or_not_new"}
+    if (row.context or {}).get("selection_queue_v1"):
+        from titan.db.models import ShortTermSelectionCandidate
+
+        queued = await session.get(ShortTermSelectionCandidate, row.id)
+        if queued is None or queued.state != "SELECTED":
+            return {"status": "FILTERED", "reason": "not_selected"}
     contract = await session.get(Contract, row.contract_id)
     if contract is None:
         return {"status": "NOT_FOUND"}
@@ -765,6 +798,7 @@ async def retry_failed_deliveries(
             .where(TelegramDelivery.status == "FAILED", TelegramDelivery.attempts < 6)
             .order_by(TelegramDelivery.created_at)
             .limit(max(1, limit * 3))
+            .with_for_update(skip_locked=True)
         )
     ).all()
     attempted = 0
@@ -790,6 +824,34 @@ async def retry_failed_deliveries(
                 delivery.status = "CANCELLED"
                 delivery.error = "Entry opportunity expired or no longer new"
                 continue
+            if (signal.context or {}).get("selection_queue_v1"):
+                from titan.db.models import ShortTermSelectionCandidate
+                from titan.modules.short_term.delivery_guard import check_candidate_for_delivery
+                from titan.modules.short_term.selection import reserve_direction_slot
+
+                queued = await session.scalar(
+                    select(ShortTermSelectionCandidate)
+                    .where(ShortTermSelectionCandidate.signal_id == signal.id)
+                    .with_for_update(skip_locked=True)
+                )
+                if queued is None or queued.state != "DISPATCHED":
+                    continue
+                signal = await session.scalar(
+                    select(ShortTermSignal)
+                    .where(ShortTermSignal.id == signal.id)
+                    .with_for_update(skip_locked=True)
+                )
+                if signal is None:
+                    continue
+                check = await check_candidate_for_delivery(session, signal)
+                if check == "DEFER":
+                    continue
+                if check == "INVALID":
+                    delivery.status = "CANCELLED"
+                    delivery.error = "Entry no longer actionable before retry"
+                    continue
+                if not await reserve_direction_slot(session, queued, signal, wait=False):
+                    continue
             existing = await _existing_signal_deliveries(session, signal, [int(delivery.chat_id)], wait=False)
             if existing is None:
                 continue  # another transaction owns this contract; retry on the next run

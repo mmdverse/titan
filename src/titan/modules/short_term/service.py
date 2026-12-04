@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.core.config import Settings
@@ -225,6 +225,7 @@ async def scan_contract_short_term(
     timeframes: tuple[str, ...] | None = None,
     history_bars: int = 400,
     max_new_signals: int | None = None,
+    queue_selection: bool = False,
 ) -> dict[str, Any]:
     selected = tuple(timeframes or tuple(settings_row.timeframes or SHORT_TERM_TIMEFRAMES))
     invalid = set(selected) - set(SHORT_TERM_TIMEFRAMES)
@@ -293,6 +294,12 @@ async def scan_contract_short_term(
                 continue
             row = await _persist_candidate(session, contract, candidate)
             if row is not None:
+                await session.flush()
+                if queue_selection:
+                    from titan.modules.short_term.selection import enqueue_candidate
+
+                    row.context = {**(row.context or {}), "selection_queue_v1": True}
+                    await enqueue_candidate(session, row, contract.data_quality_score)
                 created.append(row)
     await session.flush()
     return {
@@ -352,6 +359,7 @@ async def scan_short_term_market(
     now: datetime | None = None,
     timeframes: tuple[str, ...] | None = None,
     on_created: Callable[[list[str]], Awaitable[list[dict[str, Any]]]] | None = None,
+    queue_selection: bool = False,
 ) -> dict[str, Any]:
     now = now or datetime.now(tz=UTC)
     async with database.session() as session:
@@ -375,7 +383,8 @@ async def scan_short_term_market(
                         ticker=ticker,
                         timeframes=timeframes,
                         history_bars=settings.short_term_history_bars,
-                        max_new_signals=remaining,
+                        max_new_signals=None if queue_selection else remaining,
+                        queue_selection=queue_selection,
                     )
             except Exception as exc:
                 report = {
@@ -388,7 +397,9 @@ async def scan_short_term_market(
             reports.append(report)
             new_ids = list(report.get("signal_ids", []))
             all_ids.extend(new_ids)
-            if on_created is not None and new_ids:
+            if queue_selection and new_ids:
+                await session.commit()
+            if on_created is not None and new_ids and not queue_selection:
                 # Make each contract's new signals durable before any network send.
                 await session.commit()
                 try:
@@ -445,6 +456,22 @@ async def _advance_checkpointed_lifecycle(
                 cursor = closed
                 continue
             if issued is not None and opened < issued < closed:
+                stopped_in_bar = (
+                    low <= float(row.stop_loss) if row.direction == "LONG" else high >= float(row.stop_loss)
+                )
+                target_in_bar = high >= float(row.tp1) if row.direction == "LONG" else low <= float(row.tp1)
+                if context.get("entry_policy") == "INVALIDATION_OR_24H_V1" and (
+                    stopped_in_bar or target_in_bar
+                ):
+                    # OHLC cannot establish which event came before delivery or entry.
+                    context["lifecycle_uncertain_entry"] = (
+                        "STOP_IN_DELIVERY_BAR" if stopped_in_bar else "TARGET_IN_DELIVERY_BAR"
+                    )
+                    context["lifecycle_invalidation_reason"] = "AMBIGUOUS_LEVEL_IN_DELIVERY_BAR"
+                    row.status = "INVALIDATED"
+                    cursor = closed
+                    events.append({"signal_id": row.id, "previous_status": "NEW", "status": "INVALIDATED"})
+                    break
                 if touched:
                     # Entry may have occurred before or after delivery; track future
                     # price levels but mark every outcome as uncertain.
@@ -464,7 +491,30 @@ async def _advance_checkpointed_lifecycle(
                 counts["expired"] += 1
                 events.append({"signal_id": row.id, "previous_status": "NEW", "status": "EXPIRED"})
                 break
+            if not touched and context.get("entry_policy") == "INVALIDATION_OR_24H_V1":
+                stopped_before_entry = (
+                    low <= float(row.stop_loss) if row.direction == "LONG" else high >= float(row.stop_loss)
+                )
+                targeted_before_entry = (
+                    high >= float(row.tp1) if row.direction == "LONG" else low <= float(row.tp1)
+                )
+                if stopped_before_entry or targeted_before_entry:
+                    row.status = "INVALIDATED"
+                    context["lifecycle_invalidation_reason"] = (
+                        "STOP_BEFORE_ENTRY" if stopped_before_entry else "TARGET_BEFORE_ENTRY"
+                    )
+                    cursor = closed
+                    events.append({"signal_id": row.id, "previous_status": "NEW", "status": "INVALIDATED"})
+                    break
             if touched:
+                if context.get("entry_policy") == "INVALIDATION_OR_24H_V1":
+                    stop_touched = (
+                        low <= float(row.stop_loss)
+                        if row.direction == "LONG"
+                        else high >= float(row.stop_loss)
+                    )
+                    if stop_touched:
+                        context["lifecycle_uncertain_entry"] = "ENTRY_AND_STOP_SAME_BAR"
                 row.status = "ACTIVE"
                 counts["activated"] += 1
             else:
@@ -518,13 +568,34 @@ async def update_short_term_lifecycle(
         rows = (
             await session.scalars(
                 select(ShortTermSignal)
-                .where(ShortTermSignal.status.in_(ACTIVE_STATUSES))
+                .where(
+                    ShortTermSignal.status.in_(ACTIVE_STATUSES),
+                    or_(
+                        ShortTermSignal.status != "NEW",
+                        ShortTermSignal.notified_at.is_not(None),
+                        func.coalesce(ShortTermSignal.context["selection_queue_v1"].as_boolean(), False).is_(
+                            False
+                        ),
+                        ShortTermSignal.expires_at <= now,
+                    ),
+                )
                 .order_by(ShortTermSignal.updated_at, ShortTermSignal.id)
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             )
         ).all()
         for row in rows:
+            if (
+                row.status == "NEW"
+                and row.notified_at is None
+                and (row.context or {}).get("selection_queue_v1")
+            ):
+                # No fill can be attributed to a signal that was not delivered.
+                if _aware(row.expires_at) <= now:
+                    row.status = "EXPIRED"
+                    row.context = {**(row.context or {}), "selection_result": "EXPIRED_BEFORE_DELIVERY"}
+                    counts["expired"] += 1
+                continue
             row_transitions: list[dict[str, str]] = []
             counts["checked"] += 1
             if row.status == "NEW" or "lifecycle_checkpoint_v1" in (row.context or {}):

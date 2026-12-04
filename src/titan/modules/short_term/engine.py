@@ -233,7 +233,7 @@ def _score_setup(
         tp3=targets[2],
         risk_reward=2.0,
         signal_time=observed_at + timedelta(milliseconds=interval_ms),
-        expires_at=observed_at + timedelta(milliseconds=interval_ms * (4 if interval_ms <= 300_000 else 3)),
+        expires_at=observed_at + timedelta(milliseconds=interval_ms) + timedelta(hours=24),
         reasons=reasons,
         indicators={
             **{key: round(value, 8) for key, value in values.items()},
@@ -248,7 +248,7 @@ def _score_setup(
             "higher_timeframe_points": htf,
             "close": price,
         },
-        context={"higher_timeframe_bias": higher_bias},
+        context={"higher_timeframe_bias": higher_bias, "entry_policy": "INVALIDATION_OR_24H_V1"},
     )
 
 

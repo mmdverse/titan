@@ -817,7 +817,7 @@ def test_short_term_timestamp_uses_nominal_interval_even_when_prior_bar_missing(
     assert candidates
     for candidate in candidates:
         assert candidate.signal_time == frame.index[-1] + timedelta(hours=1)
-        assert candidate.expires_at == frame.index[-1] + timedelta(hours=3)
+        assert candidate.expires_at == candidate.signal_time + timedelta(hours=24)
 
 
 def test_short_term_one_minute_gap_keeps_one_minute_lifetime():
@@ -828,4 +828,4 @@ def test_short_term_one_minute_gap_keeps_one_minute_lifetime():
     assert candidates
     for candidate in candidates:
         assert candidate.signal_time == frame.index[-1] + timedelta(minutes=1)
-        assert candidate.expires_at == frame.index[-1] + timedelta(minutes=4)
+        assert candidate.expires_at == candidate.signal_time + timedelta(hours=24)
