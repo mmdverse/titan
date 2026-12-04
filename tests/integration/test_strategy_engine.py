@@ -18,6 +18,9 @@ from titan.modules.strategy_engine.engine import scan_assignment
 
 
 class FakeStrategy:
+    def prepare(self, frame):
+        return frame.copy()
+
     def generate(self, frame, index, direction, context=None):
         return SignalIntent(
             direction=direction,

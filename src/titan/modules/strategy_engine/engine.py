@@ -71,20 +71,23 @@ async def scan_assignment(
     frame = candles_to_frame(quality.candles)
     if len(frame) < 220:
         return {"status": "REJECTED", "reason": "INSUFFICIENT_CLOSED_CANDLES"}
-    prepared = frame
-    current_regime = detect_regime(prepared)
+    # The decision bar is the penultimate closed bar; never feed the following
+    # bar to regime detection or strategy feature preparation.
+    signal_frame = frame.iloc[:-1]
+    current_regime = detect_regime(signal_frame)
     if current_regime.regime == "UNCERTAIN" and current_regime.confidence == 0:
         return {"status": "REJECTED", "reason": "REGIME_UNAVAILABLE", "features": current_regime.features}
     strategy = get_strategy(strategy_definition.name, strategy_definition.parameters)
+    prepared = strategy.prepare(signal_frame)
     signal_intent = strategy.generate(
-        prepared.iloc[:-1],
-        len(prepared) - 2,
+        prepared,
+        len(prepared) - 1,
         assignment.direction,
         {"symbol": contract.symbol, "timeframe": assignment.timeframe, "regime": current_regime.as_dict()},
     )
     if signal_intent is None:
         return {"status": "NO_SIGNAL", "regime": current_regime.regime}
-    bar_time = prepared.index[-1].to_pydatetime()
+    bar_time = frame.index[-1].to_pydatetime()
     if bar_time.tzinfo is None:
         bar_time = bar_time.replace(tzinfo=UTC)
     bar_close = bar_time + timedelta(milliseconds=INTERVAL_MS[assignment.timeframe])
@@ -101,7 +104,7 @@ async def scan_assignment(
     existing = await session.scalar(select(Signal).where(Signal.dedupe_key == signature))
     if existing is not None:
         return {"status": "DUPLICATE", "signal_id": existing.id}
-    reference_price = float(prepared.iloc[-1]["open"])
+    reference_price = float(frame.iloc[-1]["open"])
     if signal_intent.reference_price:
         reference_price = float(signal_intent.reference_price)
     stop_distance = float(signal_intent.stop_distance)
