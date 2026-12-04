@@ -5,7 +5,7 @@ from time import monotonic
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.core.config import Settings
@@ -26,7 +26,9 @@ from titan.modules.notifications.templates import (
     market_message,
     signal_message,
     signal_outcome,
+    symbol_fa,
     technical_name_fa,
+    timeframe_fa,
 )
 
 CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES", "ATL_ALERTS")
@@ -436,6 +438,85 @@ async def dispatch_market_conditions(
     return [await notify_market_condition(session, settings, item) for item in condition_ids]
 
 
+async def _existing_signal_deliveries(
+    session: AsyncSession, signal: ShortTermSignal, targets: list[int], *, wait: bool = True
+) -> dict[int, tuple[ShortTermSignal, TelegramDelivery]] | None:
+    """Find a still-tracked previously delivered signal for each recipient.
+
+    A dedicated advisory lock serializes send decisions on PostgreSQL without
+    locking contract ingestion. Retry batches use nonblocking acquisition to avoid
+    cross-contract deadlocks. No internal signals or outcome tracking are removed. Same-direction signals take
+    precedence if a recipient has several legacy active messages for this asset.
+    """
+    if not targets:
+        return {}
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        key = func.hashtextextended(f"titan:signal-delivery:{signal.contract_id}", 0)
+        if wait:
+            await session.execute(select(func.pg_advisory_xact_lock(key)))
+        elif not await session.scalar(select(func.pg_try_advisory_xact_lock(key))):
+            return None
+    now = datetime.now(tz=UTC)
+    pairs = (
+        await session.execute(
+            select(ShortTermSignal, TelegramDelivery)
+            .join(TelegramDelivery, TelegramDelivery.payload["signal_id"].as_string() == ShortTermSignal.id)
+            .where(
+                ShortTermSignal.contract_id == signal.contract_id,
+                ShortTermSignal.id != signal.id,
+                or_(
+                    ShortTermSignal.status.in_(("ACTIVE", "TP1_HIT", "TP2_HIT")),
+                    (ShortTermSignal.status == "NEW") & (ShortTermSignal.expires_at > now),
+                ),
+                TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
+                TelegramDelivery.status == "SENT",
+                TelegramDelivery.chat_id.in_([str(target) for target in targets]),
+            )
+            .order_by(TelegramDelivery.sent_at.desc(), TelegramDelivery.id.desc())
+        )
+    ).all()
+    result: dict[int, tuple[ShortTermSignal, TelegramDelivery]] = {}
+    for previous, delivery in pairs:
+        chat = int(delivery.chat_id)
+        current = result.get(chat)
+        if current is None or (
+            current[0].direction != signal.direction and previous.direction == signal.direction
+        ):
+            result[chat] = (previous, delivery)
+    return result
+
+
+async def _send_opposite_warning(
+    session: AsyncSession,
+    settings: Settings,
+    signal: ShortTermSignal,
+    previous: ShortTermSignal,
+    delivery: TelegramDelivery,
+    symbol: str,
+) -> dict[str, Any]:
+    chat_id = int(delivery.chat_id)
+    direction = "لانگ" if signal.direction == "LONG" else "شورت"
+    original = "لانگ" if previous.direction == "LONG" else "شورت"
+    text = (
+        "<b>⚠️ هشدار تغییر شرایط</b>\n\n"
+        f"در {symbol_fa(symbol)} نشانهٔ {direction} در تایم‌فریم {timeframe_fa(signal.timeframe)} "
+        f"بر خلاف سیگنال {original} قبلی دیده شد.\n"
+        "این پیام سیگنال ورود جدید نیست؛ سیگنال قبلی همچنان جداگانه پیگیری می‌شود."
+    )
+    return await _deliver(
+        session,
+        settings,
+        dedupe_key=f"short-term-warning:{previous.id}:{signal.direction}",
+        message_type="SHORT_TERM_WARNING",
+        text=text,
+        payload={"signal_id": signal.id, "original_signal_id": previous.id, "direction": signal.direction},
+        chat_ids=[chat_id],
+        reply_to_by_chat=(
+            {chat_id: int(delivery.telegram_message_id)} if delivery.telegram_message_id else None
+        ),
+    )
+
+
 async def notify_short_term_signal(
     session: AsyncSession, settings: Settings, signal_id: str
 ) -> dict[str, Any]:
@@ -458,22 +539,47 @@ async def notify_short_term_signal(
         return {"status": "FILTERED", "reason": "timeframe"}
     if category.stages and row.status not in category.stages:
         return {"status": "FILTERED", "reason": "stage"}
-    result = await _deliver(
-        session,
-        settings,
-        dedupe_key=f"short-term:{row.id}",
-        message_type="SHORT_TERM_SIGNAL",
-        text=_short_term_text(row, contract.symbol, contract.tick_size),
-        payload={
-            "signal_id": row.id,
-            "symbol": contract.symbol,
-            "direction": row.direction,
-            "timeframe": row.timeframe,
-            "setup": row.setup,
-            "score": float(row.score),
-        },
-        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
+    targets = list(category.chat_ids or settings.telegram_chat_ids)
+    existing = await _existing_signal_deliveries(session, row, targets)
+    assert existing is not None  # blocking acquisition
+    new_targets: list[int] = []
+    suppressed: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for chat_id in targets:
+        previous_delivery = existing.get(chat_id)
+        if previous_delivery is None:
+            new_targets.append(chat_id)
+            continue
+        previous, delivery = previous_delivery
+        if previous.direction == row.direction:
+            suppressed.append({"chat_id": chat_id, "status": "SUPPRESSED_DUPLICATE"})
+        else:
+            warnings.append(
+                await _send_opposite_warning(session, settings, row, previous, delivery, contract.symbol)
+            )
+            suppressed.append({"chat_id": chat_id, "status": "OPPOSITE_WARNING"})
+    result: dict[str, Any] = (
+        await _deliver(
+            session,
+            settings,
+            dedupe_key=f"short-term:{row.id}",
+            message_type="SHORT_TERM_SIGNAL",
+            text=_short_term_text(row, contract.symbol, contract.tick_size),
+            payload={
+                "signal_id": row.id,
+                "symbol": contract.symbol,
+                "direction": row.direction,
+                "timeframe": row.timeframe,
+                "setup": row.setup,
+                "score": float(row.score),
+            },
+            chat_ids=new_targets,
+        )
+        if new_targets
+        else {"status": "PROCESSED", "deliveries": []}
     )
+    result.setdefault("deliveries", []).extend(suppressed)
+    result["warnings"] = warnings
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         sent_rows = (
             await session.scalars(
@@ -654,6 +760,14 @@ async def retry_failed_deliveries(
     sent = 0
     for delivery in rows:
         signal: ShortTermSignal | None = None
+        if delivery.message_type in {"SHORT_TERM_SIGNAL", "SHORT_TERM_WARNING"}:
+            category = await session.scalar(
+                select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
+            )
+            if category is not None and not category.enabled:
+                delivery.status = "CANCELLED"
+                delivery.error = "Trade signal notifications disabled"
+                continue
         if delivery.message_type == "SHORT_TERM_SIGNAL":
             signal_id = (delivery.payload or {}).get("signal_id")
             signal = await session.get(ShortTermSignal, signal_id) if signal_id else None
@@ -663,6 +777,55 @@ async def retry_failed_deliveries(
             if signal is None or signal.status != "NEW" or expires is None or datetime.now(tz=UTC) >= expires:
                 delivery.status = "CANCELLED"
                 delivery.error = "Entry opportunity expired or no longer new"
+                continue
+            existing = await _existing_signal_deliveries(session, signal, [int(delivery.chat_id)], wait=False)
+            if existing is None:
+                continue  # another transaction owns this contract; retry on the next run
+            prior = existing.get(int(delivery.chat_id))
+            if prior is not None:
+                previous, original = prior
+                if previous.direction != signal.direction:
+                    contract = await session.get(Contract, signal.contract_id)
+                    if contract is not None:
+                        await _send_opposite_warning(
+                            session, settings, signal, previous, original, contract.symbol
+                        )
+                delivery.status = "CANCELLED"
+                delivery.error = "Existing tracked signal for this asset and recipient"
+                continue
+        if delivery.message_type == "SHORT_TERM_WARNING":
+            parent_id = (delivery.payload or {}).get("original_signal_id")
+            new_id = (delivery.payload or {}).get("signal_id")
+            parent = await session.get(ShortTermSignal, parent_id) if parent_id else None
+            candidate = await session.get(ShortTermSignal, new_id) if new_id else None
+            category = await session.scalar(
+                select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
+            )
+            if (
+                parent is None
+                or parent.status not in {"NEW", "ACTIVE", "TP1_HIT", "TP2_HIT"}
+                or candidate is None
+                or candidate.status != "NEW"
+                or (category is not None and not category.enabled)
+            ):
+                delivery.status = "CANCELLED"
+                delivery.error = "Warning is no longer applicable"
+                continue
+            parent_deadline = (
+                parent.expires_at.replace(tzinfo=UTC)
+                if parent.expires_at.tzinfo is None
+                else parent.expires_at
+            )
+            candidate_deadline = (
+                candidate.expires_at.replace(tzinfo=UTC)
+                if candidate.expires_at.tzinfo is None
+                else candidate.expires_at
+            )
+            if (parent.status == "NEW" and datetime.now(tz=UTC) >= parent_deadline) or datetime.now(
+                tz=UTC
+            ) >= candidate_deadline:
+                delivery.status = "CANCELLED"
+                delivery.error = "Warning entry window expired"
                 continue
         text = (delivery.payload or {}).get("_text")
         if not text:
