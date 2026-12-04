@@ -38,6 +38,8 @@ class TitanWorker:
         self.scheduler = AsyncIOScheduler(timezone="UTC")
         self.log = get_logger("worker")
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._running_jobs: set[asyncio.Task[Any]] = set()
+        self._stopping = False
 
     def _add(self, name: str, function: Any, seconds: int, ttl: int) -> None:
         self.scheduler.add_job(
@@ -54,7 +56,26 @@ class TitanWorker:
         )
 
     async def _run(self, name: str, function: Any, ttl: int) -> None:
-        await run_tracked_job(self.database, self.locks, name, lambda: function(), ttl_seconds=ttl)
+        if self._stopping:
+            return
+        task = asyncio.current_task()
+        if task is not None:
+            self._running_jobs.add(task)
+        try:
+            await run_tracked_job(self.database, self.locks, name, lambda: function(), ttl_seconds=ttl)
+        finally:
+            if task is not None:
+                self._running_jobs.discard(task)
+
+    async def _cancel_running_jobs(self) -> None:
+        # Await cancellation so tracked_job releases its PostgreSQL lease before
+        # disposing the connection pool or letting the container exit.
+        self._stopping = True
+        tasks = list(self._running_jobs | self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def configure(self) -> None:
         self._add(
@@ -188,9 +209,7 @@ class TitanWorker:
                     bot_client = ToobitPublicClient(self.settings)
                     bot_locks = JobLockManager(bot_db)
                     try:
-                        await TelegramCommandBot(
-                            self.settings, bot_db, bot_client, bot_locks
-                        ).run()
+                        await TelegramCommandBot(self.settings, bot_db, bot_client, bot_locks).run()
                     finally:
                         await bot_client.close()
                         await bot_db.dispose()
@@ -212,11 +231,10 @@ class TitanWorker:
         try:
             await stop.wait()
         finally:
+            self._stopping = True
+            self.scheduler.pause()
+            await self._cancel_running_jobs()
             self.scheduler.shutdown(wait=False)
-            for task in list(self._background_tasks):
-                task.cancel()
-            if self._background_tasks:
-                await asyncio.gather(*self._background_tasks, return_exceptions=True)
             await self.client.close()
             await self.database.dispose()
             self.log.info("worker_stopped")
