@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -11,7 +12,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.core.config import Settings
-from titan.db.models import Contract, MarketTicker, ShortTermSettings, ShortTermSignal
+from titan.db.models import (
+    Contract,
+    MarketTicker,
+    ShortTermLifecycleEvent,
+    ShortTermSettings,
+    ShortTermSignal,
+)
 from titan.db.session import Database
 from titan.exchange.toobit.client import INTERVAL_MS
 from titan.modules.intelligence.features import multi_timeframe_context
@@ -344,6 +351,7 @@ async def scan_short_term_market(
     *,
     now: datetime | None = None,
     timeframes: tuple[str, ...] | None = None,
+    on_created: Callable[[list[str]], Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
     now = now or datetime.now(tz=UTC)
     async with database.session() as session:
@@ -354,6 +362,7 @@ async def scan_short_term_market(
         universe = await select_signal_universe(session, limit=settings.short_term_max_contracts)
         all_ids: list[str] = []
         reports: list[dict[str, Any]] = []
+        sent_results: list[dict[str, Any]] = []
         for contract, ticker in universe:
             remaining = max(0, settings_row.max_signals_per_scan - len(all_ids))
             try:
@@ -377,7 +386,16 @@ async def scan_short_term_market(
                     "signal_ids": [],
                 }
             reports.append(report)
-            all_ids.extend(report.get("signal_ids", []))
+            new_ids = list(report.get("signal_ids", []))
+            all_ids.extend(new_ids)
+            if on_created is not None and new_ids:
+                # Make each contract's new signals durable before any network send.
+                await session.commit()
+                try:
+                    sent_results.extend(await on_created(new_ids))
+                except Exception:
+                    # One Telegram failure must not stop the rest of the scan.
+                    sent_results.append({"status": "DISPATCH_FAILED"})
         return {
             "status": "COMPLETED",
             "observed_at": now,
@@ -386,8 +404,103 @@ async def scan_short_term_market(
             "failed_contracts": sum(1 for item in reports if item.get("status") == "FAILED"),
             "signals_created": len(all_ids),
             "signal_ids": all_ids,
+            "notifications": sent_results,
             "reports": reports,
         }
+
+
+async def _advance_checkpointed_lifecycle(
+    session: AsyncSession,
+    row: ShortTermSignal,
+    *,
+    now: datetime,
+    counts: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Advance only over a continuous closed prefix; checkpoint with the state transaction.
+
+    Legacy active rows have no trustworthy checkpoint and must not enter this path.
+    A NEW legacy row can safely start from its original data timestamp.
+    """
+    context = dict(row.context or {})
+    state = dict(context.get("lifecycle_checkpoint_v1") or {})
+    cursor = _aware(datetime.fromisoformat(state["next_open"])) if state else _aware(row.data_timestamp)
+    interval = timedelta(milliseconds=INTERVAL_MS[row.timeframe])
+    candles = await recent_candles(
+        session, row.contract_id, row.timeframe, limit=80, closed_only=True, start_at=cursor
+    )
+    events: list[dict[str, str]] = []
+    deadline = _aware(row.expires_at)
+    for candle in candles:
+        opened = _aware(candle.open_time)
+        closed = _aware(candle.close_time)
+        if opened != cursor or closed != opened + interval or closed > now:
+            break
+        high, low = float(candle.high), float(candle.low)
+        if not (0 < low <= high and low <= float(candle.open) <= high and low <= float(candle.close) <= high):
+            break
+        if row.status == "NEW":
+            touched = low <= float(row.entry_high) and high >= float(row.entry_low)
+            issued = _aware(row.notified_at) if row.notified_at is not None else None
+            if issued is not None and closed <= issued:
+                cursor = closed
+                continue
+            if issued is not None and opened < issued < closed:
+                if touched:
+                    # Entry may have occurred before or after delivery; track future
+                    # price levels but mark every outcome as uncertain.
+                    context["lifecycle_uncertain_entry"] = "DELIVERY_WITHIN_TOUCH_BAR"
+                    row.status = "ACTIVE"
+                    counts["activated"] += 1
+                cursor = closed
+                continue
+            if closed > deadline:
+                if opened < deadline and touched:
+                    context["lifecycle_uncertain_entry"] = "DEADLINE_WITHIN_TOUCH_BAR"
+                    row.status = "ACTIVE"
+                    counts["activated"] += 1
+                    cursor = closed
+                    continue
+                row.status = "EXPIRED"
+                counts["expired"] += 1
+                events.append({"signal_id": row.id, "previous_status": "NEW", "status": "EXPIRED"})
+                break
+            if touched:
+                row.status = "ACTIVE"
+                counts["activated"] += 1
+            else:
+                cursor = closed
+                if cursor >= deadline and deadline <= now:
+                    row.status = "EXPIRED"
+                    counts["expired"] += 1
+                    events.append({"signal_id": row.id, "previous_status": "NEW", "status": "EXPIRED"})
+                    break
+                continue
+        stop = float(row.stop_loss)
+        stopped = low <= stop if row.direction == "LONG" else high >= stop
+        cursor = closed
+        if stopped:
+            previous = row.status
+            row.status = "STOPPED"
+            counts["stopped"] += 1
+            events.append({"signal_id": row.id, "previous_status": previous, "status": "STOPPED"})
+            break
+        target_level = {"ACTIVE": 0, "TP1_HIT": 1, "TP2_HIT": 2}.get(row.status, 0)
+        for level, target in enumerate((row.tp1, row.tp2, row.tp3), 1):
+            if target is None or level <= target_level:
+                continue
+            reached = high >= float(target) if row.direction == "LONG" else low <= float(target)
+            if not reached:
+                break
+            previous = row.status
+            row.status = f"TP{level}_HIT"
+            counts["targets"] += 1
+            events.append({"signal_id": row.id, "previous_status": previous, "status": row.status})
+        if row.status == "TP3_HIT":
+            break
+    # Reassign JSON so SQLAlchemy persists state even without MutableDict.
+    context["lifecycle_checkpoint_v1"] = {"next_open": cursor.isoformat()}
+    row.context = context
+    return events
 
 
 async def update_short_term_lifecycle(
@@ -406,13 +519,20 @@ async def update_short_term_lifecycle(
             await session.scalars(
                 select(ShortTermSignal)
                 .where(ShortTermSignal.status.in_(ACTIVE_STATUSES))
-                .order_by(ShortTermSignal.signal_time)
+                .order_by(ShortTermSignal.updated_at, ShortTermSignal.id)
                 .limit(limit)
+                .with_for_update(skip_locked=True)
             )
         ).all()
         for row in rows:
             row_transitions: list[dict[str, str]] = []
             counts["checked"] += 1
+            if row.status == "NEW" or "lifecycle_checkpoint_v1" in (row.context or {}):
+                transitions.extend(
+                    await _advance_checkpointed_lifecycle(session, row, now=now, counts=counts)
+                )
+                row.updated_at = datetime.now(tz=UTC)
+                continue
             candles = await recent_candles(
                 session, row.contract_id, row.timeframe, limit=80, closed_only=True
             )
@@ -486,6 +606,9 @@ async def update_short_term_lifecycle(
                 counts["expired"] += 1
                 row_transitions.append({"signal_id": row.id, "previous_status": "NEW", "status": "EXPIRED"})
             transitions.extend(row_transitions)
+            row.updated_at = datetime.now(tz=UTC)
+        for transition in transitions:
+            session.add(ShortTermLifecycleEvent(**transition, dispatch_status="PENDING"))
         await session.flush()
     counts["transitions"] = transitions
     return counts

@@ -34,6 +34,10 @@ _send_lock = asyncio.Lock()
 _last_chat_send: dict[int, float] = {}
 
 
+class _ExpiredSignal(Exception):
+    """Do not send a signal after its actionable window."""
+
+
 def _safe_error(exc: Exception, token: str) -> str:
     """Avoid persisting the Telegram bot token embedded in HTTPX request URLs."""
     text = str(exc)
@@ -155,6 +159,17 @@ async def _deliver(
                         wait = 1.1 - (monotonic() - _last_chat_send.get(chat_id, 0.0))
                         if wait > 0:
                             await asyncio.sleep(wait)
+                        if message_type == "SHORT_TERM_SIGNAL":
+                            signal_id = payload.get("signal_id")
+                            signal = await session.get(ShortTermSignal, signal_id) if signal_id else None
+                            if signal is None:
+                                raise _ExpiredSignal("signal missing")
+                            await session.refresh(signal)
+                            deadline = signal.expires_at
+                            if deadline.tzinfo is None:
+                                deadline = deadline.replace(tzinfo=UTC)
+                            if signal.status != "NEW" or datetime.now(tz=UTC) >= deadline:
+                                raise _ExpiredSignal("entry expired or signal no longer new")
                         send_payload: dict[str, Any] = {
                             "chat_id": chat_id,
                             "text": text,
@@ -188,6 +203,10 @@ async def _deliver(
                 delivery.telegram_message_id = str(body.get("result", {}).get("message_id", ""))
                 delivery.error = None
                 results.append({"chat_id": chat_id, "status": "SENT"})
+            except _ExpiredSignal as exc:
+                delivery.status = "CANCELLED"
+                delivery.error = str(exc)
+                results.append({"chat_id": chat_id, "status": "CANCELLED"})
             except Exception as exc:
                 error = _safe_error(exc, settings.telegram_bot_token)
                 delivery.status = "FAILED"
@@ -423,6 +442,9 @@ async def notify_short_term_signal(
     row = await session.get(ShortTermSignal, signal_id)
     if row is None:
         return {"status": "NOT_FOUND"}
+    expires = row.expires_at.replace(tzinfo=UTC) if row.expires_at.tzinfo is None else row.expires_at
+    if row.status != "NEW" or datetime.now(tz=UTC) >= expires:
+        return {"status": "FILTERED", "reason": "entry_opportunity_expired_or_not_new"}
     contract = await session.get(Contract, row.contract_id)
     if contract is None:
         return {"status": "NOT_FOUND"}
@@ -453,7 +475,19 @@ async def notify_short_term_signal(
         chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
-        row.notified_at = datetime.now(tz=UTC)
+        sent_rows = (
+            await session.scalars(
+                select(TelegramDelivery).where(
+                    TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
+                    TelegramDelivery.dedupe_key.like(f"short-term:{row.id}:%"),
+                    TelegramDelivery.status == "SENT",
+                    TelegramDelivery.sent_at.is_not(None),
+                )
+            )
+        ).all()
+        sent_times = [delivery.sent_at for delivery in sent_rows if delivery.sent_at is not None]
+        if sent_times:
+            row.notified_at = min(sent_times)
         await session.flush()
     return result
 
@@ -517,6 +551,11 @@ async def notify_short_term_transition(
             exit_price=target_prices.get(status),
             timeframe=row.timeframe,
             tick_size=contract.tick_size,
+        )
+        + (
+            "\n\n⚠️ زمان دقیق ورود از دادهٔ کندلی مشخص نیست؛ این پیام فقط برخورد قیمت را گزارش می‌کند."
+            if (row.context or {}).get("lifecycle_uncertain_entry")
+            else ""
         ),
         payload={
             "signal_id": row.id,
@@ -614,6 +653,17 @@ async def retry_failed_deliveries(
     attempted = 0
     sent = 0
     for delivery in rows:
+        signal: ShortTermSignal | None = None
+        if delivery.message_type == "SHORT_TERM_SIGNAL":
+            signal_id = (delivery.payload or {}).get("signal_id")
+            signal = await session.get(ShortTermSignal, signal_id) if signal_id else None
+            expires = signal.expires_at if signal else None
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=UTC)
+            if signal is None or signal.status != "NEW" or expires is None or datetime.now(tz=UTC) >= expires:
+                delivery.status = "CANCELLED"
+                delivery.error = "Entry opportunity expired or no longer new"
+                continue
         text = (delivery.payload or {}).get("_text")
         if not text:
             continue
@@ -630,7 +680,10 @@ async def retry_failed_deliveries(
             reply_to_by_chat=({int(delivery.chat_id): int(reply_to)} if reply_to is not None else None),
         )
         attempted += 1
-        sent += sum(1 for item in result.get("deliveries", []) if item.get("status") == "SENT")
+        delivered = sum(1 for item in result.get("deliveries", []) if item.get("status") == "SENT")
+        sent += delivered
+        if delivered and signal is not None and signal.notified_at is None:
+            signal.notified_at = delivery.sent_at or datetime.now(tz=UTC)
         if attempted >= limit:
             break
     return {"attempted": attempted, "sent": sent}

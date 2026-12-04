@@ -557,33 +557,23 @@ async def run_short_term_signals(
     )
 
     lifecycle = await update_short_term_lifecycle(database)
-    lifecycle_notifications: list[dict[str, Any]] = []
-    transitions = lifecycle.get("transitions", [])
-    if transitions:
-        from titan.modules.notifications.telegram import notify_short_term_transition
+    from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
 
+    lifecycle_notifications = await dispatch_pending_lifecycle_events(database, settings)
+
+    async def deliver_created(signal_ids: list[str]) -> list[dict[str, Any]]:
         async with database.session() as session:
-            for transition in transitions:
-                lifecycle_notifications.append(
-                    await notify_short_term_transition(
-                        session,
-                        settings,
-                        signal_id=transition["signal_id"],
-                        previous_status=transition["previous_status"],
-                        status=transition["status"],
-                    )
-                )
-    result = await scan_short_term_market(database, settings, timeframes=timeframes)
-    notifications: list[Any] = []
-    if result.get("signal_ids"):
-        async with database.session() as session:
-            notifications = await dispatch_short_term_signals(session, settings, list(result["signal_ids"]))
-    summary = {key: value for key, value in result.items() if key not in {"reports", "signal_ids"}}
-    summary["lifecycle"] = {key: value for key, value in lifecycle.items() if key != "transitions"}
-    summary["lifecycle"]["notifications"] = {
-        "attempted": len(lifecycle_notifications),
-        "sent": sum(1 for item in lifecycle_notifications if item.get("status") == "PROCESSED"),
+            return await dispatch_short_term_signals(session, settings, signal_ids)
+
+    result = await scan_short_term_market(
+        database, settings, timeframes=timeframes, on_created=deliver_created
+    )
+    notifications = result.get("notifications", [])
+    summary = {
+        key: value for key, value in result.items() if key not in {"reports", "signal_ids", "notifications"}
     }
+    summary["lifecycle"] = {key: value for key, value in lifecycle.items() if key != "transitions"}
+    summary["lifecycle"]["notifications"] = lifecycle_notifications
     summary["notifications"] = {
         "attempted": len(notifications),
         "statuses": {

@@ -49,6 +49,11 @@ services:
   worker:
     build: .
     command: ["titan-worker"]
+    # The worker does not expose the API health endpoint inherited from the image.
+    healthcheck:
+      disable: true
+    # Recover from a crash, but stop after repeated failures rather than crash-looping forever.
+    restart: "on-failure:3"
     env_file: .env
     environment:
       TITAN_DATABASE_URL: postgresql+asyncpg://titan:${POSTGRES_PASSWORD:-titan-local-only}@postgres:5432/titan

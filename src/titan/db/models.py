@@ -722,6 +722,22 @@ class ShortTermSignal(Base, TimestampMixin):
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ShortTermLifecycleEvent(Base):
+    """Durable transition awaiting notification dispatch, committed with the signal state."""
+
+    __tablename__ = "short_term_lifecycle_events"
+    __table_args__ = (
+        UniqueConstraint("signal_id", "status", name="uq_short_term_event_signal_status"),
+        Index("ix_short_term_event_dispatch", "dispatch_status", "id"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    signal_id: Mapped[str] = mapped_column(ForeignKey("short_term_signals.id"), nullable=False)
+    previous_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    dispatch_status: Mapped[str] = mapped_column(String(20), default="PENDING", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ShortTermSettings(Base, TimestampMixin):
     __tablename__ = "short_term_settings"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

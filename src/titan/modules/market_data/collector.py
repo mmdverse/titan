@@ -222,17 +222,19 @@ async def recent_candles(
     *,
     limit: int = 2000,
     closed_only: bool = True,
+    start_at: datetime | None = None,
 ) -> list[Candle]:
     conditions = [MarketCandle.contract_id == contract_id, MarketCandle.timeframe == timeframe]
     if closed_only:
         conditions.append(MarketCandle.is_closed.is_(True))
+    if start_at is not None:
+        conditions.append(MarketCandle.open_time >= start_at)
+    ordering = MarketCandle.open_time.asc() if start_at is not None else MarketCandle.open_time.desc()
     rows = (
-        await session.scalars(
-            select(MarketCandle).where(*conditions).order_by(MarketCandle.open_time.desc()).limit(limit)
-        )
+        await session.scalars(select(MarketCandle).where(*conditions).order_by(ordering).limit(limit))
     ).all()
     result: list[Candle] = []
-    for row in reversed(rows):
+    for row in (rows if start_at is not None else reversed(rows)):
         open_time = row.open_time.replace(tzinfo=UTC) if row.open_time.tzinfo is None else row.open_time
         close_time = row.close_time.replace(tzinfo=UTC) if row.close_time.tzinfo is None else row.close_time
         result.append(

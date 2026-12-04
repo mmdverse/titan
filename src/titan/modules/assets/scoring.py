@@ -127,8 +127,10 @@ async def _latest_tickers(session: AsyncSession) -> dict[int, MarketTicker]:
 
 
 async def _history_stats(session: AsyncSession, observed_at: datetime) -> dict[int, dict[str, Any]]:
+    # Stream in contract order, retaining one contract rather than the entire
+    # 45-day market history. The existing calculation is intentionally unchanged.
     since = observed_at - timedelta(days=45)
-    rows = await session.execute(
+    query = (
         select(
             MarketCandle.contract_id,
             MarketCandle.open_time,
@@ -138,28 +140,26 @@ async def _history_stats(session: AsyncSession, observed_at: datetime) -> dict[i
             MarketCandle.close,
         )
         .where(
-            MarketCandle.timeframe == "1h",
-            MarketCandle.is_closed.is_(True),
-            MarketCandle.open_time >= since,
+            MarketCandle.timeframe == "1h", MarketCandle.is_closed.is_(True), MarketCandle.open_time >= since
         )
         .order_by(MarketCandle.contract_id, MarketCandle.open_time)
+        .execution_options(yield_per=1000)
     )
-    grouped: dict[int, list[Any]] = {}
-    for row in rows:
-        grouped.setdefault(row.contract_id, []).append(row)
+    result = await session.stream(query)
     stats: dict[int, dict[str, Any]] = {}
-    for contract_id, values in grouped.items():
-        quote_volumes = [float(row.quote_volume) for row in values if row.quote_volume is not None]
+    current_id: int | None = None
+    values: list[Any] = []
+
+    def finalize(contract_id: int, rows: list[Any]) -> None:
+        quote_volumes = [float(row.quote_volume) for row in rows if row.quote_volume is not None]
         consistency = 0.0
         if len(quote_volumes) >= 20 and mean(quote_volumes) > 0:
             consistency = max(0.0, min(1.0, 1 - pstdev(quote_volumes) / mean(quote_volumes)))
         ranges = [
-            float((row.high - row.low) / row.close * 100)
-            for row in values[-24:]
-            if row.close and row.close > 0
+            float((row.high - row.low) / row.close * 100) for row in rows[-24:] if row.close and row.close > 0
         ]
         stats[contract_id] = {
-            "bars": len(values),
+            "bars": len(rows),
             "volume_consistency": consistency,
             "average_hourly_range_percent": mean(ranges) if ranges else None,
             "latest_24h_quote_volume": sum(quote_volumes[-24:]) if quote_volumes else None,
@@ -169,30 +169,64 @@ async def _history_stats(session: AsyncSession, observed_at: datetime) -> dict[i
                 else None
             ),
         }
+
+    try:
+        async for row in result:
+            if current_id is not None and row.contract_id != current_id:
+                finalize(current_id, values)
+                values = []
+            current_id = row.contract_id
+            values.append(row)
+        if current_id is not None:
+            finalize(current_id, values)
+    finally:
+        await result.close()
     return stats
 
 
 async def _latest_quality(session: AsyncSession) -> dict[int, DataQualityReport]:
-    rows = await session.scalars(select(DataQualityReport).order_by(DataQualityReport.observed_at.desc()))
-    result: dict[int, DataQualityReport] = {}
-    for row in rows:
-        result.setdefault(row.contract_id, row)
-    return result
+    ranked = select(
+        DataQualityReport.id.label("id"),
+        func.row_number()
+        .over(
+            partition_by=DataQualityReport.contract_id,
+            order_by=(DataQualityReport.observed_at.desc(), DataQualityReport.id.desc()),
+        )
+        .label("rank"),
+    ).subquery()
+    rows = await session.scalars(
+        select(DataQualityReport).join(ranked, DataQualityReport.id == ranked.c.id).where(ranked.c.rank == 1)
+    )
+    return {row.contract_id: row for row in rows}
 
 
 async def _oi_changes(session: AsyncSession, observed_at: datetime) -> dict[int, float]:
-    rows = await session.scalars(
-        select(OpenInterestHistory)
+    ranked = (
+        select(
+            OpenInterestHistory.contract_id.label("contract_id"),
+            OpenInterestHistory.open_interest.label("open_interest"),
+            func.row_number()
+            .over(
+                partition_by=OpenInterestHistory.contract_id,
+                order_by=(OpenInterestHistory.observed_at.desc(), OpenInterestHistory.id.desc()),
+            )
+            .label("rank"),
+        )
         .where(OpenInterestHistory.observed_at >= observed_at - timedelta(days=2))
-        .order_by(OpenInterestHistory.contract_id, OpenInterestHistory.observed_at)
+        .subquery()
+    )
+    rows = await session.execute(
+        select(ranked.c.contract_id, ranked.c.open_interest, ranked.c.rank)
+        .where(ranked.c.rank <= 2)
+        .order_by(ranked.c.contract_id, ranked.c.rank)
     )
     grouped: dict[int, list[Decimal]] = {}
     for row in rows:
         grouped.setdefault(row.contract_id, []).append(row.open_interest)
     changes: dict[int, float] = {}
     for contract_id, values in grouped.items():
-        if len(values) >= 2 and values[-2] > 0:
-            changes[contract_id] = float((values[-1] - values[-2]) / values[-2] * 100)
+        if len(values) >= 2 and values[1] > 0:
+            changes[contract_id] = float((values[0] - values[1]) / values[1] * 100)
     return changes
 
 
