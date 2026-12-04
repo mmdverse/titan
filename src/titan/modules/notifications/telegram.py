@@ -32,6 +32,17 @@ from titan.modules.notifications.templates import (
 )
 
 CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES", "ATL_ALERTS")
+DELIVERY_CATEGORIES = {
+    "SIGNAL": "TRADE_SIGNALS",
+    "SHORT_TERM_SIGNAL": "TRADE_SIGNALS",
+    "SHORT_TERM_WARNING": "TRADE_SIGNALS",
+    "SHORT_TERM_OUTCOME": "TRADE_SIGNALS",
+    "PAPER_TRADE": "TRADE_SIGNALS",
+    "FLOOR_ALERT": "FLOOR_ALERTS",
+    "ATL_ALERT": "ATL_ALERTS",
+    "MARKET_ANOMALY": "MARKET_ANOMALIES",
+    "MARKET_CONDITION": "MARKET_ANOMALIES",
+}
 _send_lock = asyncio.Lock()
 _last_chat_send: dict[int, float] = {}
 
@@ -760,13 +771,14 @@ async def retry_failed_deliveries(
     sent = 0
     for delivery in rows:
         signal: ShortTermSignal | None = None
-        if delivery.message_type in {"SHORT_TERM_SIGNAL", "SHORT_TERM_WARNING"}:
+        category_name = DELIVERY_CATEGORIES.get(delivery.message_type)
+        if category_name is not None:
             category = await session.scalar(
-                select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
+                select(NotificationSetting).where(NotificationSetting.category == category_name)
             )
             if category is not None and not category.enabled:
                 delivery.status = "CANCELLED"
-                delivery.error = "Trade signal notifications disabled"
+                delivery.error = "Notification category disabled"
                 continue
         if delivery.message_type == "SHORT_TERM_SIGNAL":
             signal_id = (delivery.payload or {}).get("signal_id")
