@@ -807,3 +807,25 @@ async def test_redetected_broken_floor_reuses_identity_without_unique_crash(data
         await session.refresh(row)
         assert row.is_active is True
         assert row.status == "ACTIVE"
+
+
+@pytest.mark.parametrize("direction,bias", [("UP", 0.3), ("DOWN", -0.3)])
+def test_short_term_timestamp_uses_nominal_interval_even_when_prior_bar_missing(direction, bias):
+    frame = _trend_frame(direction=direction)
+    frame = frame.drop(frame.index[-2])
+    candidates = detect_short_term_setups(frame, "1h", higher_timeframe_bias=bias)
+    assert candidates
+    for candidate in candidates:
+        assert candidate.signal_time == frame.index[-1] + timedelta(hours=1)
+        assert candidate.expires_at == frame.index[-1] + timedelta(hours=3)
+
+
+def test_short_term_one_minute_gap_keeps_one_minute_lifetime():
+    frame = _trend_frame(direction="UP")
+    frame.index = pd.date_range(frame.index[0], periods=len(frame), freq="min")
+    frame = frame.drop(frame.index[-2])
+    candidates = detect_short_term_setups(frame, "1m", higher_timeframe_bias=0.3)
+    assert candidates
+    for candidate in candidates:
+        assert candidate.signal_time == frame.index[-1] + timedelta(minutes=1)
+        assert candidate.expires_at == frame.index[-1] + timedelta(minutes=4)

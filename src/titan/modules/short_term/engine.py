@@ -219,7 +219,7 @@ def _score_setup(
     observed_at = frame.index[-1]
     if isinstance(observed_at, pd.Timestamp):
         observed_at = observed_at.to_pydatetime()
-    interval_ms = INTERVAL_MS_FOR(frame)
+    interval_ms = INTERVAL_MS[timeframe]
     return SetupCandidate(
         setup=setup,
         direction=direction,
@@ -250,13 +250,6 @@ def _score_setup(
         },
         context={"higher_timeframe_bias": higher_bias},
     )
-
-
-def INTERVAL_MS_FOR(frame: pd.DataFrame) -> int:
-    if len(frame.index) >= 2:
-        delta = frame.index[-1] - frame.index[-2]
-        return max(1, int(delta.total_seconds() * 1000))
-    return 60_000
 
 
 def detect_short_term_setups(
