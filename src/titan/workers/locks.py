@@ -1,3 +1,4 @@
+import asyncio
 import json
 import resource
 import time
@@ -89,19 +90,19 @@ async def tracked_job(
         return
 
     run_id: int | None = None
-    async with database.session() as session:
-        run = JobRun(
-            job_name=job_name,
-            started_at=started_wall,
-            status="RUNNING",
-            retry_count=0,
-            details={},
-        )
-        session.add(run)
-        await session.flush()
-        run_id = run.id
-    context: dict[str, Any] = {"status": "RUNNING", "job_run_id": run_id}
+    context: dict[str, Any] = {"status": "RUNNING", "job_run_id": None}
     try:
+        async with database.session() as session:
+            run = JobRun(
+                job_name=job_name,
+                started_at=started_wall,
+                status="RUNNING",
+                retry_count=0,
+                details={},
+            )
+            session.add(run)
+            await session.flush()
+            run_id = run.id
         result = await operation()
         context = {"status": "SUCCESS", "job_run_id": run_id, "result": result}
         async with database.session() as session:
@@ -113,10 +114,20 @@ async def tracked_job(
                 run_record.cpu_seconds = Decimal(str(round(time.process_time(), 4)))
                 run_record.memory_mb = _memory_mb()
                 run_record.details = json.loads(json.dumps({"result": result}, default=str))
+    except asyncio.CancelledError:
+        if run_id is not None:
+            async with database.session() as session:
+                run_record = await session.get(JobRun, run_id)
+                if run_record is not None:
+                    run_record.status = "CANCELLED"
+                    run_record.finished_at = datetime.now(tz=UTC)
+                    run_record.duration_ms = round((time.perf_counter() - started) * 1000)
+                    run_record.error = "Worker shutdown or job cancelled"
+        raise
     except Exception as exc:
         context = {"status": "FAILED", "job_run_id": run_id, "error": str(exc)}
         async with database.session() as session:
-            run_record = await session.get(JobRun, run_id)
+            run_record = await session.get(JobRun, run_id) if run_id is not None else None
             if run_record is not None:
                 run_record.status = "FAILED"
                 run_record.finished_at = datetime.now(tz=UTC)

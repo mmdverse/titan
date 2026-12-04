@@ -3,7 +3,7 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from titan.db.models import JobLock
+from titan.db.models import JobLock, JobRun
 from titan.workers.locks import JobLockManager
 from titan.workers.runner import TitanWorker
 
@@ -30,6 +30,8 @@ async def test_shutdown_awaits_cancelled_jobs_and_releases_owned_lock(database, 
     assert task.done()
     async with database.session() as session:
         assert await session.scalar(select(JobLock).where(JobLock.job_name == "test-shutdown-job")) is None
+        run = await session.scalar(select(JobRun).where(JobRun.job_name == "test-shutdown-job"))
+        assert run is not None and run.status == "CANCELLED" and run.finished_at is not None
     await worker.client.close()
 
 
