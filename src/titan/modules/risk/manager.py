@@ -53,7 +53,9 @@ class RiskDecision:
 def _round_step(value: float, step: float | None) -> float:
     if not step or step <= 0:
         return value
-    return float(Decimal(str(value)).quantize(Decimal(str(step)), rounding=ROUND_DOWN))
+    increment = Decimal(str(step))
+    units = (Decimal(str(value)) / increment).to_integral_value(rounding=ROUND_DOWN)
+    return float(units * increment)
 
 
 def position_size(
@@ -86,14 +88,14 @@ def position_size(
         requested_notional = max_notional
         capped_by = "MAX_POSITION_NOTIONAL"
     if contract is not None:
+        if contract.max_quantity:
+            quantity = min(quantity, float(contract.max_quantity))
         if contract.step_size:
             quantity = _round_step(quantity, float(contract.step_size))
         if contract.min_quantity and quantity < float(contract.min_quantity):
             return None
         if contract.min_notional and quantity * entry_price < float(contract.min_notional):
             return None
-        if contract.max_quantity:
-            quantity = min(quantity, float(contract.max_quantity))
     if quantity <= 0:
         return None
     notional = quantity * entry_price
