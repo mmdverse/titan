@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import json
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -26,8 +25,6 @@ from titan.workers.jobs import (
     capture_snapshot,
     discover_universe,
     run_anomaly_monitor,
-    run_floor_evaluation,
-    run_floor_monitor,
     run_market_overview,
     run_short_term_signals,
     score_assets,
@@ -295,7 +292,7 @@ async def command_universe_report(settings: Settings) -> dict[str, Any]:
 
 
 async def command_shared_sync(settings: Settings, *, timeframes: list[str], bars: int) -> dict[str, Any]:
-    from titan.modules.floors.service import sync_shared_market_candles
+    from titan.modules.market_data.shared import sync_shared_market_candles
 
     database = Database(settings)
     try:
@@ -310,61 +307,6 @@ async def command_shared_sync(settings: Settings, *, timeframes: list[str], bars
                 now=now,
             )
             return {key: value for key, value in result.items() if key != "reports"}
-    finally:
-        await database.dispose()
-
-
-async def command_floor_scan(
-    settings: Settings, *, timeframes: list[str], batch_size: int, after_id: int
-) -> dict[str, Any]:
-    database = Database(settings)
-    try:
-        return await run_floor_monitor(
-            database,
-            settings,
-            batch_size=batch_size,
-            timeframes=tuple(timeframes),
-            after_id=after_id,
-        )
-    finally:
-        await database.dispose()
-
-
-async def command_floor_evaluation(
-    settings: Settings, *, symbol: str, timeframe: str, preset: str, bars: int, horizon: int
-) -> dict[str, Any]:
-    from titan.modules.floors.config import get_preset
-    from titan.modules.floors.evaluation import evaluate_and_persist
-    from titan.modules.floors.service import load_validated_frame
-
-    database = Database(settings)
-    try:
-        async with database.session() as session:
-            contract = await session.scalar(select(Contract).where(Contract.symbol == symbol.upper()))
-            if contract is None:
-                return {"status": "NOT_FOUND", "symbol": symbol}
-            now = datetime.now(tz=UTC)
-            frame, health = await load_validated_frame(
-                session,
-                contract,
-                timeframe,
-                now=now,
-                limit=max(bars, 500),
-                min_bars=120,
-            )
-            if frame is None:
-                return {"status": "INSUFFICIENT_DATA", "health": health}
-            row = await evaluate_and_persist(
-                session,
-                contract,
-                frame,
-                timeframe,
-                horizon_bars=horizon,
-                evaluation_bars=bars,
-                preset=get_preset(preset),
-                now=now,
-            )
-            return {"id": row.id, "symbol": row.symbol, "metrics": row.metrics}
     finally:
         await database.dispose()
 
@@ -391,14 +333,6 @@ async def command_anomaly_scan(settings: Settings) -> dict[str, Any]:
     database = Database(settings)
     try:
         return await run_anomaly_monitor(database, settings)
-    finally:
-        await database.dispose()
-
-
-async def command_scheduled_evaluation(settings: Settings) -> dict[str, Any]:
-    database = Database(settings)
-    try:
-        return await run_floor_evaluation(database)
     finally:
         await database.dispose()
 
@@ -452,23 +386,10 @@ def build_parser() -> argparse.ArgumentParser:
     shared_sync.add_argument("--timeframes", default="1m,3m,5m,15m,30m,1h,4h,1d")
     shared_sync.add_argument("--bars", type=int, default=600)
 
-    floor_scan = sub.add_parser("floor-scan", help="Scan a rotating full-market floor batch")
-    floor_scan.add_argument("--timeframes", default="1m,3m,5m,15m,30m,1h,4h,1d")
-    floor_scan.add_argument("--batch-size", type=int, default=100)
-    floor_scan.add_argument("--after-id", type=int, default=0)
-
-    floor_eval = sub.add_parser("floor-evaluate", help="Replay causal floor alerts historically")
-    floor_eval.add_argument("--symbol", required=True)
-    floor_eval.add_argument("--timeframe", default="1h")
-    floor_eval.add_argument("--preset", default="BALANCED")
-    floor_eval.add_argument("--bars", type=int, default=180)
-    floor_eval.add_argument("--horizon", type=int, default=12)
-
     short_term = sub.add_parser("short-term-scan", help="Generate independent short-term futures scenarios")
     short_term.add_argument("--timeframes", default="")
     sub.add_parser("anomaly-scan", help="Detect abnormal crypto-market conditions")
     sub.add_parser("market-overview", help="Capture market breadth and market-wide conditions")
-    sub.add_parser("scheduled-floor-evaluation", help="Run one rotating evaluation batch")
     sub.add_parser("retention", help="Apply configured market-data retention")
     sub.add_parser("worker", help="Run the scheduled worker")
     sub.add_parser("bot", help="Run only the Telegram control plane (long polling)")
@@ -552,26 +473,6 @@ def main() -> None:
                 bars=args.bars,
             )
         )
-    elif args.command == "floor-scan":
-        result = asyncio.run(
-            command_floor_scan(
-                settings,
-                timeframes=[item.strip() for item in args.timeframes.split(",") if item.strip()],
-                batch_size=args.batch_size,
-                after_id=args.after_id,
-            )
-        )
-    elif args.command == "floor-evaluate":
-        result = asyncio.run(
-            command_floor_evaluation(
-                settings,
-                symbol=args.symbol,
-                timeframe=args.timeframe,
-                preset=args.preset,
-                bars=args.bars,
-                horizon=args.horizon,
-            )
-        )
     elif args.command == "short-term-scan":
         result = asyncio.run(
             command_short_term_scan(
@@ -583,8 +484,6 @@ def main() -> None:
         result = asyncio.run(command_anomaly_scan(settings))
     elif args.command == "market-overview":
         result = asyncio.run(command_market_overview(settings))
-    elif args.command == "scheduled-floor-evaluation":
-        result = asyncio.run(command_scheduled_evaluation(settings))
     elif args.command == "retention":
         database = Database(settings)
         result = asyncio.run(apply_retention(database))

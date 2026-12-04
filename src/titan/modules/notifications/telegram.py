@@ -12,7 +12,6 @@ from titan.core.config import Settings
 from titan.db.models import (
     ATLAlert,
     Contract,
-    FloorAlert,
     MarketAnomaly,
     MarketCondition,
     NotificationSetting,
@@ -22,7 +21,6 @@ from titan.db.models import (
 )
 from titan.modules.notifications.templates import (
     atl_message,
-    floor_message,
     market_message,
     signal_message,
     signal_outcome,
@@ -31,7 +29,7 @@ from titan.modules.notifications.templates import (
     timeframe_fa,
 )
 
-CATEGORIES = ("TRADE_SIGNALS", "FLOOR_ALERTS", "MARKET_ANOMALIES", "ATL_ALERTS")
+CATEGORIES = ("TRADE_SIGNALS", "MARKET_ANOMALIES", "ATL_ALERTS")
 DELIVERY_CATEGORIES = {
     "SIGNAL": "TRADE_SIGNALS",
     "SHORT_TERM_SIGNAL": "TRADE_SIGNALS",
@@ -137,6 +135,8 @@ async def _deliver(
     chat_ids: list[int] | None = None,
     reply_to_by_chat: dict[int, int] | None = None,
 ) -> dict[str, Any]:
+    if message_type == "FLOOR_ALERT":
+        return {"status": "DISABLED", "reason": "floor market engine retired"}
     if not settings.telegram_enabled:
         return {"status": "DISABLED"}
     targets = list(settings.telegram_chat_ids if chat_ids is None else chat_ids)
@@ -271,26 +271,6 @@ async def notify_signal(
     )
 
 
-def _floor_text(alert: FloorAlert, symbol: str) -> str:
-    cluster_tfs = list((alert.details or {}).get("cluster_timeframes") or alert.confirming_timeframes or [])
-    reasons = list(alert.reasons or [])
-    if len(cluster_tfs) > 1:
-        reasons.insert(0, f"هم‌پوشانی سطوح در تایم‌فریم‌های {', '.join(cluster_tfs)}")
-    return floor_message(
-        symbol=symbol,
-        timeframe=alert.timeframe,
-        stage=alert.stage,
-        current_price=alert.price,
-        floor_low=alert.floor_low,
-        floor_high=alert.floor_high,
-        distance=alert.distance_percent,
-        score=alert.score,
-        floor_type=alert.floor_type,
-        reasons=reasons,
-        confirming_timeframes=cluster_tfs,
-    )
-
-
 async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: int) -> dict[str, Any]:
     row = await session.get(ATLAlert, alert_id)
     if row is None:
@@ -320,50 +300,6 @@ async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: 
         message_type="ATL_ALERT",
         text=text,
         payload={"alert_id": row.id, "contract_id": row.contract_id, "event_type": row.event_type},
-        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
-    )
-    if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
-        row.notified_at = datetime.now(tz=UTC)
-        await session.flush()
-    return result
-
-
-async def notify_floor_alert(session: AsyncSession, settings: Settings, alert_id: int) -> dict[str, Any]:
-    row = await session.get(FloorAlert, alert_id)
-    if row is None:
-        return {"status": "NOT_FOUND"}
-    contract = await session.get(Contract, row.contract_id)
-    if contract is None:
-        return {"status": "NOT_FOUND"}
-    categories = await get_notification_settings(session, settings)
-    category = categories["FLOOR_ALERTS"]
-    if not category.enabled:
-        return {"status": "DISABLED", "category": "FLOOR_ALERTS"}
-    if float(row.score) < float(category.min_score):
-        return {"status": "FILTERED", "reason": "score"}
-    if category.timeframes and row.timeframe not in category.timeframes:
-        return {"status": "FILTERED", "reason": "timeframe"}
-    if category.stages and row.stage not in category.stages:
-        return {"status": "FILTERED", "reason": "stage"}
-    now = datetime.now(tz=UTC)
-    expires = row.expires_at
-    if expires is not None:
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=UTC)
-        if expires < now:
-            return {"status": "EXPIRED"}
-    result = await _deliver(
-        session,
-        settings,
-        dedupe_key=f"floor:{row.id}:{row.stage}:{row.last_updated_at.isoformat()}",
-        message_type="FLOOR_ALERT",
-        text=_floor_text(row, contract.symbol),
-        payload={
-            "alert_id": row.id,
-            "symbol": contract.symbol,
-            "stage": row.stage,
-            "score": float(row.score),
-        },
         chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
@@ -804,6 +740,10 @@ async def retry_failed_deliveries(
     attempted = 0
     sent = 0
     for delivery in rows:
+        if delivery.message_type == "FLOOR_ALERT":
+            delivery.status = "CANCELLED"
+            delivery.error = "Floor market engine retired"
+            continue
         signal: ShortTermSignal | None = None
         category_name = DELIVERY_CATEGORIES.get(delivery.message_type)
         if category_name is not None:
@@ -932,12 +872,6 @@ async def dispatch_atl_alerts(
     return [await notify_atl_alert(session, settings, alert_id) for alert_id in alert_ids]
 
 
-async def dispatch_floor_alerts(
-    session: AsyncSession, settings: Settings, alert_ids: list[int]
-) -> list[dict[str, Any]]:
-    return [await notify_floor_alert(session, settings, alert_id) for alert_id in alert_ids]
-
-
 async def dispatch_anomalies(
     session: AsyncSession, settings: Settings, anomaly_ids: list[int]
 ) -> list[dict[str, Any]]:
@@ -948,14 +882,12 @@ __all__ = [
     "CATEGORIES",
     "dispatch_anomalies",
     "dispatch_atl_alerts",
-    "dispatch_floor_alerts",
     "dispatch_market_conditions",
     "dispatch_short_term_signals",
     "get_notification_settings",
     "notification_dict",
     "notify_anomaly",
     "notify_atl_alert",
-    "notify_floor_alert",
     "notify_market_condition",
     "notify_short_term_signal",
     "notify_short_term_transition",

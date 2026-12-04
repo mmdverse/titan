@@ -39,7 +39,6 @@ async def test_short_term_and_market_overview_endpoints(api_client) -> None:
 
 
 @pytest.mark.asyncio
-async def test_floor_scan_accepts_full_market_batch(api_client) -> None:
+async def test_floor_scan_endpoint_is_retired(api_client) -> None:
     response = await api_client.post("/api/v1/floors/scan", json={"batch_size": 514, "timeframes": ["1h"]})
-    assert response.status_code == 200
-    assert response.json()["batch_contracts"] == 0
+    assert response.status_code == 404

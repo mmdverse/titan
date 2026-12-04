@@ -18,8 +18,6 @@ from titan.core.config import Settings
 from titan.core.logging import get_logger
 from titan.db.models import (
     Contract,
-    FloorAlert,
-    FloorSettings,
     JobRun,
     MarketAnomaly,
     MarketCondition,
@@ -29,14 +27,11 @@ from titan.db.models import (
 )
 from titan.db.session import Database
 from titan.exchange.toobit.client import ToobitPublicClient
-from titan.modules.floors.config import PRESETS, settings_as_dict
-from titan.modules.floors.service import apply_floor_preset
 from titan.modules.monitoring.overview import latest_overview
-from titan.modules.notifications.telegram import CATEGORIES, get_notification_settings
+from titan.modules.notifications.telegram import get_notification_settings
 from titan.modules.short_term.service import get_short_term_settings, short_term_settings_dict
 from titan.workers.jobs import (
     run_anomaly_monitor,
-    run_floor_monitor,
     run_market_overview,
     run_short_term_signals,
 )
@@ -45,15 +40,12 @@ from titan.workers.locks import JobLockManager, run_tracked_job
 TELEGRAM_COMMANDS = [
     {"command": "status", "description": "وضعیت کلی سیستم"},
     {"command": "market", "description": "نمای بازار و شرایط فعال"},
-    {"command": "floors", "description": "آخرین هشدارهای کف"},
     {"command": "short", "description": "سیگنال‌های کوتاه‌مدت فعال"},
     {"command": "signals", "description": "سیگنال‌های استراتژی معتبر"},
     {"command": "settings", "description": "تنظیمات موتورها و اعلان‌ها"},
-    {"command": "scan", "description": "اسکن دستی: floor، short، market یا all"},
-    {"command": "preset", "description": "پروفایل کف: SENSITIVE/BALANCED/STRICT"},
+    {"command": "scan", "description": "اسکن دستی: short، market یا all"},
     {"command": "short_toggle", "description": "روشن/خاموش کردن موتور کوتاه‌مدت"},
-    {"command": "floor_toggle", "description": "روشن/خاموش کردن موتور کف"},
-    {"command": "notify", "description": "تنظیم اعلان: floor/market/trade on/off"},
+    {"command": "notify", "description": "تنظیم اعلان: market/trade on/off"},
     {"command": "id", "description": "نمایش Chat ID"},
     {"command": "help", "description": "راهنما"},
 ]
@@ -72,17 +64,14 @@ HELP_TEXT = """TITAN — دستیار تلگرامی
 گزارش‌ها:
 /status — وضعیت سیستم
 /market — نمای بازار و شرایط فعال
-/floors [STAGE] — هشدارهای کف
 /short — سیگنال‌های کوتاه‌مدت
 /signals — سیگنال‌های استراتژی معتبر
 /settings — تنظیمات فعلی
 
 مدیریت (فقط ادمین):
-/scan floor|short|market|all
-/preset SENSITIVE|BALANCED|STRICT
+/scan short|market|all
 /short_toggle on|off
-/floor_toggle on|off
-/notify floor|market|trade on|off
+/notify market|trade on|off
 
 /id — نمایش Chat ID
 /help — این راهنما
@@ -315,7 +304,6 @@ class TelegramCommandBot:
                     {"text": "🌍 نمای بازار", "callback_data": "cb:market"},
                 ],
                 [
-                    {"text": "📉 هشدارهای کف", "callback_data": "cb:floors"},
                     {"text": "⚡ سیگنال کوتاه‌مدت", "callback_data": "cb:short"},
                 ],
                 [
@@ -335,7 +323,6 @@ class TelegramCommandBot:
         return {
             "inline_keyboard": [
                 [
-                    {"text": "📉 اسکن کف", "callback_data": "cb:scan:floor"},
                     {"text": "⚡ اسکن کوتاه‌مدت", "callback_data": "cb:scan:short"},
                 ],
                 [
@@ -351,37 +338,25 @@ class TelegramCommandBot:
             notify = await get_notification_settings(session, self.settings)
             short_row = await get_short_term_settings(session)
             short = short_term_settings_dict(short_row) if short_row is not None else {"enabled": False}
-            floor_row = await session.scalar(select(FloorSettings).limit(1))
-            floor = (
-                settings_as_dict(floor_row)
-                if floor_row is not None
-                else {"floor_engine_enabled": False, "preset": "BALANCED"}
-            )
 
         def icon(val: bool) -> str:
             return "✅ روشن" if val else "❌ خاموش"
 
         atl_on = bool(notify["ATL_ALERTS"].enabled) if "ATL_ALERTS" in notify else False
-        floor_alert_on = bool(notify["FLOOR_ALERTS"].enabled) if "FLOOR_ALERTS" in notify else False
         trade_on = bool(notify["TRADE_SIGNALS"].enabled) if "TRADE_SIGNALS" in notify else False
         anom_on = bool(notify["MARKET_ANOMALIES"].enabled) if "MARKET_ANOMALIES" in notify else False
         short_on = bool(short.get("enabled", False))
-        floor_eng_on = bool(floor.get("floor_engine_enabled", False))
 
         text = (
             "⚙️ تنظیمات سیستم و اعلان‌ها\n\n"
             f"🔔 هشدارهای کف تاریخی (ATL): {icon(atl_on)}\n"
-            f"📉 هشدارهای کف بازار: {icon(floor_alert_on)}\n"
             f"🎯 سیگنال‌های معاملاتی: {icon(trade_on)}\n"
             f"⚠️ ناهنجاری‌های بازار: {icon(anom_on)}\n\n"
-            f"⚡ موتور کوتاه‌مدت: {icon(short_on)}\n"
-            f"📉 موتور کف: {icon(floor_eng_on)}\n"
-            f"🎚 پروفایل کف: {floor.get('preset', 'BALANCED')}"
+            f"⚡ موتور کوتاه‌مدت: {icon(short_on)}"
         )
         markup = {
             "inline_keyboard": [
                 [{"text": f"🔔 هشدار ATL: {icon(atl_on)}", "callback_data": "cb:notify:ATL_ALERTS"}],
-                [{"text": f"📉 هشدار کف: {icon(floor_alert_on)}", "callback_data": "cb:notify:FLOOR_ALERTS"}],
                 [
                     {
                         "text": f"🎯 سیگنال معاملاتی: {icon(trade_on)}",
@@ -396,12 +371,6 @@ class TelegramCommandBot:
                 ],
                 [
                     {"text": f"⚡ موتور کوتاه‌مدت: {icon(short_on)}", "callback_data": "cb:toggle:short"},
-                    {"text": f"📉 موتور کف: {icon(floor_eng_on)}", "callback_data": "cb:toggle:floor"},
-                ],
-                [
-                    {"text": "حساس", "callback_data": "cb:preset:SENSITIVE"},
-                    {"text": "متعادل", "callback_data": "cb:preset:BALANCED"},
-                    {"text": "سخت‌گیرانه", "callback_data": "cb:preset:STRICT"},
                 ],
                 [{"text": "➕ افزودن کاربر (Chat ID)", "callback_data": "cb:add_chat"}],
                 [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}],
@@ -424,6 +393,15 @@ class TelegramCommandBot:
             await self.answer_callback_query(cq_id, "دسترسی مجاز نیست.")
             return
 
+        if data in {
+            "cb:floors",
+            "cb:toggle:floor",
+            "cb:scan:floor",
+            "cb:notify:FLOOR_ALERTS",
+        } or data.startswith("cb:preset:"):
+            await self.answer_callback_query(cq_id, "موتور کف بازار حذف شده است.")
+            return
+
         if data == "cb:menu":
             await self.answer_callback_query(cq_id)
             await self.edit_message_text(
@@ -437,7 +415,6 @@ class TelegramCommandBot:
         report_handlers = {
             "cb:status": self._status_text,
             "cb:market": self._market_text,
-            "cb:floors": self._floors_text,
             "cb:short": self._short_text,
             "cb:signals": self._signals_text,
         }
@@ -489,24 +466,6 @@ class TelegramCommandBot:
             await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
             return
 
-        if data == "cb:toggle:floor":
-            async with self.database.session() as session:
-                floor_row = await session.scalar(select(FloorSettings).limit(1))
-                if floor_row is not None:
-                    floor_row.is_active = not floor_row.is_active
-            await self.answer_callback_query(cq_id, "تغییر وضعیت انجام شد.")
-            text, markup = await self._settings_view()
-            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
-            return
-
-        if data.startswith("cb:preset:"):
-            preset_name = data.split(":", 2)[2]
-            await self._preset(preset_name)
-            await self.answer_callback_query(cq_id, f"پروفایل {preset_name} اعمال شد.")
-            text, markup = await self._settings_view()
-            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
-            return
-
         if data == "cb:add_chat":
             self._awaiting_chat_id.add(chat_id)
             await self.answer_callback_query(cq_id)
@@ -520,6 +479,9 @@ class TelegramCommandBot:
 
         if data.startswith("cb:scan:"):
             target = data.split(":", 2)[2]
+            if target not in {"short", "market", "all"}:
+                await self.answer_callback_query(cq_id, "اسکن نامعتبر است.")
+                return
             await self.answer_callback_query(cq_id, f"اسکن {target} شروع شد.")
             await self.edit_message_text(
                 chat_id,
@@ -595,30 +557,22 @@ class TelegramCommandBot:
         handlers = {
             "status": self._status_text,
             "market": self._market_text,
-            "floors": self._floors_text,
             "short": self._short_text,
             "signals": self._signals_text,
-            "settings": self._settings_text,
         }
         if command in handlers:
             await self.send_message(chat_id, await handlers[command](args.strip()))
             return
-        if command == "preset":
-            await self.send_message(chat_id, await self._preset(args.strip()))
-            return
         if command == "short_toggle":
             await self.send_message(chat_id, await self._short_toggle(args.strip()))
-            return
-        if command == "floor_toggle":
-            await self.send_message(chat_id, await self._floor_toggle(args.strip()))
             return
         if command == "notify":
             await self.send_message(chat_id, await self._notify(args.strip()))
             return
         if command == "scan":
             target = args.strip().lower() or "all"
-            if target not in {"floor", "short", "market", "all"}:
-                await self.send_message(chat_id, "مقدار معتبر: floor، short، market یا all")
+            if target not in {"short", "market", "all"}:
+                await self.send_message(chat_id, "مقدار معتبر: short، market یا all")
                 return
             await self.send_message(chat_id, f"اسکن {target} شروع شد؛ نتیجه همین‌جا ارسال می‌شود.")
             self._start_task(self._scan_and_report(chat_id, target))
@@ -637,11 +591,6 @@ class TelegramCommandBot:
                 .select_from(Contract)
                 .where(Contract.is_active.is_(True), Contract.is_crypto.is_(True))
             )
-            floors = await session.scalar(
-                select(func.count())
-                .select_from(FloorAlert)
-                .where(FloorAlert.status.in_(["NEW", "UPDATED", "CONFIRMED"]))
-            )
             shorts = await session.scalar(
                 select(func.count())
                 .select_from(ShortTermSignal)
@@ -655,7 +604,6 @@ class TelegramCommandBot:
         return (
             "وضعیت TITAN\n"
             f"قراردادهای کریپتو: {contracts or 0}\n"
-            f"هشدارهای فعال کف: {floors or 0}\n"
             f"سیگنال‌های فعال کوتاه‌مدت: {shorts or 0}\n"
             f"ناهنجاری‌های ثبت‌شده: {anomalies or 0}\n"
             f"آخرین job: {job_text}"
@@ -683,31 +631,6 @@ class TelegramCommandBot:
         if conditions:
             lines.append("شرایط اخیر:")
             lines.extend(f"- {row.condition_type} | {row.severity} | {row.score}" for row in conditions)
-        return "\n".join(lines)
-
-    async def _floors_text(self, stage: str = "") -> str:
-        conditions: list[Any] = [FloorAlert.status.in_(["NEW", "UPDATED", "CONFIRMED"])]
-        if stage:
-            conditions.append(FloorAlert.stage == stage.upper())
-        async with self.database.session() as session:
-            rows = (
-                await session.execute(
-                    select(FloorAlert, Contract)
-                    .join(Contract, Contract.id == FloorAlert.contract_id)
-                    .where(*conditions)
-                    .order_by(FloorAlert.score.desc(), FloorAlert.last_updated_at.desc())
-                    .limit(10)
-                )
-            ).all()
-        if not rows:
-            return "هشدار فعال کف پیدا نشد."
-        lines = ["هشدارهای کف (۱۰ مورد برتر)"]
-        for alert, contract in rows:
-            lines.append(
-                f"{contract.symbol} [{alert.timeframe}] {alert.stage}\n"
-                f"  score={alert.score} zone={alert.floor_low}..{alert.floor_high} "
-                f"price={alert.price} distance={alert.distance_percent}%"
-            )
         return "\n".join(lines)
 
     async def _short_text(self, _: str = "") -> str:
@@ -767,40 +690,6 @@ class TelegramCommandBot:
             )
         return "\n".join(lines)
 
-    async def _settings_text(self, _: str = "") -> str:
-        async with self.database.session() as session:
-            floor = await session.scalar(select(FloorSettings).order_by(FloorSettings.id).limit(1))
-            short = await get_short_term_settings(session)
-            categories = await get_notification_settings(session, self.settings)
-        floor_data: dict[str, Any] = settings_as_dict(floor) if floor is not None else {"is_active": False}
-        short_data: dict[str, Any] = (
-            short_term_settings_dict(short) if short is not None else {"enabled": False}
-        )
-        short_timeframes = list(short_data.get("timeframes") or [])
-        lines = [
-            "تنظیمات",
-            f"Floor: active={floor_data.get('is_active')} profile={floor_data.get('profile')} "
-            f"min_score={floor_data.get('min_score')}",
-            f"Short: enabled={short_data.get('enabled')} min_score={short_data.get('min_score')} "
-            f"timeframes={','.join(short_timeframes)}",
-            "اعلان‌ها:",
-        ]
-        for category in CATEGORIES:
-            row = categories[category]
-            lines.append(
-                f"- {category}: enabled={row.enabled} min_score={row.min_score} "
-                f"timeframes={row.timeframes or 'all'} stages={row.stages or 'all'}"
-            )
-        return "\n".join(lines)
-
-    async def _preset(self, name: str) -> str:
-        preset_name = name.upper()
-        if preset_name not in PRESETS:
-            return "پروفایل معتبر: SENSITIVE، BALANCED یا STRICT"
-        async with self.database.session() as session:
-            row = await apply_floor_preset(session, PRESETS[preset_name])
-            return f"پروفایل کف روی {row.profile} قرار گرفت."
-
     async def _short_toggle(self, value: str) -> str:
         enabled = _parse_on_off(value)
         if enabled is None:
@@ -811,25 +700,14 @@ class TelegramCommandBot:
             row.enabled = enabled
         return f"موتور کوتاه‌مدت {'روشن' if enabled else 'خاموش'} شد."
 
-    async def _floor_toggle(self, value: str) -> str:
-        enabled = _parse_on_off(value)
-        if enabled is None:
-            return "نمونه: /floor_toggle on یا /floor_toggle off"
-        async with self.database.session() as session:
-            row = await session.scalar(select(FloorSettings).order_by(FloorSettings.id).limit(1))
-            if row is None:
-                return "تنظیمات کف هنوز ساخته نشده است؛ یک اسکن اجرا کنید."
-            row.is_active = enabled
-        return f"موتور کف {'روشن' if enabled else 'خاموش'} شد."
-
     async def _notify(self, args: str) -> str:
         parts = args.lower().split()
-        if len(parts) != 2 or parts[0] not in {"floor", "market", "trade"}:
-            return "نمونه: /notify floor on"
+        if len(parts) != 2 or parts[0] not in {"market", "trade"}:
+            return "نمونه: /notify trade on"
         enabled = _parse_on_off(parts[1])
         if enabled is None:
             return "مقدار باید on یا off باشد."
-        category = {"floor": "FLOOR_ALERTS", "market": "MARKET_ANOMALIES", "trade": "TRADE_SIGNALS"}[parts[0]]
+        category = {"market": "MARKET_ANOMALIES", "trade": "TRADE_SIGNALS"}[parts[0]]
         async with self.database.session() as session:
             rows = await get_notification_settings(session, self.settings)
             rows[category].enabled = enabled
@@ -839,27 +717,7 @@ class TelegramCommandBot:
 
     async def _scan_and_report(self, chat_id: int, target: str) -> None:
         try:
-            if target == "floor":
-                result = await run_tracked_job(
-                    self.database,
-                    self.locks,
-                    "floor-monitor",
-                    lambda: run_floor_monitor(self.database, self.settings),
-                    ttl_seconds=900,
-                )
-                if result.get("status") != "SUCCESS":
-                    text = "اسکن کف انجام نشد؛ اجرای دیگری در حال انجام است."
-                else:
-                    details = result.get("result") or {}
-                    if details.get("status") == "DISABLED":
-                        await self.send_message(chat_id, "اسکن کف انجام نشد؛ موتور کف خاموش است.")
-                        return
-                    text = (
-                        "اسکن کف تمام شد\n"
-                        f"قراردادها: {details.get('batch_contracts', 0)}؛ "
-                        f"سطوح: {details.get('levels_created', 0)}؛ هشدارها: {details.get('alerts', 0)}"
-                    )
-            elif target == "short":
+            if target == "short":
                 result = await run_tracked_job(
                     self.database,
                     self.locks,
@@ -902,13 +760,6 @@ class TelegramCommandBot:
                 )
                 text = f"پایش بازار\nنمای بازار: {overview_text}؛ ناهنجاری‌ها: {anomaly_text}"
             else:
-                floor = await run_tracked_job(
-                    self.database,
-                    self.locks,
-                    "floor-monitor",
-                    lambda: run_floor_monitor(self.database, self.settings),
-                    ttl_seconds=900,
-                )
                 short = await run_tracked_job(
                     self.database,
                     self.locks,
@@ -916,17 +767,35 @@ class TelegramCommandBot:
                     lambda: run_short_term_signals(self.database, self.settings),
                     ttl_seconds=300,
                 )
-                floor_text = (
-                    str((floor.get("result") or {}).get("alerts", 0))
-                    if floor.get("status") == "SUCCESS"
-                    else "انجام نشد"
-                )
                 short_text = (
                     str((short.get("result") or {}).get("signals_created", 0))
                     if short.get("status") == "SUCCESS"
                     else "انجام نشد"
                 )
-                text = f"نتیجه اسکن\nهشدارهای کف: {floor_text}؛ سیگنال‌های کوتاه‌مدت: {short_text}"
+                overview = await run_tracked_job(
+                    self.database,
+                    self.locks,
+                    "market-overview",
+                    lambda: run_market_overview(self.database, self.settings),
+                    ttl_seconds=300,
+                )
+                anomalies = await run_tracked_job(
+                    self.database,
+                    self.locks,
+                    "market-anomalies",
+                    lambda: run_anomaly_monitor(self.database, self.settings),
+                    ttl_seconds=300,
+                )
+                market_text = "انجام شد" if overview.get("status") == "SUCCESS" else "انجام نشد"
+                anomaly_text = (
+                    str((anomalies.get("result") or {}).get("anomalies", 0))
+                    if anomalies.get("status") == "SUCCESS"
+                    else "انجام نشد"
+                )
+                text = (
+                    f"نتیجه اسکن\nسیگنال‌های کوتاه‌مدت: {short_text}؛ "
+                    f"نمای بازار: {market_text}؛ ناهنجاری‌ها: {anomaly_text}"
+                )
             await self.send_message(chat_id, text)
         except Exception as exc:
             self.log.error("telegram_scan_failed", target=target, error=type(exc).__name__)

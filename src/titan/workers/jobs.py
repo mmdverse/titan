@@ -8,7 +8,6 @@ from titan.core.config import Settings
 from titan.db.models import (
     Contract,
     Exchange,
-    FloorSettings,
     MarketCandle,
     MarketTicker,
     OrderBookSnapshot,
@@ -310,7 +309,7 @@ async def sync_shared_market_data(
     now: datetime | None = None,
     force_all: bool = False,
 ) -> dict[str, Any]:
-    from titan.modules.floors.service import sync_shared_market_candles
+    from titan.modules.market_data.shared import sync_shared_market_candles
 
     now = now or await client.server_time()
     all_timeframes = ("1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d")
@@ -357,75 +356,6 @@ async def _save_cursor(database: Database, component: str, next_after_id: int) -
         )
 
 
-async def run_floor_monitor(
-    database: Database,
-    settings: Settings,
-    *,
-    batch_size: int | None = None,
-    timeframes: tuple[str, ...] = ("1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"),
-    after_id: int | None = None,
-) -> dict[str, Any]:
-    from titan.modules.floors.service import scan_market_floors
-    from titan.modules.notifications.telegram import dispatch_floor_alerts
-
-    async with database.session() as session:
-        floor_settings = await session.scalar(select(FloorSettings).order_by(FloorSettings.id).limit(1))
-    if floor_settings is None or not floor_settings.is_active:
-        return {"status": "DISABLED", "batch_contracts": 0, "notifications": {"attempted": 0, "statuses": {}}}
-
-    cursor = await _cursor(database, "floor-monitor") if after_id is None else after_id
-    requested_after_id = cursor
-    total_monitorable = 0
-    batch_contracts = 0
-    failed_contracts = 0
-    levels_created = 0
-    alerts = 0
-    notification_attempts = 0
-    notification_statuses: dict[str, int] = {}
-    # Commit and dispatch contract-by-contract. This avoids withholding all floor alerts
-    # until a long rotating-market batch has finished, and preserves cursor progress if a
-    # later contract in the batch fails or the worker restarts.
-    for _ in range(max(1, batch_size or settings.floor_scan_batch_size)):
-        result = await scan_market_floors(
-            database,
-            timeframes=timeframes,
-            batch_size=1,
-            after_id=cursor,
-        )
-        if not result.get("batch_contracts"):
-            break
-        batch_contracts += int(result["batch_contracts"])
-        failed_contracts += int(result["failed_contracts"])
-        levels_created += int(result["levels_created"])
-        alerts += int(result["alerts"])
-        total_monitorable = int(result["total_monitorable_crypto_contracts"])
-        cursor = int(result["next_after_id"])
-        await _save_cursor(database, "floor-monitor", cursor)
-        alert_ids = list(result.get("notify_alert_ids", []))
-        if alert_ids:
-            async with database.session() as session:
-                notifications = await dispatch_floor_alerts(session, settings, alert_ids)
-            notification_attempts += len(notifications)
-            for item in notifications:
-                status = str(item.get("status", "UNKNOWN"))
-                notification_statuses[status] = notification_statuses.get(status, 0) + 1
-    return {
-        "observed_at": datetime.now(tz=UTC),
-        "requested_after_id": requested_after_id,
-        "next_after_id": cursor,
-        "batch_contracts": batch_contracts,
-        "failed_contracts": failed_contracts,
-        "total_monitorable_crypto_contracts": total_monitorable,
-        "timeframes": list(timeframes),
-        "levels_created": levels_created,
-        "alerts": alerts,
-        "notifications": {
-            "attempted": notification_attempts,
-            "statuses": notification_statuses,
-        },
-    }
-
-
 async def retry_telegram_notifications(
     database: Database, settings: Settings, client: ToobitPublicClient | None = None
 ) -> dict[str, Any]:
@@ -455,96 +385,6 @@ async def run_anomaly_monitor(database: Database, settings: Settings) -> dict[st
                 for status in {item.get("status") for item in notifications}
             },
         },
-    }
-
-
-async def run_floor_evaluation(
-    database: Database,
-    *,
-    batch_size: int = 5,
-    timeframes: tuple[str, ...] = ("1h", "4h"),
-) -> dict[str, Any]:
-    from titan.modules.floors.config import PRESETS
-    from titan.modules.floors.evaluation import evaluate_and_persist
-    from titan.modules.floors.service import load_validated_frame
-
-    after_id = await _cursor(database, "floor-evaluation")
-    now = datetime.now(tz=UTC)
-    evaluated: list[dict[str, Any]] = []
-    async with database.session() as session:
-        contracts = (
-            await session.scalars(
-                select(Contract)
-                .where(
-                    Contract.id > after_id,
-                    Contract.is_active.is_(True),
-                    Contract.is_crypto.is_(True),
-                    Contract.contract_type == "PERPETUAL",
-                )
-                .order_by(Contract.id)
-                .limit(batch_size)
-            )
-        ).all()
-        if not contracts and after_id:
-            contracts = (
-                await session.scalars(
-                    select(Contract)
-                    .where(
-                        Contract.is_active.is_(True),
-                        Contract.is_crypto.is_(True),
-                        Contract.contract_type == "PERPETUAL",
-                    )
-                    .order_by(Contract.id)
-                    .limit(batch_size)
-                )
-            ).all()
-        for contract in contracts:
-            for timeframe in timeframes:
-                frame, health = await load_validated_frame(
-                    session,
-                    contract,
-                    timeframe,
-                    now=now,
-                    limit=700,
-                    min_bars=150,
-                )
-                if frame is None:
-                    evaluated.append(
-                        {
-                            "symbol": contract.symbol,
-                            "timeframe": timeframe,
-                            "status": "SKIPPED",
-                            "health": health,
-                        }
-                    )
-                    continue
-                row = await evaluate_and_persist(
-                    session,
-                    contract,
-                    frame,
-                    timeframe,
-                    horizon_bars=12,
-                    evaluation_bars=180,
-                    preset=PRESETS["BALANCED"],
-                    now=now,
-                )
-                evaluated.append(
-                    {
-                        "symbol": contract.symbol,
-                        "timeframe": timeframe,
-                        "status": "EVALUATED",
-                        "run_id": row.id,
-                        "samples": row.metrics.get("samples", 0),
-                    }
-                )
-        next_after_id = contracts[-1].id if contracts else 0
-    await _save_cursor(database, "floor-evaluation", next_after_id)
-    return {
-        "observed_at": now,
-        "contracts": len(contracts),
-        "next_after_id": next_after_id,
-        "evaluations": evaluated,
-        "stored_runs": len([item for item in evaluated if item["status"] == "EVALUATED"]),
     }
 
 

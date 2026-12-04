@@ -16,8 +16,6 @@ from titan.workers.jobs import (
     run_anomaly_monitor,
     run_atl_monitor,
     run_core_intelligence,
-    run_floor_evaluation,
-    run_floor_monitor,
     run_market_overview,
     run_paper_trading,
     run_short_term_signals,
@@ -103,12 +101,6 @@ class TitanWorker:
             180,
         )
         self._add(
-            "floor-monitor",
-            lambda: run_floor_monitor(self.database, self.settings),
-            self.settings.floor_scan_interval_seconds,
-            900,
-        )
-        self._add(
             "market-anomalies",
             lambda: run_anomaly_monitor(self.database, self.settings),
             self.settings.market_anomaly_interval_seconds,
@@ -133,12 +125,6 @@ class TitanWorker:
             lambda: dispatch_selected(self.database, self.settings, client=self.client),
             30,
             300,
-        )
-        self._add(
-            "floor-evaluation",
-            lambda: run_floor_evaluation(self.database),
-            self.settings.floor_evaluation_interval_seconds,
-            3600,
         )
         self._add(
             "asset-scoring",

@@ -9,9 +9,6 @@ from sqlalchemy import select
 from titan.db.models import (
     Contract,
     Exchange,
-    FloorAlert,
-    FloorAlertEvent,
-    FloorLevel,
     MarketAnomaly,
     MarketCandle,
     MarketCondition,
@@ -20,8 +17,6 @@ from titan.db.models import (
     ShortTermSignal,
 )
 from titan.exchange.toobit.schemas import Candle
-from titan.modules.floors.config import PRESETS, get_floor_settings
-from titan.modules.floors.service import _alert_for_level, apply_floor_preset, expire_floor_alerts
 from titan.modules.market_data.collector import derive_candles
 from titan.modules.monitoring.anomalies import detect_market_anomalies
 from titan.modules.monitoring.overview import capture_market_overview
@@ -281,93 +276,6 @@ async def test_short_term_service_persists_and_manages_lifecycle(database) -> No
 
 
 @pytest.mark.asyncio
-async def test_floor_break_updates_existing_alert_even_below_current_filter(database) -> None:
-    now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
-    async with database.session() as session:
-        contract = await _contract(session)
-        settings_row = await get_floor_settings(session)
-        assert settings_row is not None
-        settings_row = await apply_floor_preset(session, PRESETS["SENSITIVE"])
-        settings_row.min_score = 99
-        level = FloorLevel(
-            identity_key=f"{contract.id}:1h:SWING_LOW:test",
-            contract_id=contract.id,
-            timeframe="1h",
-            floor_type="SWING_LOW",
-            status="ACTIVE",
-            price_low=Decimal("100"),
-            price_high=Decimal("101"),
-            reference_price=Decimal("100.5"),
-            strength_score=Decimal("50"),
-            components={},
-            touches=2,
-            reaction_percent=Decimal("1"),
-            origin_time=now - timedelta(hours=10),
-            confirmed_at=now - timedelta(hours=5),
-            first_seen_at=now - timedelta(hours=5),
-            last_seen_at=now,
-            expires_at=now + timedelta(hours=1),
-            is_active=True,
-            details={"reasons": ["test"]},
-        )
-        session.add(level)
-        await session.flush()
-        alert = FloorAlert(
-            dedupe_key=f"floor-level:{level.id}",
-            contract_id=contract.id,
-            floor_level_id=level.id,
-            timeframe="1h",
-            floor_type="SWING_LOW",
-            stage="TOUCHED",
-            status="NEW",
-            score=Decimal("50"),
-            price=Decimal("100.5"),
-            floor_low=Decimal("100"),
-            floor_high=Decimal("101"),
-            distance_percent=Decimal("0.5"),
-            touches=2,
-            confirming_timeframes=["1h"],
-            reasons=[],
-            details={},
-            first_seen_at=now - timedelta(hours=1),
-            last_updated_at=now - timedelta(hours=1),
-            expires_at=now + timedelta(hours=1),
-        )
-        session.add(alert)
-        await session.flush()
-        index = pd.date_range(end=now - timedelta(hours=1), periods=30, freq="h", tz="UTC")
-        close = np.full(30, 101.0)
-        frame = pd.DataFrame(
-            {
-                "open": close,
-                "high": close + 1,
-                "low": close - 1,
-                "close": close,
-                "volume": np.full(30, 1000.0),
-            },
-            index=index,
-        )
-        frame.iloc[-1, frame.columns.get_loc("open")] = 96
-        frame.iloc[-1, frame.columns.get_loc("high")] = 97
-        frame.iloc[-1, frame.columns.get_loc("low")] = 94
-        frame.iloc[-1, frame.columns.get_loc("close")] = 95
-        updated, should_notify = await _alert_for_level(
-            session, contract, level, frame, settings_row, now=now
-        )
-        assert updated is not None and updated.status == "BROKEN"
-        assert updated.stage == "BROKEN"
-        assert should_notify
-        assert level.is_active is False
-        alert.expires_at = now - timedelta(minutes=1)
-        alert.status = "UPDATED"
-        await session.flush()
-        assert await expire_floor_alerts(session, now=now) == 1
-        assert alert.status == "EXPIRED"
-        event_types = set((await session.scalars(select(FloorAlertEvent.event_type))).all())
-        assert {"STAGE_CHANGED", "EXPIRED"} <= event_types
-
-
-@pytest.mark.asyncio
 async def test_anomaly_detection_does_not_require_a_ticker(database) -> None:
     now = datetime.now(tz=UTC).replace(second=0, microsecond=0)
     async with database.session() as session:
@@ -556,84 +464,6 @@ async def test_short_term_gap_through_entry_does_not_count_as_fill(database) -> 
 
 
 @pytest.mark.asyncio
-async def test_quiet_floor_alert_keeps_its_validity_without_re_notifying(database) -> None:
-    now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
-    async with database.session() as session:
-        contract = await _contract(session, symbol="QUIET-FLOOR-SWAP-USDT")
-        settings_row = await get_floor_settings(session)
-        assert settings_row is not None
-        settings_row.floor_types = ["SWING_LOW"]
-        settings_row.stages = ["APPROACHING", "TOUCHED", "PROBABLE_FLOOR", "CONFIRMED_REVERSAL"]
-        settings_row.min_score = 0
-        settings_row.min_confirmations = 1
-        level = FloorLevel(
-            identity_key=f"{contract.id}:1h:SWING_LOW:quiet",
-            contract_id=contract.id,
-            timeframe="1h",
-            floor_type="SWING_LOW",
-            status="ACTIVE",
-            price_low=Decimal("100"),
-            price_high=Decimal("101"),
-            reference_price=Decimal("100.5"),
-            strength_score=Decimal("50"),
-            components={},
-            touches=2,
-            reaction_percent=Decimal("1"),
-            origin_time=now - timedelta(hours=10),
-            confirmed_at=now - timedelta(hours=5),
-            first_seen_at=now - timedelta(hours=5),
-            last_seen_at=now,
-            expires_at=now + timedelta(hours=1),
-            is_active=True,
-            details={"reasons": ["test"]},
-        )
-        session.add(level)
-        await session.flush()
-        original_expiry = now + timedelta(minutes=10)
-        alert = FloorAlert(
-            dedupe_key=f"floor-level:{level.id}",
-            contract_id=contract.id,
-            floor_level_id=level.id,
-            timeframe="1h",
-            floor_type="SWING_LOW",
-            stage="APPROACHING",
-            status="NEW",
-            score=Decimal("50"),
-            price=Decimal("101"),
-            floor_low=Decimal("100"),
-            floor_high=Decimal("101"),
-            distance_percent=Decimal("0.5"),
-            touches=2,
-            confirming_timeframes=["1h"],
-            reasons=[],
-            details={},
-            first_seen_at=now - timedelta(hours=1),
-            last_updated_at=now - timedelta(hours=1),
-            expires_at=original_expiry,
-        )
-        session.add(alert)
-        await session.flush()
-        index = pd.date_range(end=now - timedelta(hours=1), periods=30, freq="h", tz="UTC")
-        close = np.full(30, 102.0)
-        frame = pd.DataFrame(
-            {
-                "open": close,
-                "high": close + 1,
-                "low": close - 0.5,
-                "close": close,
-                "volume": np.full(30, 1000.0),
-            },
-            index=index,
-        )
-        updated, should_notify = await _alert_for_level(
-            session, contract, level, frame, settings_row, now=now
-        )
-        assert updated is alert
-        assert should_notify is False
-        assert alert.expires_at > original_expiry
-
-
-@pytest.mark.asyncio
 async def test_anomaly_detection_ignores_old_candles_inside_query_window(database) -> None:
     now = datetime.now(tz=UTC).replace(second=0, microsecond=0)
     async with database.session() as session:
@@ -722,91 +552,6 @@ async def test_short_term_market_scan_tolerates_stale_ticker_skip(database) -> N
         assert result["contracts_scanned"] == 1
         assert result["signals_created"] == 0
         assert result["reports"][0]["reason"] == "STALE_TICKER"
-
-
-@pytest.mark.asyncio
-async def test_floor_clusters_do_not_chain_through_pairwise_touches(database) -> None:
-    from titan.modules.floors.service import cluster_contract_levels
-
-    now = datetime.now(tz=UTC)
-    async with database.session() as session:
-        contract = await _contract(session, symbol="CLUSTER-SWAP-USDT")
-        for timeframe, low, high in (
-            ("1h", 100, 102),
-            ("4h", 101, 103),
-            ("1d", 102.5, 104),
-        ):
-            session.add(
-                FloorLevel(
-                    identity_key=f"{contract.id}:{timeframe}:SWING_LOW:{low}",
-                    contract_id=contract.id,
-                    timeframe=timeframe,
-                    floor_type="SWING_LOW",
-                    status="ACTIVE",
-                    price_low=Decimal(str(low)),
-                    price_high=Decimal(str(high)),
-                    reference_price=Decimal(str((low + high) / 2)),
-                    strength_score=Decimal("50"),
-                    components={},
-                    touches=2,
-                    reaction_percent=Decimal("1"),
-                    origin_time=now - timedelta(days=2),
-                    confirmed_at=now - timedelta(days=1),
-                    first_seen_at=now,
-                    last_seen_at=now,
-                    expires_at=now + timedelta(days=7),
-                    is_active=True,
-                    details={"atr": 0},
-                )
-            )
-        await session.flush()
-        result = await cluster_contract_levels(session, contract)
-        assert result["clusters"] == 2
-        rows = (
-            await session.scalars(
-                select(FloorLevel)
-                .where(FloorLevel.contract_id == contract.id)
-                .order_by(FloorLevel.reference_price)
-            )
-        ).all()
-        assert rows[0].details["cluster_timeframes"] == ["1h", "4h"]
-        assert rows[1].details["cluster_timeframes"] == ["1h", "4h"]
-        assert rows[2].details["cluster_timeframes"] == ["1d"]
-
-
-@pytest.mark.asyncio
-async def test_redetected_broken_floor_reuses_identity_without_unique_crash(database) -> None:
-    from titan.modules.floors.engine import FloorCandidate
-    from titan.modules.floors.service import _upsert_levels
-
-    now = datetime.now(tz=UTC)
-    async with database.session() as session:
-        contract = await _contract(session, symbol="REBORN-FLOOR-SWAP-USDT")
-        candidate = FloorCandidate(
-            floor_type="SWING_LOW",
-            price_low=100,
-            price_high=101,
-            reference_price=100.5,
-            origin_time=now - timedelta(hours=5),
-            confirmed_at=now - timedelta(hours=2),
-            touches=2,
-            reaction_percent=1,
-            components={},
-            reasons=["test"],
-            details={"atr": 1},
-        )
-        first = await _upsert_levels(session, contract, "1h", [candidate], now=now)
-        assert first["created"] == 1
-        row = await session.scalar(select(FloorLevel).where(FloorLevel.contract_id == contract.id))
-        assert row is not None
-        row.status = "BROKEN"
-        row.is_active = False
-        await session.flush()
-        second = await _upsert_levels(session, contract, "1h", [candidate], now=now + timedelta(minutes=1))
-        assert second["created"] == 0
-        await session.refresh(row)
-        assert row.is_active is True
-        assert row.status == "ACTIVE"
 
 
 @pytest.mark.parametrize("direction,bias", [("UP", 0.3), ("DOWN", -0.3)])
