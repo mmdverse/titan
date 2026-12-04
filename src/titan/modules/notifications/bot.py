@@ -60,6 +60,7 @@ TELEGRAM_COMMANDS = [
 
 ADMIN_COMMANDS = {
     "scan",
+    "settings",
     "preset",
     "short_toggle",
     "floor_toggle",
@@ -328,11 +329,7 @@ class TelegramCommandBot:
         }
 
     def _back_menu_markup(self) -> dict[str, Any]:
-        return {
-            "inline_keyboard": [
-                [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}]
-            ]
-        }
+        return {"inline_keyboard": [[{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}]]}
 
     def _scan_menu_markup(self) -> dict[str, Any]:
         return {
@@ -430,7 +427,9 @@ class TelegramCommandBot:
         if data == "cb:menu":
             await self.answer_callback_query(cq_id)
             await self.edit_message_text(
-                chat_id, message_id, "🤖 منوی اصلی TITAN\nلطفاً گزینه مورد نظر را انتخاب کنید:",
+                chat_id,
+                message_id,
+                "🤖 منوی اصلی TITAN\nلطفاً گزینه مورد نظر را انتخاب کنید:",
                 reply_markup=self._main_menu_markup(),
             )
             return
@@ -449,6 +448,9 @@ class TelegramCommandBot:
             return
 
         if data == "cb:settings":
+            if chat_id not in self.admin_chats:
+                await self.answer_callback_query(cq_id, "این بخش فقط برای ادمین است.")
+                return
             await self.answer_callback_query(cq_id)
             text, markup = await self._settings_view()
             await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
@@ -550,11 +552,11 @@ class TelegramCommandBot:
                     reply_markup=self._back_menu_markup(),
                 )
                 return
-            self.allowed_chats.add(new_chat_id)
+            # Adding a notification recipient does not grant bot or admin access.
             async with self.database.session() as session:
                 notify_map = await get_notification_settings(session, self.settings)
                 for row in notify_map.values():
-                    existing = list(row.chat_ids or [])
+                    existing = list(row.chat_ids or self.settings.telegram_chat_ids)
                     if new_chat_id not in existing:
                         row.chat_ids = [*existing, new_chat_id]
             await self.send_message(
