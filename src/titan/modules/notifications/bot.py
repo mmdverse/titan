@@ -843,66 +843,90 @@ class TelegramCommandBot:
                 result = await run_tracked_job(
                     self.database,
                     self.locks,
-                    "telegram-floor-scan",
+                    "floor-monitor",
                     lambda: run_floor_monitor(self.database, self.settings),
                     ttl_seconds=900,
                 )
-                text = (
-                    "اسکن کف تمام شد\n"
-                    f"batch={result.get('batch_contracts', 0)} "
-                    f"levels={result.get('levels_created', 0)} alerts={result.get('alerts', 0)}"
-                )
+                if result.get("status") != "SUCCESS":
+                    text = "اسکن کف انجام نشد؛ اجرای دیگری در حال انجام است."
+                else:
+                    details = result.get("result") or {}
+                    if details.get("status") == "DISABLED":
+                        await self.send_message(chat_id, "اسکن کف انجام نشد؛ موتور کف خاموش است.")
+                        return
+                    text = (
+                        "اسکن کف تمام شد\n"
+                        f"قراردادها: {details.get('batch_contracts', 0)}؛ "
+                        f"سطوح: {details.get('levels_created', 0)}؛ هشدارها: {details.get('alerts', 0)}"
+                    )
             elif target == "short":
                 result = await run_tracked_job(
                     self.database,
                     self.locks,
-                    "telegram-short-scan",
+                    "short-term-signals",
                     lambda: run_short_term_signals(self.database, self.settings),
                     ttl_seconds=300,
                 )
-                text = (
-                    "اسکن کوتاه‌مدت تمام شد\n"
-                    f"contracts={result.get('contracts_scanned', 0)} "
-                    f"signals={result.get('signals_created', 0)}"
-                )
+                if result.get("status") != "SUCCESS":
+                    text = "اسکن کوتاه‌مدت انجام نشد؛ اجرای دیگری در حال انجام است."
+                else:
+                    details = result.get("result") or {}
+                    if details.get("status") == "DISABLED":
+                        await self.send_message(chat_id, "اسکن کوتاه‌مدت انجام نشد؛ موتور کوتاه‌مدت خاموش است.")
+                        return
+                    text = (
+                        "اسکن کوتاه‌مدت تمام شد\n"
+                        f"قراردادها: {details.get('contracts_scanned', 0)}؛ "
+                        f"سیگنال‌ها: {details.get('signals_created', 0)}"
+                    )
             elif target == "market":
                 overview = await run_tracked_job(
                     self.database,
                     self.locks,
-                    "telegram-market-overview",
+                    "market-overview",
                     lambda: run_market_overview(self.database, self.settings),
                     ttl_seconds=300,
                 )
                 anomalies = await run_tracked_job(
                     self.database,
                     self.locks,
-                    "telegram-anomaly-scan",
+                    "market-anomalies",
                     lambda: run_anomaly_monitor(self.database, self.settings),
                     ttl_seconds=300,
                 )
-                text = (
-                    "پایش بازار تمام شد\n"
-                    f"overview={overview.get('status')} anomalies={anomalies.get('anomalies', 0)}"
+                overview_text = "انجام شد" if overview.get("status") == "SUCCESS" else "انجام نشد"
+                anomaly_text = (
+                    str((anomalies.get("result") or {}).get("anomalies", 0))
+                    if anomalies.get("status") == "SUCCESS"
+                    else "انجام نشد"
                 )
+                text = f"پایش بازار\nنمای بازار: {overview_text}؛ ناهنجاری‌ها: {anomaly_text}"
             else:
                 floor = await run_tracked_job(
                     self.database,
                     self.locks,
-                    "telegram-floor-scan",
+                    "floor-monitor",
                     lambda: run_floor_monitor(self.database, self.settings),
                     ttl_seconds=900,
                 )
                 short = await run_tracked_job(
                     self.database,
                     self.locks,
-                    "telegram-short-scan",
+                    "short-term-signals",
                     lambda: run_short_term_signals(self.database, self.settings),
                     ttl_seconds=300,
                 )
-                text = (
-                    "اسکن کامل تمام شد\n"
-                    f"floor alerts={floor.get('alerts', 0)} short signals={short.get('signals_created', 0)}"
+                floor_text = (
+                    str((floor.get("result") or {}).get("alerts", 0))
+                    if floor.get("status") == "SUCCESS"
+                    else "انجام نشد"
                 )
+                short_text = (
+                    str((short.get("result") or {}).get("signals_created", 0))
+                    if short.get("status") == "SUCCESS"
+                    else "انجام نشد"
+                )
+                text = f"نتیجه اسکن\nهشدارهای کف: {floor_text}؛ سیگنال‌های کوتاه‌مدت: {short_text}"
             await self.send_message(chat_id, text)
         except Exception as exc:
             self.log.error("telegram_scan_failed", target=target, error=type(exc).__name__)
