@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -269,7 +269,17 @@ async def store_candles(
             stmt = (
                 pg_insert(MarketCandle)
                 .values(values)
-                .on_conflict_do_update(constraint="uq_candle_identity", set_=update_columns)
+                .on_conflict_do_update(
+                    constraint="uq_candle_identity",
+                    set_=update_columns,
+                    # Skip no-op rewrites of unchanged overlap bars (avoids dead tuples + WAL churn).
+                    where=or_(
+                        *(
+                            getattr(MarketCandle, column).is_distinct_from(getattr(excluded, column))
+                            for column in update_columns
+                        )
+                    ),
+                )
                 .returning(text("(xmax = 0)"))
             )
             flags_inserted = (await session.scalars(stmt)).all()
@@ -526,6 +536,7 @@ async def sync_candles(
     downloaded_validation = validate_candles(downloaded, timeframe, now=now)
     inserted, updated = await store_candles(session, contract_id, downloaded)
     gap_repairs = 0
+    window: list[tuple[datetime, datetime, Decimal, bool]] | None = None
     if repair_gaps:
         for _ in range(max_gap_repairs):
             window = await _recent_window_tuples(
@@ -556,12 +567,18 @@ async def sync_candles(
             downloaded.extend(repaired)
             gap_repairs += 1
 
-    stored_rows = await _recent_window_tuples(
-        session,
-        contract_id,
-        timeframe,
-        limit=max(target_bars, len(downloaded), 2000),
-    )
+    summary_limit = max(target_bars, len(downloaded), 2000)
+    if gap_repairs == 0 and window is not None and summary_limit <= max(target_bars, 2000):
+        # The gap-scan read already fetched the identical post-flush window; do not read
+        # 2,000 rows per (contract, TF) twice on every 60s tick.
+        stored_rows = window
+    else:
+        stored_rows = await _recent_window_tuples(
+            session,
+            contract_id,
+            timeframe,
+            limit=summary_limit,
+        )
     reference = (
         downloaded_validation.candles
         if gap_repairs == 0
@@ -613,7 +630,7 @@ async def sync_candles(
     state.updated_at = finished_at
 
     current_contract = await session.get(Contract, contract_id)
-    if current_contract is not None:
+    if current_contract is not None and current_contract.data_quality_score != score:
         current_contract.data_quality_score = score
     await session.flush()
     return {

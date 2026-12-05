@@ -147,7 +147,18 @@ class SharedToobitRateLimiter:
         if redis_url:
             from redis.asyncio import Redis
 
-            self._redis = Redis.from_url(redis_url, decode_responses=True, socket_timeout=1.0)
+            # A 1.0s socket timeout fires during brief event-loop stalls on a 1-vCPU host,
+            # causing needless connection churn and mid-transaction HTTP stalls. 3s read /
+            # 2s connect + periodic health checks keep pooled connections warm without masking
+            # a real Redis outage (15s local-bucket cooldown below).
+            self._redis = Redis.from_url(
+                redis_url,
+                decode_responses=True,
+                socket_timeout=3.0,
+                socket_connect_timeout=2.0,
+                health_check_interval=30,
+                max_connections=16,
+            )
 
     async def _acquire_local(self, weight: int, priority: int) -> None:
         if priority >= PRIORITY_BULK:
@@ -180,7 +191,7 @@ class SharedToobitRateLimiter:
                     is_low,
                 )
             except (RedisError, OSError) as exc:
-                self._redis_retry_at = time.monotonic() + 5.0
+                self._redis_retry_at = time.monotonic() + 15.0
                 self.log.warning(
                     "toobit_redis_limiter_fallback",
                     error=str(exc),
