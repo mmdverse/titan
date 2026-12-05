@@ -290,3 +290,184 @@ async def test_redis_lua_shared_bucket_enforces_bulk_subbudget():
         await r.aclose()
         await a.close()
         await b.close()
+
+
+@pytest.mark.asyncio
+async def test_pg_stored_window_summary_matches_python_bit_exact_and_repairs_gap():
+    url = os.getenv("TITAN_TEST_PG_URL")
+    if not url:
+        pytest.skip("disposable PostgreSQL URL not configured")
+    from titan.exchange.toobit.client import INTERVAL_MS
+    from titan.exchange.toobit.schemas import Candle
+    from titan.modules.market_data.collector import (
+        _STORED_WINDOW_SUMMARY_SQL,
+        _gap_ranges_from_opens,
+        _recent_window_tuples,
+        _stored_window_summary_pg,
+        store_candles,
+        sync_candles,
+    )
+    from titan.modules.market_data.validation import summarize_stored_window
+
+    db = Database(Settings(environment="test", database_url=url))
+    code = f"W{uuid4().hex[:16]}"
+    now = datetime(2026, 12, 5, 12, 5, 3, tzinfo=UTC)
+    base = datetime(2026, 12, 5, 11, 0, tzinfo=UTC)
+    cids: list[int] = []
+    ex_id: int | None = None
+
+    def bar(open_t: datetime, vol: str = "10", closed: bool = True) -> Candle:
+        return Candle(
+            symbol="W0-SWAP-USDT",
+            timeframe="1m",
+            open_time=open_t,
+            close_time=open_t + timedelta(minutes=1),
+            open=Decimal("100"),
+            high=Decimal("101"),
+            low=Decimal("99"),
+            close=Decimal("100.5"),
+            volume=Decimal(vol),
+            quote_volume=None,
+            trade_count=None,
+            taker_buy_base_volume=None,
+            taker_buy_quote_volume=None,
+            is_closed=closed,
+        )
+
+    class GapClient:
+        async def server_time(self) -> datetime:
+            return now
+
+        async def klines(self, symbol, interval, *, start_time=None, end_time=None, limit=1000, **kw):
+            return []
+
+    try:
+        async with db.session() as session:
+            ex = Exchange(code=code, name="win-test", rest_url="https://example.invalid")
+            session.add(ex)
+            await session.flush()
+            ex_id = ex.id
+            for sym in ("W0-SWAP-USDT", "W1-SWAP-USDT"):
+                c = Contract(
+                    exchange_id=ex.id,
+                    symbol=sym,
+                    internal_symbol=sym.replace("-SWAP-", "/") + ":USDT",
+                    base_asset=sym.split("-")[0],
+                    quote_asset="USDT",
+                    settle_asset="USDT",
+                    contract_type="PERPETUAL",
+                    trading_status="TRADING",
+                    is_active=True,
+                    is_crypto=True,
+                    tier="UNIVERSE",
+                    metadata_json={},
+                )
+                session.add(c)
+                await session.flush()
+                cids.append(c.id)
+            # 41 closed bars with a 2-minute gap at minute 10..11, even positive-volume count (40),
+            # one extreme-volume bar, plus one still-forming bar at 12:05.
+            bars = [
+                bar(
+                    base + timedelta(minutes=i),
+                    vol="25000" if i == 20 else ("0" if i == 30 else "10"),
+                )
+                for i in range(41)
+                if i not in {10, 11}
+            ]
+            bars.append(bar(base + timedelta(minutes=41), closed=False))
+            await store_candles(session, cids[0], bars)
+
+        async with db.session() as session:
+            tuples = await _recent_window_tuples(session, cids[0], "1m", limit=2000)
+            py_val = summarize_stored_window(tuples, "1m", reference_candles=[], now=now)
+            closed_opens = [o for o, ct, _, isc in tuples if isc and ct <= now]
+            py_gaps = _gap_ranges_from_opens(closed_opens, "1m")
+            pg_val, pg_first_gap, pg_last_closed = await _stored_window_summary_pg(
+                session, cids[0], "1m", limit=2000, reference_candles=[], now=now
+            )
+            assert pg_val.as_dict() == py_val.as_dict()
+            assert pg_val.missing_bar_count == 2
+            assert pg_val.abnormal_volume_count == 1
+            assert pg_val.open_candle_count == 1
+            assert pg_first_gap == (py_gaps[0] if py_gaps else None)
+            assert pg_last_closed == base + timedelta(minutes=40)
+
+            # Empty contract -> identical EMPTY_DATA result.
+            empty_py = summarize_stored_window([], "1m", reference_candles=[], now=now)
+            empty_pg, empty_gap, empty_last = await _stored_window_summary_pg(
+                session, cids[1], "1m", limit=2000, reference_candles=[], now=now
+            )
+            assert empty_pg.as_dict() == empty_py.as_dict()
+            assert empty_gap is None and empty_last is None
+
+            # Planner must use the (contract_id, timeframe, open_time) index, never Seq Scan.
+            await session.execute(text("SET LOCAL enable_seqscan = off"))
+            plan_rows = (
+                (
+                    await session.execute(
+                        text("EXPLAIN " + _STORED_WINDOW_SUMMARY_SQL.text),
+                        {
+                            "cid": cids[0],
+                            "tf": "1m",
+                            "lim": 2000,
+                            "now": now,
+                            "expected_ms": INTERVAL_MS["1m"],
+                        },
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            plan_text = "\n".join(plan_rows)
+            assert "Seq Scan on market_candles" not in plan_text
+
+        # End-to-end gap repair through sync_candles on PG.
+        class RepairClient(GapClient):
+            async def klines(self, symbol, interval, *, start_time=None, end_time=None, limit=1000, **kw):
+                if start_time is None:
+                    return []
+                s = datetime.fromtimestamp(start_time / 1000, tz=UTC)
+                e = datetime.fromtimestamp(end_time / 1000, tz=UTC) if end_time else now
+                out = []
+                cur = s
+                while cur <= e and cur <= now:
+                    out.append(bar(cur, closed=cur + timedelta(minutes=1) <= now))
+                    cur += timedelta(minutes=1)
+                return out
+
+        async with db.session() as session:
+            contract = await session.get(Contract, cids[0])
+            assert contract is not None
+            res = await sync_candles(
+                session,
+                RepairClient(),
+                contract,
+                "1m",
+                target_bars=600,
+                now=now,
+                repair_gaps=True,  # type: ignore[arg-type]
+            )
+            assert res["gap_repairs"] == 1
+            val = res["validation"]
+            assert val.missing_bar_count == 0
+            tuples_after = await _recent_window_tuples(session, cids[0], "1m", limit=2000)
+            py_after = summarize_stored_window(tuples_after, "1m", reference_candles=[], now=now)
+            assert val.as_dict() == py_after.as_dict()
+            state = await session.get(CandleSyncState, (cids[0], "1m"))
+            assert state is not None
+            expected_last_closed = max(o for o, ct, _, isc in tuples_after if isc and ct <= now)
+            assert state.last_closed_open_time == expected_last_closed
+            assert state.last_closed_open_time >= base + timedelta(minutes=40)
+    finally:
+        async with db.session() as session:
+            if cids:
+                await session.execute(delete(MarketCandle).where(MarketCandle.contract_id.in_(cids)))
+                await session.execute(
+                    delete(DataQualityReport).where(DataQualityReport.contract_id.in_(cids))
+                )
+                await session.execute(delete(CandleSyncState).where(CandleSyncState.contract_id.in_(cids)))
+                await session.execute(delete(Contract).where(Contract.id.in_(cids)))
+            if ex_id is not None:
+                await session.execute(delete(Exchange).where(Exchange.id == ex_id))
+        await db.dispose()

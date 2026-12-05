@@ -12,6 +12,7 @@ from titan.exchange.toobit.client import INTERVAL_MS, ToobitError, ToobitPublicC
 from titan.exchange.toobit.schemas import Candle
 from titan.modules.market_data.validation import (
     CandleValidationResult,
+    DataIssue,
     summarize_stored_window,
     validate_candles,
 )
@@ -387,6 +388,160 @@ async def _recent_window_tuples(
     return [(_as_utc(r[0]), _as_utc(r[1]), r[2], bool(r[3])) for r in reversed(rows)]
 
 
+_STORED_WINDOW_SUMMARY_SQL = text(
+    """
+    WITH recent AS (
+        SELECT open_time, close_time, volume, is_closed
+        FROM (
+            SELECT open_time, close_time, volume, is_closed
+            FROM market_candles
+            WHERE contract_id = :cid AND timeframe = :tf
+            ORDER BY open_time DESC
+            LIMIT :lim
+        ) latest_n
+        ORDER BY open_time ASC
+    ),
+    closed AS (
+        SELECT open_time, volume, lag(open_time) OVER (ORDER BY open_time ASC) AS prev_open
+        FROM recent
+        WHERE is_closed AND close_time <= :now
+    ),
+    gaps AS (
+        SELECT
+            prev_open,
+            open_time,
+            greatest(
+                0,
+                round(extract(epoch FROM (open_time - prev_open)) * 1000.0 / :expected_ms)::int - 1
+            ) AS missing
+        FROM closed
+        WHERE prev_open IS NOT NULL
+          AND extract(epoch FROM (open_time - prev_open)) * 1000.0 > :expected_ms
+    ),
+    med AS (
+        SELECT
+            count(*) AS pos_vol_count,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY volume::double precision) AS center
+        FROM closed
+        WHERE volume > 0
+    ),
+    counts AS (
+        SELECT
+            (SELECT count(*) FROM recent) AS input_count,
+            count(*) AS valid_count,
+            max(open_time) AS last_closed_open
+        FROM closed
+    ),
+    abn AS (
+        SELECT CASE
+            WHEN med.pos_vol_count >= 20 AND med.center > 0 THEN (
+                SELECT count(*) FROM closed
+                WHERE volume > CAST((med.center * 100.0)::text AS numeric)
+            )
+            ELSE 0
+        END AS abnormal
+        FROM med
+    )
+    SELECT
+        counts.input_count,
+        counts.valid_count,
+        counts.last_closed_open,
+        abn.abnormal,
+        coalesce((SELECT sum(missing) FROM gaps), 0) AS missing,
+        coalesce(
+            (SELECT json_agg(json_build_array(
+                (extract(epoch FROM prev_open) * 1000)::bigint,
+                (extract(epoch FROM open_time) * 1000)::bigint,
+                missing
+            ) ORDER BY open_time) FROM gaps),
+            '[]'::json
+        ) AS gap_edges
+    FROM counts, abn
+    """
+)
+
+
+async def _stored_window_summary_pg(
+    session: AsyncSession,
+    contract_id: int,
+    timeframe: str,
+    *,
+    limit: int,
+    reference_candles: list[Candle],
+    now: datetime,
+) -> tuple[CandleValidationResult, tuple[datetime, datetime, int] | None, datetime | None]:
+    """Compute the exact stored-window validation in PG and return 1 row instead of ``limit`` rows.
+
+    Bit-equivalent to ``_recent_window_tuples`` + ``summarize_stored_window`` +
+    ``_gap_ranges_from_opens(closed_opens, tf)[0]`` on aligned candles, without shipping
+    ~1M tuples/minute (513 contracts x 2,000 bars) across asyncpg into Python every tick.
+    """
+    import json
+
+    expected_ms = INTERVAL_MS[timeframe]
+    row = (
+        await session.execute(
+            _STORED_WINDOW_SUMMARY_SQL,
+            {"cid": contract_id, "tf": timeframe, "lim": limit, "now": now, "expected_ms": expected_ms},
+        )
+    ).one()
+    input_count = int(row.input_count)
+    if input_count == 0:
+        return validate_candles([], timeframe, now=now), None, None
+
+    valid_count = int(row.valid_count)
+    abnormal = int(row.abnormal)
+    raw_edges = row.gap_edges
+    edges: list[list[int]] = json.loads(raw_edges) if isinstance(raw_edges, str) else list(raw_edges or [])
+    issues: list[DataIssue] = []
+    first_gap: tuple[datetime, datetime, int] | None = None
+    interval = timedelta(milliseconds=expected_ms)
+    for idx, (prev_ms, open_ms, count) in enumerate(edges):
+        prev_open = datetime.fromtimestamp(prev_ms / 1000, tz=UTC)
+        curr_open = datetime.fromtimestamp(open_ms / 1000, tz=UTC)
+        missing_n = int(count)
+        issues.append(
+            DataIssue(
+                "HISTORICAL_GAP",
+                "critical" if missing_n > 2 else "warning",
+                f"{missing_n} candle(s) missing between closed bars",
+                prev_open,
+            )
+        )
+        if idx == 0:
+            first_gap = (prev_open + interval, curr_open - interval, missing_n)
+
+    if abnormal:
+        issues.append(DataIssue("ABNORMAL_VOLUME", "warning", f"{abnormal} extreme volume observations"))
+    missing = int(row.missing)
+    score = round(max(0.0, 100.0 - min(30.0, missing * 1.5) - min(10.0, abnormal * 0.5)), 4)
+    missing_ratio = missing / max(1, valid_count + missing)
+    if missing_ratio > 0.01:
+        status = "FAIL"
+    elif score < 98 or missing or abnormal:
+        status = "WARN"
+    else:
+        status = "PASS"
+    last_closed = _as_utc(row.last_closed_open) if row.last_closed_open is not None else None
+    result = CandleValidationResult(
+        timeframe=timeframe,
+        input_count=input_count,
+        valid_count=valid_count,
+        duplicate_count=0,
+        out_of_order_count=0,
+        invalid_ohlc_count=0,
+        missing_bar_count=missing,
+        open_candle_count=input_count - valid_count,
+        misaligned_count=0,
+        abnormal_volume_count=abnormal,
+        score=score,
+        status=status,
+        issues=issues,
+        candles=reference_candles,
+    )
+    return result, first_gap, last_closed
+
+
 def _gap_ranges_from_opens(
     open_times: list[datetime], timeframe: str
 ) -> list[tuple[datetime, datetime, int]]:
@@ -565,19 +720,23 @@ async def sync_candles(
     downloaded_validation = validate_candles(downloaded, timeframe, now=now)
     inserted, updated = await store_candles(session, contract_id, downloaded)
     gap_repairs = 0
-    window: list[tuple[datetime, datetime, Decimal, bool]] | None = None
-    if repair_gaps:
-        for _ in range(max_gap_repairs):
-            window = await _recent_window_tuples(
-                session, contract_id, timeframe, limit=max(target_bars, 2000)
+    summary_limit = max(target_bars, len(downloaded), 2000)
+    reference = downloaded_validation.candles
+    last_closed: datetime | None = None
+
+    if session.get_bind().dialect.name == "postgresql":
+        while True:
+            validation, first_gap, last_closed = await _stored_window_summary_pg(
+                session,
+                contract_id,
+                timeframe,
+                limit=summary_limit,
+                reference_candles=reference,
+                now=now,
             )
-            closed_opens = [
-                open_time for open_time, close_time, _, is_closed in window if is_closed and close_time <= now
-            ]
-            gaps = _gap_ranges_from_opens(closed_opens, timeframe)
-            if not gaps:
+            if not repair_gaps or first_gap is None or gap_repairs >= max_gap_repairs:
                 break
-            gap_start, gap_end, missing = gaps[0]
+            gap_start, gap_end, missing = first_gap
             await _release_idle_tx(session)
             repaired = await download_history(
                 client,
@@ -595,30 +754,61 @@ async def sync_candles(
             updated += new_updated
             downloaded.extend(repaired)
             gap_repairs += 1
-
-    summary_limit = max(target_bars, len(downloaded), 2000)
-    if gap_repairs == 0 and window is not None and summary_limit <= max(target_bars, 2000):
-        # The gap-scan read already fetched the identical post-flush window; do not read
-        # 2,000 rows per (contract, TF) twice on every 60s tick.
-        stored_rows = window
+            reference = validate_candles(downloaded, timeframe, now=now).candles
     else:
-        stored_rows = await _recent_window_tuples(
-            session,
-            contract_id,
-            timeframe,
-            limit=summary_limit,
-        )
-    reference = (
-        downloaded_validation.candles
-        if gap_repairs == 0
-        else validate_candles(downloaded, timeframe, now=now).candles
-    )
-    validation = summarize_stored_window(stored_rows, timeframe, reference_candles=reference, now=now)
+        window: list[tuple[datetime, datetime, Decimal, bool]] | None = None
+        if repair_gaps:
+            for _ in range(max_gap_repairs):
+                window = await _recent_window_tuples(
+                    session, contract_id, timeframe, limit=max(target_bars, 2000)
+                )
+                closed_opens = [
+                    open_time
+                    for open_time, close_time, _, is_closed in window
+                    if is_closed and close_time <= now
+                ]
+                gaps = _gap_ranges_from_opens(closed_opens, timeframe)
+                if not gaps:
+                    break
+                gap_start, gap_end, missing = gaps[0]
+                await _release_idle_tx(session)
+                repaired = await download_history(
+                    client,
+                    symbol,
+                    timeframe,
+                    target_bars=missing + 2,
+                    start_time=gap_start,
+                    end_time=gap_end + timedelta(milliseconds=INTERVAL_MS[timeframe]),
+                    server_now=now,
+                )
+                new_inserted, new_updated = await store_candles(session, contract_id, repaired)
+                if new_inserted == 0:
+                    break
+                inserted += new_inserted
+                updated += new_updated
+                downloaded.extend(repaired)
+                gap_repairs += 1
+
+        if gap_repairs == 0 and window is not None and summary_limit <= max(target_bars, 2000):
+            stored_rows = window
+        else:
+            stored_rows = await _recent_window_tuples(session, contract_id, timeframe, limit=summary_limit)
+        if gap_repairs > 0:
+            reference = validate_candles(downloaded, timeframe, now=now).candles
+        validation = summarize_stored_window(stored_rows, timeframe, reference_candles=reference, now=now)
+        closed_times = [
+            open_time
+            for open_time, close_time, _, is_closed in stored_rows
+            if is_closed and close_time <= now
+        ]
+        last_closed = closed_times[-1] if closed_times else None
+
     score = Decimal(str(validation.score))
     quality_flags = sorted({issue.code for issue in validation.issues})
     finished_at = datetime.now(tz=UTC)
 
     state = await session.get(CandleSyncState, (contract_id, timeframe))
+    previous_status = state.last_status if state is not None else None
     previous_reported = _as_utc(state.last_reported_at) if state and state.last_reported_at else None
     should_report = (
         state is None
@@ -640,10 +830,6 @@ async def sync_candles(
                 checks=validation.as_dict(),
             )
         )
-    closed_times = [
-        open_time for open_time, close_time, _, is_closed in stored_rows if is_closed and close_time <= now
-    ]
-    last_closed = closed_times[-1] if closed_times else None
     if state is None:
         state = CandleSyncState(contract_id=contract_id, timeframe=timeframe)
         session.add(state)
@@ -659,8 +845,19 @@ async def sync_candles(
     state.updated_at = finished_at
 
     current_contract = await session.get(Contract, contract_id)
-    if current_contract is not None and current_contract.data_quality_score != score:
-        current_contract.data_quality_score = score
+    if current_contract is not None:
+        prev_dq = current_contract.data_quality_score
+        # Score moves in 0.5 steps whenever one extreme-volume bar rolls in/out of the 2,000-bar
+        # window. Rewriting contracts on sub-1.0 jitter row-locks all 513 contracts every minute and
+        # collides with asset-scoring. Keep the <95 risk/regime boundary and status changes exact.
+        crossed_risk_gate = prev_dq is not None and (float(prev_dq) < 95.0) != (validation.score < 95.0)
+        if (
+            prev_dq is None
+            or crossed_risk_gate
+            or previous_status != validation.status
+            or abs(float(prev_dq) - validation.score) >= 1.0
+        ):
+            current_contract.data_quality_score = score
     await session.flush()
     return {
         "symbol": symbol,

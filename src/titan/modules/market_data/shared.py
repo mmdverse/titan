@@ -53,11 +53,14 @@ async def sync_shared_market_candles(
         contract: Contract, timeframe: str, *, prefer_derivation: bool = False
     ) -> dict[str, Any]:
         async with semaphore:
-            async with database.session() as session:
-                current = await session.get(Contract, contract.id)
-                if current is None:
-                    return {"symbol": contract.symbol, "timeframe": timeframe, "status": "SKIPPED"}
-                try:
+            # session.__aexit__ commits AFTER the body: keep it inside try so a flush/commit
+            # error (e.g. lock_timeout) rolls back cleanly and is isolated to this one contract
+            # instead of raising PendingRollbackError out of asyncio.gather and failing all 513.
+            try:
+                async with database.session() as session:
+                    current = await session.get(Contract, contract.id)
+                    if current is None:
+                        return {"symbol": contract.symbol, "timeframe": timeframe, "status": "SKIPPED"}
                     result = await sync_candles(
                         session,
                         client,
@@ -77,16 +80,14 @@ async def sync_shared_market_candles(
                         "updated": result["updated"],
                         "derived_locally": bool(result.get("derived_locally")),
                     }
-                except Exception as exc:
-                    await _record_sync_failure(
-                        database, contract.id, timeframe, observed_at=now, error=str(exc)
-                    )
-                    return {
-                        "symbol": contract.symbol,
-                        "timeframe": timeframe,
-                        "status": "FAILED",
-                        "error": str(exc)[:500],
-                    }
+            except Exception as exc:
+                await _record_sync_failure(database, contract.id, timeframe, observed_at=now, error=str(exc))
+                return {
+                    "symbol": contract.symbol,
+                    "timeframe": timeframe,
+                    "status": "FAILED",
+                    "error": str(exc)[:500],
+                }
 
     ordered_timeframes = tuple(sorted(timeframes, key=_tf_scheduling_rank))
     results: list[dict[str, Any]] = []

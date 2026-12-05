@@ -464,8 +464,11 @@ async def persist_asset_scores(
             contract_ids=[ev.contract.id for ev in evaluations],
         )
     for evaluation in evaluations:
-        # Contract.asset_score is consumed live by strategies/core-intelligence: always update it.
-        evaluation.contract.asset_score = Decimal(str(evaluation.score))
+        # Contract.asset_score is consumed live by strategies/core-intelligence; skip no-op ORM
+        # dirtying so unchanged contracts are not row-locked against concurrent SMD quality writes.
+        new_score = Decimal(str(evaluation.score))
+        if evaluation.contract.asset_score != new_score:
+            evaluation.contract.asset_score = new_score
         if not anchor:
             prior = previous.get((evaluation.contract.id,))
             if (
@@ -569,7 +572,8 @@ async def select_tiers(
     selected = sorted(selected, key=lambda item: (-item.score, item.contract.symbol))[:max_core]
     selected_ids = {evaluation.contract.id for evaluation in selected}
     for rank, evaluation in enumerate(selected, start=1):
-        evaluation.contract.rank = rank
+        if evaluation.contract.rank != rank:
+            evaluation.contract.rank = rank
 
     watchlist_candidates = [
         evaluation
@@ -611,8 +615,10 @@ async def select_tiers(
         else:
             new_tier = AssetTier.UNIVERSE
             reason = f"Eligible but outside Core/Watchlist; score {evaluation.score:.2f}"
-        contract.tier = new_tier
-        contract.selection_reason = reason
+        if contract.tier != new_tier:
+            contract.tier = new_tier
+        if contract.selection_reason != reason:
+            contract.selection_reason = reason
         if old_tier != new_tier:
             session.add(
                 AssetRotationHistory(

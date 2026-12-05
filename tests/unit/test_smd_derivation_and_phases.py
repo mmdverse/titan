@@ -217,3 +217,112 @@ def test_custom_interval_override_falls_back_to_interval_trigger(settings):
 
         asyncio.run(worker.client.close())
         asyncio.run(worker.database.dispose())
+
+
+@pytest.mark.asyncio
+async def test_sync_shared_isolates_single_contract_flush_failure(database, settings, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    import titan.modules.market_data.shared as shared_mod
+
+    await _seed_contract_and_history(database, "ISO-OK-SWAP-USDT")
+    await _seed_contract_and_history(database, "ISO-BAD-SWAP-USDT")
+    real_sync = shared_mod.sync_candles
+
+    async def flaky_sync(session, client, contract, timeframe, **kw):
+        if contract.symbol == "ISO-BAD-SWAP-USDT":
+            raise OperationalError(
+                "UPDATE contracts", {}, Exception("canceling statement due to lock timeout")
+            )
+        return await real_sync(session, client, contract, timeframe, **kw)
+
+    monkeypatch.setattr(shared_mod, "sync_candles", flaky_sync)
+    result = await sync_shared_market_candles(
+        database,
+        MultiTfClient(),
+        settings,
+        timeframes=("1m",),
+        target_bars=600,
+        now=NOW,  # type: ignore[arg-type]
+    )
+    assert result["failed"] == 1
+    assert result["errors"][0]["symbol"] == "ISO-BAD-SWAP-USDT"
+    ok = [r for r in result["reports"] if r["symbol"] == "ISO-OK-SWAP-USDT"]
+    assert len(ok) == 1 and ok[0]["status"] in {"PASS", "WARN"}
+
+
+@pytest.mark.asyncio
+async def test_contract_dq_score_skips_sub_point_jitter_but_tracks_risk_gate(database):
+    from titan.db.models import CandleSyncState
+    from titan.modules.market_data.collector import sync_candles
+    from titan.modules.market_data.validation import CandleValidationResult
+
+    symbol = "DQJITTER-SWAP-USDT"
+    async with database.session() as session:
+        from tests.unit.test_expanded_engines import _contract
+
+        contract = await _contract(session, symbol=symbol)
+        contract.data_quality_score = Decimal("99.5")
+        session.add(
+            CandleSyncState(
+                contract_id=contract.id,
+                timeframe="1m",
+                last_status="WARN",
+                quality_score=Decimal("99.5"),
+                last_reported_at=NOW,
+            )
+        )
+        cid = contract.id
+
+    class QuietClient:
+        async def server_time(self):
+            return NOW
+
+        async def klines(self, *a, **kw):
+            return []
+
+    async def run_with_score(score: float):
+        import titan.modules.market_data.collector as col
+
+        orig = col._recent_window_tuples
+        val = CandleValidationResult(
+            timeframe="1m",
+            input_count=2000,
+            valid_count=1990,
+            duplicate_count=0,
+            out_of_order_count=0,
+            invalid_ohlc_count=0,
+            missing_bar_count=0,
+            open_candle_count=10,
+            misaligned_count=0,
+            abnormal_volume_count=int(round((100.0 - score) * 2)),
+            score=score,
+            status="WARN",
+            issues=[],
+            candles=[],
+        )
+
+        async with database.session() as session:
+            c = await session.get(Contract, cid)
+            assert c is not None
+            orig_sum = col.summarize_stored_window
+            col.summarize_stored_window = lambda *a, **k: val  # type: ignore[assignment]
+            try:
+                await sync_candles(
+                    session, QuietClient(), c, "1m", target_bars=600, now=NOW, repair_gaps=True
+                )  # type: ignore[arg-type]
+            finally:
+                col.summarize_stored_window = orig_sum  # type: ignore[assignment]
+                _ = orig
+
+    # 99.5 -> 99.0 (both WARN, both >=95): sub-1.0 jitter must NOT dirty contracts.
+    await run_with_score(99.0)
+    async with database.session() as session:
+        c = await session.get(Contract, cid)
+        assert c is not None and c.data_quality_score == Decimal("99.5")
+
+    # 99.5 -> 94.0 (both WARN, crosses <95 risk gate): MUST update immediately.
+    await run_with_score(94.0)
+    async with database.session() as session:
+        c = await session.get(Contract, cid)
+        assert c is not None and c.data_quality_score == Decimal("94.0")
