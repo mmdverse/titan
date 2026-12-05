@@ -55,6 +55,14 @@
 
 ---
 
+### [2026-12-05 23:17:36 UTC] بازفازبندی `core-intelligence` با حفظ دورهٔ ۵ دقیقه (تصمیم مالک) — `00248a633725`
+- **تصمیمات مالک:** (۱) `TRADE_SIGNALS` فعلاً خاموش بماند (بدون تغییر در `notification_settings`)؛ (۲) دورهٔ ۵ دقیقه‌ای `core-intelligence` حفظ و فقط فاز آن اصلاح شود.
+- **پایداری ۱۲ ساعتهٔ نسخهٔ `cbaa9c8d79ab` (`11:06`–`23:17Z`):** `shared-market-data` = **481 SUCCESS / 0 FAILED / 0 SKIPPED**؛ `core-intelligence` = **146/0/0**؛ `short-term-signals` = **364/0/0**؛ حجم DB به 2361MB رسید؛ `signals=0`, `paper_trades=0`.
+- **Cutover `23:17:32Z` → `23:17:36Z` (توقف ۴.۰s، Healthy):** `core-intelligence` از `1-59/5 :16` به **`3-59/5 :40`** منتقل شد. بکاپ env: `/opt/titan-backups/env.pre_cirephase_*`. مایگریشن ثابت: `d9e1f2a3b4c5`. گیت PG17+Redis 7 پیش از Push: **231 passed, 0 failed, 0 skipped**.
+- **نتیجهٔ Soak تمیز `23:19`–`23:32Z`:** همهٔ ۱۰ اجرای SMD با `failed=0`؛ `errors_since_boot=0`؛ Warm Cache Hit **94.94%**؛ میانگین SMD **45.56s** (پیش‌تر 64.73s)؛ p95 تأخیر `1m` BTC از 150.8s به **118.0s** رسید. Rollback فوری در صورت نیاز: ایمیج `titan-worker:cbaa9c8d79ab`.
+
+---
+
 ## الگوی ثبت برای استقرارهای بعدی (از DB-1 به بعد برای هر استقرار تکمیل می‌شود)
 - تاریخ/ساعت شروع و پایان (UTC و تهران):
 - Commit مبدأ و مقصد + SHA ایمیج قبلی و جدید (`titan-worker:<git-sha>`):
