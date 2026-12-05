@@ -16,6 +16,7 @@ from titan.workers.jobs import (
     run_anomaly_monitor,
     run_atl_monitor,
     run_core_intelligence,
+    run_fast_short_term_lifecycle,
     run_market_overview,
     run_paper_trading,
     run_short_term_signals,
@@ -118,8 +119,21 @@ class TitanWorker:
             self.settings.short_term_scan_interval_seconds,
             max(300, self.settings.short_term_scan_interval_seconds * 2),
         )
+        from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
         from titan.modules.short_term.selection import dispatch_selected
 
+        self._add(
+            "short-term-live-lifecycle",
+            lambda: run_fast_short_term_lifecycle(self.database, self.settings, self.client),
+            15,
+            300,
+        )
+        self._add(
+            "short-term-outcomes",
+            lambda: dispatch_pending_lifecycle_events(self.database, self.settings, limit=10),
+            10,
+            180,
+        )
         self._add(
             "short-term-selection",
             lambda: dispatch_selected(self.database, self.settings, client=self.client),

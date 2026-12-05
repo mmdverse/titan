@@ -426,6 +426,7 @@ async def _advance_checkpointed_lifecycle(
     *,
     now: datetime,
     counts: dict[str, Any],
+    live_candles: dict[int, list[Any]] | None = None,
 ) -> list[dict[str, str]]:
     """Advance only over a continuous closed prefix; checkpoint with the state transaction.
 
@@ -439,6 +440,14 @@ async def _advance_checkpointed_lifecycle(
     candles = await recent_candles(
         session, row.contract_id, row.timeframe, limit=80, closed_only=True, start_at=cursor
     )
+    if live_candles is not None and row.timeframe == "1m":
+        # Merge public, closed bars without writing shared ingestion tables;
+        # any missing minute still stops the continuous checkpoint.
+        merged = {_aware(candle.open_time): candle for candle in candles}
+        for candle in live_candles.get(row.contract_id, []):
+            if candle.is_closed and _aware(candle.close_time) <= now:
+                merged[_aware(candle.open_time)] = candle
+        candles = [merged[key] for key in sorted(merged) if key >= cursor][:80]
     events: list[dict[str, str]] = []
     deadline = _aware(row.expires_at)
     for candle in candles:
@@ -560,7 +569,9 @@ async def _advance_checkpointed_lifecycle(
 
 
 async def update_short_term_lifecycle(
-    database: Database, *, now: datetime | None = None, limit: int = 500
+    database: Database, *, now: datetime | None = None, limit: int = 500,
+    live_candles: dict[int, list[Any]] | None = None,
+    only_notified_1m: bool = False, exclude_notified_1m: bool = False,
 ) -> dict[str, Any]:
     """Update activation and TP/SL outcomes from subsequent real closed candles.
 
@@ -570,12 +581,20 @@ async def update_short_term_lifecycle(
     now = now or datetime.now(tz=UTC)
     counts: dict[str, Any] = {"checked": 0, "activated": 0, "expired": 0, "stopped": 0, "targets": 0}
     transitions: list[dict[str, str]] = []
+    if only_notified_1m and exclude_notified_1m:
+        raise ValueError("incompatible lifecycle filters")
+    tracked_1m = (ShortTermSignal.timeframe == "1m") & ShortTermSignal.notified_at.is_not(None)
+    filters: list[Any] = [ShortTermSignal.status.in_(ACTIVE_STATUSES)]
+    if only_notified_1m:
+        filters.append(tracked_1m)
+    if exclude_notified_1m:
+        filters.append(~tracked_1m)
     async with database.session() as session:
         rows = (
             await session.scalars(
                 select(ShortTermSignal)
                 .where(
-                    ShortTermSignal.status.in_(ACTIVE_STATUSES),
+                    *filters,
                     or_(
                         ShortTermSignal.status != "NEW",
                         ShortTermSignal.notified_at.is_not(None),
@@ -606,7 +625,9 @@ async def update_short_term_lifecycle(
             counts["checked"] += 1
             if row.status == "NEW" or "lifecycle_checkpoint_v1" in (row.context or {}):
                 transitions.extend(
-                    await _advance_checkpointed_lifecycle(session, row, now=now, counts=counts)
+                    await _advance_checkpointed_lifecycle(
+                        session, row, now=now, counts=counts, live_candles=live_candles
+                    )
                 )
                 row.updated_at = datetime.now(tz=UTC)
                 continue

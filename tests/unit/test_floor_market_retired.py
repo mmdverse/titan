@@ -85,7 +85,10 @@ async def test_worker_retains_shared_ingestion_atl_and_signals_without_floor_job
     try:
         worker.configure()
         names = {job.id for job in worker.scheduler.get_jobs()}
-        assert {"shared-market-data", "atl-monitor", "short-term-signals", "strategy-signals"} <= names
+        assert {
+            "shared-market-data", "atl-monitor", "short-term-signals", "strategy-signals",
+            "short-term-live-lifecycle", "short-term-outcomes",
+        } <= names
         assert "floor-monitor" not in names and "floor-evaluation" not in names
     finally:
         await worker.client.close()

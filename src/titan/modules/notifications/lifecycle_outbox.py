@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import case, select
+from sqlalchemy import case, func, select
 
 from titan.core.config import Settings
 from titan.db.models import ShortTermLifecycleEvent, TelegramDelivery
@@ -16,16 +16,24 @@ async def dispatch_pending_lifecycle_events(
     if limit < 1:
         raise ValueError("limit must be positive")
     async with database.session() as session:
-        delivered_origins = select(TelegramDelivery.payload["signal_id"].as_string()).where(
-            TelegramDelivery.message_type == "SHORT_TERM_SIGNAL", TelegramDelivery.status == "SENT"
+        origin_signal = TelegramDelivery.payload["signal_id"].as_string()
+        delivered_origins = (
+            select(origin_signal.label("signal_id"), func.max(TelegramDelivery.sent_at).label("sent_at"))
+            .where(TelegramDelivery.message_type == "SHORT_TERM_SIGNAL", TelegramDelivery.status == "SENT")
+            .group_by(origin_signal)
+            .subquery()
         )
         ids = list(
             (
                 await session.scalars(
                     select(ShortTermLifecycleEvent.id)
+                    .outerjoin(
+                        delivered_origins, delivered_origins.c.signal_id == ShortTermLifecycleEvent.signal_id
+                    )
                     .where(ShortTermLifecycleEvent.dispatch_status == "PENDING")
                     .order_by(
-                        case((ShortTermLifecycleEvent.signal_id.in_(delivered_origins), 0), else_=1),
+                        case((delivered_origins.c.signal_id.is_not(None), 0), else_=1),
+                        delivered_origins.c.sent_at.desc().nullslast(),
                         ShortTermLifecycleEvent.id,
                     )
                     .limit(limit)

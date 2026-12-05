@@ -464,6 +464,51 @@ async def run_anomaly_monitor(database: Database, settings: Settings) -> dict[st
     }
 
 
+async def run_fast_short_term_lifecycle(
+    database: Database, settings: Settings, client: ToobitPublicClient
+) -> dict[str, Any]:
+    """Track delivered 1m signals using bounded live public candles, without DB ingestion writes."""
+    from titan.db.models import ShortTermSignal
+    from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
+    from titan.modules.short_term.service import ACTIVE_STATUSES, update_short_term_lifecycle
+
+    now = datetime.now(UTC)
+    async with database.session() as session:
+        rows = (
+            await session.execute(
+                select(Contract.id, Contract.symbol)
+                .join(ShortTermSignal, ShortTermSignal.contract_id == Contract.id)
+                .where(
+                    ShortTermSignal.timeframe == "1m",
+                    ShortTermSignal.notified_at.is_not(None),
+                    ShortTermSignal.status.in_(ACTIVE_STATUSES),
+                )
+                .order_by(ShortTermSignal.updated_at, ShortTermSignal.id)
+                .limit(30)
+            )
+        ).all()
+    contracts = dict(rows)
+
+    async def fetch(contract_id: int, symbol: str) -> tuple[int, list[Any]]:
+        try:
+            bars = await asyncio.wait_for(
+                client.klines(symbol, "1m", limit=80, server_now=now), timeout=8
+            )
+            return contract_id, bars
+        except Exception:
+            return contract_id, []
+
+    live = dict(await asyncio.gather(*(fetch(cid, symbol) for cid, symbol in contracts.items())))
+    lifecycle = await update_short_term_lifecycle(
+        database, now=now, limit=30, live_candles=live, only_notified_1m=True
+    )
+    notifications = await dispatch_pending_lifecycle_events(database, settings, limit=10)
+    return {
+        "lifecycle": {key: value for key, value in lifecycle.items() if key != "transitions"},
+        "notifications": notifications,
+    }
+
+
 async def run_short_term_signals(
     database: Database,
     settings: Settings,
@@ -475,7 +520,7 @@ async def run_short_term_signals(
         update_short_term_lifecycle,
     )
 
-    lifecycle = await update_short_term_lifecycle(database)
+    lifecycle = await update_short_term_lifecycle(database, exclude_notified_1m=True)
     from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
 
     lifecycle_notifications = await dispatch_pending_lifecycle_events(database, settings)
