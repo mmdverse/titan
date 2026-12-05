@@ -33,6 +33,17 @@
 
 ---
 
+### [2026-12-05 05:07–07:11 UTC] اجرای مرحله‌ای DB-1، رفع گلوگاه‌های Soak و Clean Slate
+- **`05:07:03Z` بکاپ پیش از DB-1:** `/opt/titan-backups/pre_db1_20261205T050703Z.dump` (521MB، `.list` و `.sha256` تأییدشده؛ Restore کامل روی PG17 یک‌بارمصرف در ۱۹۸ ثانیه تست شد). میزبان: حذف 10.85GB Build Cache، Journald ≤200MB، Swap 2GB (`swappiness=10`)، ایمیج `titan-worker:rollback-464300c`.
+- **`05:49:58Z` Cutover DB-1 (`b7883fa441ee`):** `alembic upgrade head` (`c8f1a2b3d4e5`) در ۱۷ ثانیه + PG Profile A (پنجرهٔ ری‌استارت PG ≈ ۷ ثانیه). Rollback لازم نشد.
+- **`06:18:11Z` (`61177ae2e74e`):** رفع FATALهای `idle_in_transaction` (HTTP خارج از تراکنش) + حذف خواندن مضاعف ۲٬۰۰۰ ردیف + Upsert مشروط + Pool/Cooldown ردیس. نتیجه: ۰ FATAL، ۰ Fallback ردیس، Retention 46.15s.
+- **`06:43:23Z` (`322463c8c6f4`):** Memoization پانداس/NumPy موتور کوتاه‌مدت (`py-spy` نشان داده بود 74.73% CPU صرف محاسبات تکراری همگام می‌شد). نتیجه: 207 تست سبز.
+- **`07:03:02Z` (`83edabe7fc9f`):** رفع اتصال اضافی کلاینت ردیس با `_eval_lock` + `toobit_max_concurrency=12` + `1m`-first. نتیجه: 0 خطای ردیس.
+- **`07:09:03Z` بکاپ پیش از Clean Slate:** `/opt/titan-backups/pre_cleanslate_20261205T070903Z.dump` (172MB، بدون کندل؛ `.list` + `.sha256` سالم). *(تلاش اول `07:07:17Z` به‌دلیل مصرف stdin توسط `docker run -i` پیش از هر تغییر DB متوقف شد.)*
+- **`07:11:21Z` Clean Slate (با مجوز مالک):** حذف ۲۴ پیام قدیمی ST در تلگرام (۹ مورد قبلاً موجود نبود)، `TRUNCATE` ۲۸ جدول سیگنال/صف/اسنپ‌شات قدیمی (`signals=0`, `paper_trades=0` تأیید شد؛ `telegram_update_offset` حفظ شد)، بازنشانی آمار Paper، `VACUUM` جداول داغ. حجم DB: **3354MB → 1911MB**؛ آخرین کندل‌های تاریخی/حسابرسی محافظت‌شده دست‌نخورده ماندند. `TITAN_TRADING_ENABLED=false` در تمام مراحل حفظ شد.
+
+---
+
 ## الگوی ثبت برای استقرارهای بعدی (از DB-1 به بعد برای هر استقرار تکمیل می‌شود)
 - تاریخ/ساعت شروع و پایان (UTC و تهران):
 - Commit مبدأ و مقصد + SHA ایمیج قبلی و جدید (`titan-worker:<git-sha>`):

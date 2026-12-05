@@ -410,6 +410,7 @@ async def sync_candles(
     now: datetime | None = None,
     repair_gaps: bool = True,
     max_gap_repairs: int = 20,
+    prefer_derivation: bool = False,
 ) -> dict[str, Any]:
     """Synchronize one contract/timeframe and prove the resulting quality.
 
@@ -431,9 +432,43 @@ async def sync_candles(
         latest = _as_utc(latest)
     await _release_idle_tx(session)
 
+    derivation: dict[str, Any] | None = None
+    interval = timedelta(milliseconds=INTERVAL_MS[timeframe])
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    elapsed_intervals = (now - epoch) // interval
+    current_open = epoch + elapsed_intervals * interval
+    expected_latest_closed = current_open - interval
+    derived_locally = False
+    if (
+        prefer_derivation
+        and latest is not None
+        and timeframe in DERIVATION_SOURCES
+        and DERIVATION_SOURCES[timeframe][0] == "1m"
+    ):
+        ratio = INTERVAL_MS[timeframe] // INTERVAL_MS["1m"]
+        needed_target = max(4, int((now - latest) / interval) + 4)
+        lower_limit = min(target_bars * ratio + ratio, needed_target * ratio + ratio)
+        lower = await recent_candles(session, contract_id, "1m", limit=lower_limit, closed_only=True)
+        if len(lower) >= ratio:
+            candidate_derived = derive_candles(
+                lower, source_timeframe="1m", target_timeframe=timeframe, now=now
+            )
+            if candidate_derived and (
+                expected_latest_closed <= latest or candidate_derived[-1].open_time >= expected_latest_closed
+            ):
+                downloaded = candidate_derived
+                derivation = {
+                    "source_timeframe": "1m",
+                    "bars": len(candidate_derived),
+                    "reason": "LOCAL_1M_AGGREGATION",
+                }
+                derived_locally = True
+
     download_error: ToobitError | None = None
     try:
-        if latest is None:
+        if derived_locally:
+            pass
+        elif latest is None:
             downloaded = await download_history(
                 client,
                 symbol,
@@ -443,11 +478,6 @@ async def sync_candles(
                 server_now=now,
             )
         else:
-            interval = timedelta(milliseconds=INTERVAL_MS[timeframe])
-            epoch = datetime(1970, 1, 1, tzinfo=UTC)
-            elapsed_intervals = (now - epoch) // interval
-            current_open = epoch + elapsed_intervals * interval
-            expected_latest_closed = current_open - interval
             start = latest - interval * 2
             if latest < expected_latest_closed:
                 # Catch up from the last persisted bar rather than fetching only the latest page.
@@ -478,8 +508,7 @@ async def sync_candles(
         downloaded = []
         download_error = exc
 
-    derivation: dict[str, Any] | None = None
-    if not downloaded and timeframe in DERIVATION_SOURCES:
+    if not downloaded and not derived_locally and timeframe in DERIVATION_SOURCES:
         for source_timeframe in DERIVATION_SOURCES[timeframe]:
             ratio = INTERVAL_MS[timeframe] // INTERVAL_MS[source_timeframe]
             lower = await recent_candles(
@@ -641,6 +670,7 @@ async def sync_candles(
         "updated": updated,
         "gap_repairs": gap_repairs,
         "derivation": derivation,
+        "derived_locally": derived_locally,
         "validation": validation,
     }
 

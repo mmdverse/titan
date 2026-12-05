@@ -53,6 +53,7 @@ class Settings(BaseSettings):
 
     # Independent full-market engines; these limits never apply to floor monitoring.
     market_data_sync_interval_seconds: int = Field(default=60, ge=30)
+    market_data_derive_from_1m: bool = Field(default=True)
     floor_scan_interval_seconds: int = Field(default=60, ge=30)
     floor_scan_batch_size: int = Field(default=100, ge=1, le=514)
     floor_history_bars: int = Field(default=600, ge=100, le=5000)
@@ -61,6 +62,9 @@ class Settings(BaseSettings):
     short_term_scan_interval_seconds: int = Field(default=120, ge=30)
     short_term_max_contracts: int = Field(default=100, ge=1, le=514)
     short_term_history_bars: int = Field(default=400, ge=220, le=1500)
+    short_term_interactive_gate_enabled: bool = True
+    short_term_decision_timeout_minutes: int = Field(default=15, ge=1, le=120)
+    short_term_entry_slippage_tolerance_bps: int = Field(default=50, ge=0, le=500)
     market_overview_interval_seconds: int = Field(default=300, ge=60)
 
     # Risk limits are deliberately conservative and cannot enable live order routing.

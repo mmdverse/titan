@@ -19,6 +19,8 @@ from titan.workers.jobs import (
     run_fast_short_term_lifecycle,
     run_market_overview,
     run_paper_trading,
+    run_short_term_outcomes,
+    run_short_term_selection_and_sweep,
     run_short_term_signals,
     run_strategy_signals,
     score_assets,
@@ -40,11 +42,33 @@ class TitanWorker:
         self._running_jobs: set[asyncio.Task[Any]] = set()
         self._stopping = False
 
-    def _add(self, name: str, function: Any, seconds: int, ttl: int) -> None:
+    def _add(
+        self,
+        name: str,
+        function: Any,
+        seconds: int,
+        ttl: int,
+        *,
+        cron_second: str | None = None,
+        cron_minute: str = "*",
+        default_seconds: int | None = None,
+    ) -> None:
+        """Register a job with deterministic wall-clock phase separation.
+
+        Interval-only triggers anchored at container boot pile every 10s/15s/30s/60s/120s/300s
+        job onto the exact same second (e.g. ``:23.50``), starving 1m ingestion on 1 vCPU.
+        Wall-clock cron phases keep ``shared-market-data`` at ``:02`` (right after the 1m close)
+        and spread CPU-heavy analytics across quiet seconds. Custom non-default intervals keep
+        their configured period via the interval trigger.
+        """
+        use_cron = cron_second is not None and (default_seconds is None or seconds == default_seconds)
+        trigger_kwargs: dict[str, Any] = (
+            {"minute": cron_minute, "second": cron_second} if use_cron else {"seconds": seconds}
+        )
         self.scheduler.add_job(
             self._run,
-            "interval",
-            seconds=seconds,
+            "cron" if use_cron else "interval",
+            **trigger_kwargs,
             args=[name, function, ttl],
             id=name,
             name=name,
@@ -88,81 +112,109 @@ class TitanWorker:
             lambda: capture_snapshot(self.database, self.client),
             self.settings.market_snapshot_interval_seconds,
             max(120, self.settings.market_snapshot_interval_seconds * 2),
+            cron_second="18",
+            default_seconds=60,
         )
         self._add(
             "shared-market-data",
             lambda: sync_shared_market_data(self.database, self.client, self.settings),
             self.settings.market_data_sync_interval_seconds,
             1800,
+            cron_second="2",
+            default_seconds=60,
         )
         self._add(
             "atl-monitor",
             lambda: run_atl_monitor(self.database, self.client, self.settings, batch_size=15),
             60,
             180,
+            cron_second="34",
+            default_seconds=60,
         )
         self._add(
             "market-anomalies",
             lambda: run_anomaly_monitor(self.database, self.settings),
             self.settings.market_anomaly_interval_seconds,
             300,
+            cron_second="30",
+            default_seconds=60,
         )
         self._add(
             "market-overview",
             lambda: run_market_overview(self.database, self.settings),
             self.settings.market_overview_interval_seconds,
             max(300, self.settings.market_overview_interval_seconds * 2),
+            cron_minute="2-59/5",
+            cron_second="32",
+            default_seconds=300,
         )
         self._add(
             "short-term-signals",
             lambda: run_short_term_signals(self.database, self.settings),
             self.settings.short_term_scan_interval_seconds,
             max(300, self.settings.short_term_scan_interval_seconds * 2),
+            cron_minute="*/2",
+            cron_second="26",
+            default_seconds=120,
         )
-        from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
-        from titan.modules.short_term.selection import dispatch_selected
-
         self._add(
             "short-term-live-lifecycle",
             lambda: run_fast_short_term_lifecycle(self.database, self.settings, self.client),
             15,
             300,
+            cron_second="7,22,37,52",
+            default_seconds=15,
         )
         self._add(
             "short-term-outcomes",
-            lambda: dispatch_pending_lifecycle_events(self.database, self.settings, limit=10),
+            lambda: run_short_term_outcomes(self.database, self.settings),
             10,
             180,
+            cron_second="5,15,25,35,45,55",
+            default_seconds=10,
         )
         self._add(
             "short-term-selection",
-            lambda: dispatch_selected(self.database, self.settings, client=self.client),
+            lambda: run_short_term_selection_and_sweep(self.database, self.settings, self.client),
             30,
             300,
+            cron_second="12,42",
+            default_seconds=30,
         )
         self._add(
             "asset-scoring",
             lambda: score_assets(self.database, self.client),
             self.settings.core_analysis_interval_seconds,
             1800,
+            cron_minute="*/5",
+            cron_second="48",
+            default_seconds=300,
         )
         self._add(
             "core-intelligence",
             lambda: run_core_intelligence(self.database),
             self.settings.core_analysis_interval_seconds,
             600,
+            cron_minute="1-59/5",
+            cron_second="16",
+            default_seconds=300,
         )
         self._add(
             "strategy-signals",
             lambda: run_strategy_signals(self.database, self.settings),
             self.settings.core_analysis_interval_seconds,
             600,
+            cron_minute="1-59/5",
+            cron_second="24",
+            default_seconds=300,
         )
         self._add(
             "paper-trading",
             lambda: run_paper_trading(self.database, self.settings),
             60,
             120,
+            cron_second="44",
+            default_seconds=60,
         )
         self._add(
             "funding-sync",
@@ -177,6 +229,8 @@ class TitanWorker:
             lambda: retry_telegram_notifications(self.database, self.settings, client=self.client),
             60,
             180,
+            cron_second="8",
+            default_seconds=60,
         )
 
     async def _bootstrap(self) -> None:

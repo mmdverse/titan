@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.core.logging import get_logger
@@ -38,6 +38,8 @@ from titan.db.models import (
     PaperTrade,
     PortfolioRiskSnapshot,
     ShortTermSignal,
+    ShortTermSignalSubscription,
+    ShortTermSubscriptionEvent,
     Signal,
     SystemEvent,
     TelegramDelivery,
@@ -79,6 +81,7 @@ class RetentionPolicy:
     market_anomalies_retention_days: int = 14
     portfolio_risk_retention_days: int = 30
     telegram_terminal_retention_days: int = 30
+    st_subscription_terminal_retention_days: int = 14
     candle_keep_closed_bars: int = DEFAULT_KEEP_CLOSED_BARS
     batch_size: int = DEFAULT_BATCH_SIZE
 
@@ -99,6 +102,20 @@ async def protected_candle_since(session: AsyncSession) -> datetime | None:
         await session.scalar(
             select(func.min(Signal.created_at)).where(Signal.status.in_(ACTIVE_SIGNAL_STATUSES))
         ),
+        await session.scalar(
+            select(func.min(ShortTermSignal.data_timestamp))
+            .join(
+                ShortTermSignalSubscription,
+                ShortTermSignalSubscription.signal_id == ShortTermSignal.id,
+            )
+            .where(
+                (ShortTermSignalSubscription.decision == "AWAITING")
+                | (
+                    (ShortTermSignalSubscription.decision == "ENTERED")
+                    & ShortTermSignalSubscription.monitor_status.in_(("ENTERED", "TP1_HIT", "TP2_HIT"))
+                )
+            )
+        ),
     ]
     present = [_aware(value) for value in candidates if value is not None]
     if not present:
@@ -115,9 +132,15 @@ async def _delete_batched(
     commit_per_batch: bool = True,
 ) -> int:
     total = 0
+    pk_cols = list(model.__table__.primary_key.columns)
+    if not pk_cols:
+        raise ValueError(f"batched delete requires a primary key on {model.__tablename__}")
     while True:
-        subquery = select(model.id).where(condition).limit(batch_size)
-        result = await session.execute(delete(model).where(model.id.in_(subquery)))
+        subquery = select(*pk_cols).where(condition).limit(batch_size)
+        matcher = pk_cols[0].in_(subquery) if len(pk_cols) == 1 else tuple_(*pk_cols).in_(subquery)
+        result = await session.execute(
+            delete(model).where(matcher).execution_options(synchronize_session=False)
+        )
         count = getattr(result, "rowcount", 0) or 0
         total += count
         if commit_per_batch:
@@ -413,6 +436,29 @@ async def apply_retention(
             (TelegramDelivery.created_at < now - timedelta(days=base.telegram_terminal_retention_days))
             & (TelegramDelivery.status.in_(["SENT", "CANCELLED"])),
             now - timedelta(days=base.telegram_terminal_retention_days),
+        ),
+        (
+            "st_subscription_events",
+            ShortTermSubscriptionEvent,
+            (
+                ShortTermSubscriptionEvent.created_at
+                < now - timedelta(days=base.st_subscription_terminal_retention_days)
+            )
+            & (ShortTermSubscriptionEvent.dispatch_status.in_(["DISPATCHED", "SUPPRESSED"])),
+            now - timedelta(days=base.st_subscription_terminal_retention_days),
+        ),
+        (
+            "st_subscriptions_terminal",
+            ShortTermSignalSubscription,
+            (
+                ShortTermSignalSubscription.updated_at
+                < now - timedelta(days=base.st_subscription_terminal_retention_days)
+            )
+            & (
+                ShortTermSignalSubscription.decision.in_(["SKIPPED", "EXPIRED_TIMEOUT", "TOO_LATE"])
+                | ShortTermSignalSubscription.monitor_status.in_(["STOPPED", "TP3_HIT", "TIME_STOP"])
+            ),
+            now - timedelta(days=base.st_subscription_terminal_retention_days),
         ),
     ]
 

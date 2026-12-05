@@ -495,6 +495,9 @@ async def run_fast_short_term_lifecycle(
                     ShortTermSignal.timeframe == "1m",
                     ShortTermSignal.notified_at.is_not(None),
                     ShortTermSignal.status.in_(ACTIVE_STATUSES),
+                    func.coalesce(ShortTermSignal.context["interactive_gate_v1"].as_boolean(), False).is_(
+                        False
+                    ),
                 )
                 .order_by(ShortTermSignal.updated_at, ShortTermSignal.id)
                 .limit(30)
@@ -512,15 +515,44 @@ async def run_fast_short_term_lifecycle(
         except Exception:
             return contract_id, []
 
-    live = dict(await asyncio.gather(*(fetch(cid, symbol) for cid, symbol in contracts.items())))
+    from titan.modules.short_term.interactive import monitor_interactive_signals
+
+    gather_items: list[Any] = []
+    if contracts:
+        gather_items.append(asyncio.gather(*(fetch(cid, symbol) for cid, symbol in contracts.items())))
+    gather_items.append(monitor_interactive_signals(database, client, now=now))
+    gathered = await asyncio.gather(*gather_items)
+    live = dict(gathered[0]) if contracts else {}
+    interactive = gathered[-1]
     lifecycle = await update_short_term_lifecycle(
         database, now=now, limit=30, live_candles=live, only_notified_1m=True
     )
     notifications = await dispatch_pending_lifecycle_events(database, settings, limit=10)
     return {
         "lifecycle": {key: value for key, value in lifecycle.items() if key != "transitions"},
+        "interactive": interactive,
         "notifications": notifications,
     }
+
+
+async def run_short_term_selection_and_sweep(
+    database: Database, settings: Settings, client: ToobitPublicClient
+) -> dict[str, Any]:
+    from titan.modules.short_term.interactive import sweep_expired_decisions
+    from titan.modules.short_term.selection import dispatch_selected
+
+    selection = await dispatch_selected(database, settings, client=client)
+    sweep = await sweep_expired_decisions(database, settings)
+    return {"selection": selection, "decision_sweep": sweep}
+
+
+async def run_short_term_outcomes(database: Database, settings: Settings) -> dict[str, Any]:
+    from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
+    from titan.modules.short_term.interactive import dispatch_interactive_events
+
+    legacy = await dispatch_pending_lifecycle_events(database, settings, limit=10)
+    interactive = await dispatch_interactive_events(database, settings, limit=20)
+    return {"legacy": legacy, "interactive": interactive}
 
 
 async def run_short_term_signals(

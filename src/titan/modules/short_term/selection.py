@@ -284,6 +284,9 @@ async def dispatch_selected(database, settings, *, limit: int = 6, client=None):
                 candidate.next_attempt_at = datetime.now(UTC) + timedelta(seconds=30)
                 results.append("DEFERRED_RATE_LIMIT")
                 continue
+            # Phase 1b already ran check_candidate_for_delivery outside any lock/tx just now;
+            # do not repeat exchange HTTP inside Phase 2's row locks + advisory locks.
+            session.info["delivery_guard_already_verified"] = True
             result = await notify_short_term_signal(session, settings, signal_id)
             candidate.state = "DISPATCHED"
             deliveries = result.get("deliveries", [])

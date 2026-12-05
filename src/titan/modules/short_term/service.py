@@ -213,6 +213,7 @@ async def scan_contract_short_term(
     history_bars: int = 400,
     max_new_signals: int | None = None,
     queue_selection: bool = False,
+    interactive_gate: bool = False,
 ) -> dict[str, Any]:
     selected = tuple(timeframes or tuple(settings_row.timeframes or SHORT_TERM_TIMEFRAMES))
     invalid = set(selected) - set(SHORT_TERM_TIMEFRAMES)
@@ -280,7 +281,7 @@ async def scan_contract_short_term(
                     }
                 )
                 continue
-            row = await _persist_candidate(session, contract, candidate)
+            row = await _persist_candidate(session, contract, candidate, interactive_gate=interactive_gate)
             if row is not None:
                 await session.flush()
                 if queue_selection:
@@ -306,6 +307,8 @@ async def _persist_candidate(
     session: AsyncSession,
     contract: Contract,
     candidate: SetupCandidate,
+    *,
+    interactive_gate: bool = False,
 ) -> ShortTermSignal | None:
     dedupe = (
         f"short:{contract.id}:{candidate.timeframe}:{candidate.direction}:"
@@ -333,7 +336,10 @@ async def _persist_candidate(
         expires_at=candidate.expires_at,
         reasons=candidate.reasons,
         indicators=candidate.indicators,
-        context=candidate.context,
+        context={
+            **candidate.context,
+            **({"interactive_gate_v1": True} if interactive_gate else {}),
+        },
         dedupe_key=dedupe,
     )
     session.add(row)
@@ -373,6 +379,7 @@ async def scan_short_term_market(
                         history_bars=settings.short_term_history_bars,
                         max_new_signals=None if queue_selection else remaining,
                         queue_selection=queue_selection,
+                        interactive_gate=(queue_selection and settings.short_term_interactive_gate_enabled),
                     )
             except Exception as exc:
                 report = {
@@ -576,7 +583,12 @@ async def update_short_term_lifecycle(
     if only_notified_1m and exclude_notified_1m:
         raise ValueError("incompatible lifecycle filters")
     tracked_1m = (ShortTermSignal.timeframe == "1m") & ShortTermSignal.notified_at.is_not(None)
-    filters: list[Any] = [ShortTermSignal.status.in_(ACTIVE_STATUSES)]
+    filters: list[Any] = [
+        ShortTermSignal.status.in_(ACTIVE_STATUSES),
+        # Interactive signals are tracked exclusively per-user by monitor_interactive_signals
+        # once confirmed; unconfirmed offers never consume lifecycle candle reads.
+        func.coalesce(ShortTermSignal.context["interactive_gate_v1"].as_boolean(), False).is_(False),
+    ]
     if only_notified_1m:
         filters.append(tracked_1m)
     if exclude_notified_1m:

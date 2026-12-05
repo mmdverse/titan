@@ -16,8 +16,9 @@ from titan.exchange.toobit.rate_limit import (
 
 def test_endpoint_priority_inference() -> None:
     assert _infer_priority("/quote/v1/klines", {"interval": "1m"}) == PRIORITY_NORMAL
-    assert _infer_priority("/quote/v1/klines", {"interval": "3m"}) == PRIORITY_NORMAL
-    assert _infer_priority("/quote/v1/klines", {"interval": "5m"}) == PRIORITY_NORMAL
+    # 3m/5m are derived locally from 1m; HTTP catch-up fallbacks yield to fresh 1m closes.
+    assert _infer_priority("/quote/v1/klines", {"interval": "3m"}) == PRIORITY_BULK
+    assert _infer_priority("/quote/v1/klines", {"interval": "5m"}) == PRIORITY_BULK
     assert _infer_priority("/quote/v1/klines", {"interval": "15m"}) == PRIORITY_BULK
     assert _infer_priority("/quote/v1/klines", {"interval": "1h"}) == PRIORITY_BULK
     assert _infer_priority("/quote/v1/openInterest", {"symbol": "BTC-SWAP-USDT"}) == PRIORITY_BULK

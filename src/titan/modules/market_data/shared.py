@@ -49,7 +49,9 @@ async def sync_shared_market_candles(
     # DB+HTTP+DB cycle to the HTTP limit needlessly serialized ~20ms of local DB work per bar.
     semaphore = asyncio.Semaphore(max(16, settings.toobit_max_concurrency * 2))
 
-    async def sync_one(contract: Contract, timeframe: str) -> dict[str, Any]:
+    async def sync_one(
+        contract: Contract, timeframe: str, *, prefer_derivation: bool = False
+    ) -> dict[str, Any]:
         async with semaphore:
             async with database.session() as session:
                 current = await session.get(Contract, contract.id)
@@ -63,6 +65,7 @@ async def sync_shared_market_candles(
                         timeframe,
                         target_bars=target_bars,
                         now=now,
+                        prefer_derivation=prefer_derivation,
                     )
                     validation = result["validation"]
                     return {
@@ -72,6 +75,7 @@ async def sync_shared_market_candles(
                         "bars": validation.valid_count,
                         "inserted": result["inserted"],
                         "updated": result["updated"],
+                        "derived_locally": bool(result.get("derived_locally")),
                     }
                 except Exception as exc:
                     await _record_sync_failure(
@@ -85,15 +89,27 @@ async def sync_shared_market_candles(
                     }
 
     ordered_timeframes = tuple(sorted(timeframes, key=_tf_scheduling_rank))
-    tasks = [sync_one(contract, timeframe) for timeframe in ordered_timeframes for contract in contracts]
-    results = await asyncio.gather(*tasks)
+    results: list[dict[str, Any]] = []
+    if "1m" in ordered_timeframes:
+        # Complete every 1m sync FIRST so 3m/5m can be aggregated locally from exact,
+        # freshly persisted 1m closes instead of spending 513 extra exchange HTTP calls.
+        results.extend(await asyncio.gather(*(sync_one(c, "1m") for c in contracts)))
+    for timeframe in ordered_timeframes:
+        if timeframe == "1m":
+            continue
+        prefer = settings.market_data_derive_from_1m and "1m" in ordered_timeframes
+        results.extend(
+            await asyncio.gather(*(sync_one(c, timeframe, prefer_derivation=prefer) for c in contracts))
+        )
     failed = [item for item in results if item["status"] == "FAILED"]
+    http_saved = sum(1 for item in results if item.get("derived_locally"))
     await _record_timeframe_results(database, timeframes, results, observed_at=now)
     return {
         "observed_at": now,
         "contracts": len(contracts),
         "timeframes": list(timeframes),
         "jobs": len(results),
+        "http_saved": http_saved,
         "failed": len(failed),
         "failed_timeframes": sorted({item["timeframe"] for item in failed}),
         "errors": failed[:30],

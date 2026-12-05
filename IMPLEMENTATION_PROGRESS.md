@@ -55,3 +55,27 @@
 ## تصمیم‌های باز منتظر مالک (از سند فنی پیوست و سند دیتابیس)
 - تصمیمات §۹ `docs/DATABASE_AND_RESOURCES_DESIGN_FA.md` (اجرا/Restart DB-1، مقصد بکاپ Off-host، سقف Hot برای 1m/3m، جداول بازنشستهٔ `floor_*`، ارتقای VPS).
 - تصمیمات §۱۱ سند فنی بازطراحی (حفظ یا حذف انتقال SL به Entry پس از TP1 در `PaperTrade`، سیاست Gap/`AMBIGUOUS`، تعریف دقیق دامنهٔ ALL، جایگزینی رتبهٔ بعدی در BEST هنگام ابطال پیش از ارسال، شرط ورود در محدوده پیش از ارسال، PnL در جهش قیمت، سیاست Timeout نامعلوم تلگرام). **تا اعلام نظر مالک، هیچ‌کدام از رفتارهای معاملاتی/استراتژیک فعلی تغییر داده نمی‌شوند.**
+
+---
+
+## به‌روزرسانی اجرایی ۲۰۲۶-۱۲-۰۵ — اجرای کامل DB-1، Clean-Slate و دروازهٔ تعاملی سیگنال
+
+### ۱) اجرای DB-1 روی Production (تأییدشده توسط مالک)
+- **مهاجرت `c8f1a2b3d4e5` و تنظیمات PG Profile A** (`05:49:58Z`): جدول‌های `candle_sync_state`/`timeframe_sync_state`/`runtime_state`، حذف Parallel Seq Scan با `LATERAL`/`DISTINCT ON`، Rate Limiter اتمیک Redis (Lua)، OI با سقف ۱۷۱/دقیقه + Carry-forward، Retention دسته‌ای ۲۵هزار ردیفی با کف ۲٬۲۰۰ کندل بسته و پنجرهٔ حفاظت‌شده، `shared_buffers=512MB` و `idle_in_transaction_session_timeout=15000`.
+- **رفع گلوگاه‌های Soak:**
+  - `be6da4207e9f`: حذف HTTP از تراکنش باز در `PriorityHttpLimiter`، `dispatch_selected` سه‌فازی، Backoff کوتاه تلگرام (۵s/۳s + `_send_lock`) و HTTP پیش از session در `api/market.py` → **۰ FATAL**.
+  - `61177ae2e74e`: استفادهٔ مجدد از پنجرهٔ Gap-Scan (حذف خواندن مضاعف ۲٬۰۰۰ ردیف)، Upsert مشروط `IS DISTINCT FROM`، Pool ردیس ۱۶ با تایم‌اوت ۳s/۲s و Cooldown ۱۵s → ۰ Fallback ردیس.
+  - `322463c8c6f4`: Memoization فریم‌های پانداس و `true_range` با NumPy در موتور کوتاه‌مدت (۷۸→۱۵ پک اندیکاتور، بیت‌اکزکت؛ تسریع Setups **8.49×** و MTF **4.58×**).
+  - `83edabe7fc9f`: قفل `_eval_lock` برای جلوگیری از اتصال اضافی کلاینت ردیس (`Too many connections`)، `toobit_max_concurrency=12`، اولویت `1m`-first.
+- **Clean Slate (`07:11:21Z`):** پس از بکاپ `pre_cleanslate_20261205T070903Z.dump` (172MB، بدون کندل)، ۲۸ جدول داده/صف/کش قدیمی TRUNCATE شد (`signals=0`, `paper_trades=0` تأیید شد؛ هیچ رکورد حسابرسی محافظت‌شده‌ای حذف نشد؛ `telegram_update_offset` حفظ شد). حجم دیتابیس **3354MB → 1911MB**؛ Cache Hit گرم (دلتای ۶۰ ثانیه) **93.65%**.
+- **یافتهٔ Soak گرم (`07:14–07:55Z`) روی `83edabe7`:** اجرای `1m`-only بدون رقابت **18.24s** بود، اما میانگین ۳۴ اجرای SMD به **49.59s (p95=83.04s)** رسیده بود. ریشه: (الف) همهٔ تریگرهای Interval از لحظهٔ بوت (`:23.50`) لنگر خورده بودند و Jobهای سنگین در یک ثانیه برخورد می‌کردند؛ (ب) SMD از `:23` شروع می‌شد (تأخیر ذاتی ≥۲۳s برای کندل `:00`)؛ (ج) `3m`/`5m` با وجود `1m` تازه، ۵۱۳ درخواست HTTP اضافه در لین `PRIORITY_NORMAL` می‌زدند.
+
+### ۲) دروازهٔ تعاملی سیگنال کوتاه‌مدت (`d9e1f2a3b4c5`) + فازبندی SMD و مشتق‌سازی `3m/5m`
+- **طبق تصمیمات مالک (`live_guard`, `edit_and_reply`, `per_chat`, `fixed_24h`):**
+  - هر پیام سیگنال دارای «✅ وارد میشم» / «❌ وارد نمیشم` است؛ رد کردن یا سپری‌شدن ۱۵ دقیقه از اولین عرضه (`first_offered_at` ثابت) پیام تلگرام را دوطرفه حذف و پایش را متوقف می‌کند؛ پیشنهادهای تأییدنشده **صفر** فراخوانی HTTP پایش مصرف می‌کنند.
+  - ورود: بررسی ترکیبی کندل‌های بستهٔ `1m` دیتابیس از `data_timestamp` + کندل جاری/تیکر زندهٔ توبیت (`c`/`lastPrice` با گارد تازگی ۹۰s) **خارج از تراکنش DB**؛ مجاز در ناحیهٔ ورود ±۰.۵٪ (`50bps` با `Decimal`)، عدم تماس قبلی SL/TP1 و RR مؤثر ≥ ۱.۰ تا TP1؛ ثبت قیمت واقعی لحظهٔ کلیک (`entry_price`). نامعتبر/دیررس → پاپ‌آپ `show_alert` + حذف پیام؛ ناقص/خطای صرافی → `DEFER` بدون تغییر وضعیت.
+  - پایش مستقل هر چت (`per_chat`): یک fetch به ازای هر نماد یکتا (`O(symbols)`؛ حداکثر ۲۴ نماد در هر تیک ۱۵ ثانیه‌ای)، قاعدهٔ محافظه‌کارانهٔ **SL-first** در کندل دوبیتی، ارزیابی کندل در حال تشکیل با نگه‌داشتن `bars_cursor` روی `open_time` برای گسترش سایه بدون اعلان تکراری، و `TIME_STOP` ثابت ۲۴ ساعته.
+  - خروجی: ویرایش همان پیام اصلی (حذف دکمه‌ها) + **Reply** صوتی کوتاه برای هر TP/SL/`TIME_STOP` از طریق Outbox سه‌فازی (claim+commit → HTTP بدون اتصال DB → finalize+commit) با بازیابی claim کهنه >۱۲۰s.
+  - جدول‌های جدید: `short_term_signal_subscriptions` (PK ترکیبی `(signal_id, chat_id)` + ایندکس جزئی `AWAITING`) و `short_term_subscription_events` (`UNIQUE(signal_id, chat_id, event_type)`). Retention: حذف رویدادها و اشتراک‌های پایان‌یافته پس از ۱۴ روز با پشتیبانی PK ترکیبی؛ پنجرهٔ حفاظت کندل شامل `data_timestamp - 2d` سیگنال‌های دارای اشتراک `AWAITING`/فعال.
+- **فازبندی قطعی روی ساعت دیواری UTC (CronTrigger):** `shared-market-data` در `:02` هر دقیقه (بلافاصله پس از بسته‌شدن `1m`)؛ تکمیل `1m` برای همهٔ ۵۱۳ نماد پیش از سایر TFها؛ مشتق‌سازی محلی بیت‌اکزکت `3m`/`5m` از `1m` بسته‌شده (`market_data_derive_from_1m=True`؛ صرفه‌جویی ۵۱۳ درخواست HTTP در هر چرخهٔ چند TF با fallback خودکار به HTTP در صورت gap)؛ پراکندگی `short-term-signals` (`*/2:26`)، `asset-scoring` (`*/5:48`)، `core-intelligence` (`1-59/5:16`) و سایر Jobها در ثانیه‌های غیرمتداخل. در صورت تغییر دورهٔ پیش‌فرض در env، تریگر به Interval برمی‌گردد.
+- **وضعیت آزمون پیش از استقرار:** روی PG17 + Redis 7 یک‌بارمصرف (Python 3.12): **226 passed, 0 failed, 0 skipped**؛ `DRIFT_COUNT=0`؛ Downgrade/Upgrade `d9e1f2a3b4c5 ↔ c8f1a2b3d4e5` موفق؛ `ruff` و `mypy` (۸۲ فایل) تمیز. `TITAN_TRADING_ENABLED=false` و تغییر Break-even مربوط به `PaperTrade` (فاز ۴) همچنان اعمال‌نشده است.

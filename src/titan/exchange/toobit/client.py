@@ -51,7 +51,9 @@ def _infer_priority(path: str, params: dict[str, Any]) -> int:
     if path in {"/quote/v1/openInterest", "/quote/v1/depth"} or "history" in path:
         return PRIORITY_BULK
     if path == "/quote/v1/klines":
-        return PRIORITY_NORMAL if params.get("interval") in {"1m", "3m", "5m"} else PRIORITY_BULK
+        # Only 1m shares the interactive/normal lane; 3m/5m are derived locally from 1m
+        # and any HTTP catch-up fallback must yield to fresh 1m closes via PRIORITY_BULK.
+        return PRIORITY_NORMAL if params.get("interval") == "1m" else PRIORITY_BULK
     if path == "/quote/v1/contract/ticker/24hr" and params.get("symbol"):
         return PRIORITY_CRITICAL
     return PRIORITY_NORMAL

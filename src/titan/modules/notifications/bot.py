@@ -8,6 +8,7 @@ can mutate settings or trigger scans.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,13 +24,23 @@ from titan.db.models import (
     MarketCondition,
     RuntimeState,
     ShortTermSignal,
+    ShortTermSignalSubscription,
     Signal,
     SystemEvent,
 )
 from titan.db.session import Database
 from titan.exchange.toobit.client import ToobitPublicClient
 from titan.modules.monitoring.overview import latest_overview
-from titan.modules.notifications.telegram import get_notification_settings
+from titan.modules.notifications.telegram import (
+    delete_telegram_message,
+    edit_telegram_message,
+    get_notification_settings,
+)
+from titan.modules.short_term.interactive import (
+    ACTIVE_MONITOR_STATUSES,
+    parse_signal_callback,
+    resolve_user_decision,
+)
 from titan.modules.short_term.service import get_short_term_settings, short_term_settings_dict
 from titan.workers.jobs import (
     run_anomaly_monitor,
@@ -184,13 +195,19 @@ class TelegramCommandBot:
             payload["reply_markup"] = reply_markup
         try:
             await self._api("editMessageText", payload)
-        except TelegramAPIError:
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc).lower():
+                return
             await self.send_message(chat_id, text, reply_markup=reply_markup)
 
-    async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> None:
+    async def answer_callback_query(
+        self, callback_query_id: str, text: str | None = None, *, show_alert: bool = False
+    ) -> None:
         payload: dict[str, Any] = {"callback_query_id": callback_query_id}
         if text:
-            payload["text"] = text
+            payload["text"] = text[:200]
+        if show_alert:
+            payload["show_alert"] = True
         try:
             await self._api("answerCallbackQuery", payload)
         except TelegramAPIError:
@@ -386,6 +403,12 @@ class TelegramCommandBot:
             await self.answer_callback_query(cq_id, "دسترسی مجاز نیست.")
             return
 
+        signal_cb = parse_signal_callback(data)
+        if signal_cb is not None:
+            action, signal_id = signal_cb
+            await self._handle_signal_decision(cq_id, chat_id, message_id, action, signal_id)
+            return
+
         if data in {
             "cb:floors",
             "cb:toggle:floor",
@@ -413,7 +436,10 @@ class TelegramCommandBot:
         }
         if data in report_handlers:
             await self.answer_callback_query(cq_id)
-            text = await report_handlers[data]("")
+            if data == "cb:short":
+                text = await self._short_text("", chat_id=chat_id)
+            else:
+                text = await report_handlers[data]("")
             await self.edit_message_text(chat_id, message_id, text, reply_markup=self._back_menu_markup())
             return
 
@@ -485,6 +511,36 @@ class TelegramCommandBot:
             self._start_task(self._scan_and_report(chat_id, target))
             return
 
+    async def _handle_signal_decision(
+        self, cq_id: str, chat_id: int, message_id: int, action: str, signal_id: str
+    ) -> None:
+        try:
+            result = await resolve_user_decision(
+                self.database,
+                self.settings,
+                self.toobit,
+                signal_id=signal_id,
+                chat_id=chat_id,
+                action=action,
+            )
+        except Exception as exc:
+            self.log.error(
+                "telegram_signal_decision_failed",
+                action=action,
+                error=type(exc).__name__,
+            )
+            await self.answer_callback_query(cq_id, "خطای موقت در پردازش؛ لطفاً چند ثانیه بعد دوباره بزنید.")
+            return
+        await self.answer_callback_query(
+            cq_id,
+            str(result.get("toast") or "ثبت شد."),
+            show_alert=bool(result.get("show_alert")),
+        )
+        if result.get("delete"):
+            await delete_telegram_message(self.settings, chat_id, message_id)
+        elif result.get("edit_text"):
+            await edit_telegram_message(self.settings, chat_id, message_id, str(result["edit_text"]))
+
     async def handle_update(self, update: dict[str, Any]) -> None:
         if "callback_query" in update:
             await self.handle_callback_query(update["callback_query"])
@@ -554,7 +610,10 @@ class TelegramCommandBot:
             "signals": self._signals_text,
         }
         if command in handlers:
-            await self.send_message(chat_id, await handlers[command](args.strip()))
+            if command == "short":
+                await self.send_message(chat_id, await self._short_text(args.strip(), chat_id=chat_id))
+            else:
+                await self.send_message(chat_id, await handlers[command](args.strip()))
             return
         if command == "short_toggle":
             await self.send_message(chat_id, await self._short_toggle(args.strip()))
@@ -626,21 +685,8 @@ class TelegramCommandBot:
             lines.extend(f"- {row.condition_type} | {row.severity} | {row.score}" for row in conditions)
         return "\n".join(lines)
 
-    async def _short_text(self, _: str = "") -> str:
+    async def _short_text(self, _: str = "", chat_id: int | None = None) -> str:
         from zoneinfo import ZoneInfo
-
-        async with self.database.session() as session:
-            rows = (
-                await session.execute(
-                    select(ShortTermSignal, Contract)
-                    .join(Contract, Contract.id == ShortTermSignal.contract_id)
-                    .where(ShortTermSignal.status.in_(["NEW", "ACTIVE", "TP1_HIT", "TP2_HIT"]))
-                    .order_by(ShortTermSignal.signal_time.desc())
-                    .limit(8)
-                )
-            ).all()
-        if not rows:
-            return "سیگنال فعال کوتاه‌مدت وجود ندارد."
 
         def fmt_num(val: Any) -> str:
             if val is None:
@@ -649,17 +695,100 @@ class TelegramCommandBot:
             return s or "0"
 
         tehran_tz = ZoneInfo("Asia/Tehran")
-        lines = ["⚡ سیگنال‌های کوتاه‌مدت فعال\n"]
-        for signal, contract in rows:
-            dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
-            sig_time = signal.signal_time.astimezone(tehran_tz).strftime("%Y-%m-%d %H:%M")
-            lines.append(
-                f"{dir_fa} | {contract.symbol} [{signal.timeframe}]\n"
-                f"📊 امتیاز: {float(signal.score):.1f} | وضعیت: {signal.status}\n"
-                f"🎯 ورود: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
-                f"🛑 حد ضرر: {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
-                f"🕒 زمان (تهران): {sig_time}\n"
+        now = datetime.now(UTC)
+        entered_rows: Sequence[Any] = ()
+        awaiting_rows: Sequence[Any] = ()
+        async with self.database.session() as session:
+            if chat_id is not None:
+                entered_rows = (
+                    await session.execute(
+                        select(ShortTermSignal, Contract, ShortTermSignalSubscription)
+                        .join(Contract, Contract.id == ShortTermSignal.contract_id)
+                        .join(
+                            ShortTermSignalSubscription,
+                            ShortTermSignalSubscription.signal_id == ShortTermSignal.id,
+                        )
+                        .where(
+                            ShortTermSignalSubscription.chat_id == str(chat_id),
+                            ShortTermSignalSubscription.decision == "ENTERED",
+                            ShortTermSignalSubscription.monitor_status.in_(ACTIVE_MONITOR_STATUSES),
+                        )
+                        .order_by(ShortTermSignalSubscription.decision_at.desc())
+                        .limit(6)
+                    )
+                ).all()
+                awaiting_rows = (
+                    await session.execute(
+                        select(ShortTermSignal, Contract, ShortTermSignalSubscription)
+                        .join(Contract, Contract.id == ShortTermSignal.contract_id)
+                        .join(
+                            ShortTermSignalSubscription,
+                            ShortTermSignalSubscription.signal_id == ShortTermSignal.id,
+                        )
+                        .where(
+                            ShortTermSignalSubscription.chat_id == str(chat_id),
+                            ShortTermSignalSubscription.decision == "AWAITING",
+                            ShortTermSignalSubscription.decision_deadline > now,
+                        )
+                        .order_by(ShortTermSignalSubscription.decision_deadline.asc())
+                        .limit(5)
+                    )
+                ).all()
+            rows = (
+                await session.execute(
+                    select(ShortTermSignal, Contract)
+                    .join(Contract, Contract.id == ShortTermSignal.contract_id)
+                    .where(
+                        ShortTermSignal.status.in_(["NEW", "ACTIVE", "TP1_HIT", "TP2_HIT"]),
+                        func.coalesce(ShortTermSignal.context["interactive_gate_v1"].as_boolean(), False).is_(
+                            False
+                        ),
+                    )
+                    .order_by(ShortTermSignal.signal_time.desc())
+                    .limit(8 if chat_id is None else 3)
+                )
+            ).all()
+        if not rows and not entered_rows and not awaiting_rows:
+            return (
+                "در حال حاضر معاملهٔ در حال پایش یا سیگنالِ منتظر تصمیم برای شما وجود ندارد."
+                if chat_id is not None
+                else "سیگنال فعال کوتاه‌مدت وجود ندارد."
             )
+
+        lines: list[str] = []
+        if entered_rows:
+            lines.append("✅ معاملات در حال پایش شما\n")
+            for signal, contract, sub in entered_rows:
+                dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
+                lines.append(
+                    f"{dir_fa} | {contract.symbol} [{signal.timeframe}]\n"
+                    f"💵 ورود واقعی شما: {fmt_num(sub.entry_price)} | وضعیت: {sub.monitor_status}\n"
+                    f"🛑 حد ضرر: {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
+                )
+        if awaiting_rows:
+            lines.append("⏳ منتظر تصمیم شما (حذف خودکار پس از مهلت)\n")
+            for signal, contract, sub in awaiting_rows:
+                deadline = sub.decision_deadline
+                if deadline.tzinfo is None:
+                    deadline = deadline.replace(tzinfo=UTC)
+                left = max(0, int((deadline - now).total_seconds() // 60) + 1)
+                dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
+                lines.append(
+                    f"{dir_fa} | {contract.symbol} [{signal.timeframe}] — {left} دقیقه باقی‌مانده\n"
+                    f"🎯 ورود: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
+                )
+        if rows:
+            lines.append("⚡ سیگنال‌های کوتاه‌مدت فعال\n" if chat_id is None else "📌 سایر سیگنال‌های فعال\n")
+            for signal, contract in rows:
+                dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
+                sig_time = signal.signal_time.astimezone(tehran_tz).strftime("%Y-%m-%d %H:%M")
+                lines.append(
+                    f"{dir_fa} | {contract.symbol} [{signal.timeframe}]\n"
+                    f"📊 امتیاز: {float(signal.score):.1f} | وضعیت: {signal.status}\n"
+                    f"🎯 ورود: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
+                    f"🛑 حد ضرر: {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
+                    f"🕒 زمان (تهران): {sig_time}\n"
+                )
         return "\n".join(lines)
 
     async def _signals_text(self, _: str = "") -> str:

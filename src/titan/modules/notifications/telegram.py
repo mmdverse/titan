@@ -35,6 +35,7 @@ DELIVERY_CATEGORIES = {
     "SHORT_TERM_SIGNAL": "TRADE_SIGNALS",
     "SHORT_TERM_WARNING": "TRADE_SIGNALS",
     "SHORT_TERM_OUTCOME": "TRADE_SIGNALS",
+    "SHORT_TERM_INTERACTIVE_OUTCOME": "TRADE_SIGNALS",
     "PAPER_TRADE": "TRADE_SIGNALS",
     "FLOOR_ALERT": "FLOOR_ALERTS",
     "ATL_ALERT": "ATL_ALERTS",
@@ -80,6 +81,92 @@ def _telegram_http_error(response: httpx.Response) -> str:
     )
     reason = next((name for phrase, name in reasons if phrase in description), "unclassified")
     return f"Telegram HTTP {response.status_code}: {reason}"
+
+
+def _telegram_api_description(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    return str(body.get("description") or "").lower()
+
+
+async def delete_telegram_message(settings: Settings, chat_id: int | str, message_id: int | str) -> str:
+    """Delete a bot message for both sides; never leaks the bot token in errors."""
+    if not settings.telegram_enabled or not settings.telegram_bot_token:
+        return "DISABLED"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
+            response = await client.post(
+                f"https://api.telegram.org/bot{settings.telegram_bot_token}/deleteMessage",
+                json={"chat_id": int(chat_id), "message_id": int(message_id)},
+            )
+    except (httpx.HTTPError, ValueError):
+        return "RETRY"
+    if response.status_code == 200:
+        try:
+            if response.json().get("ok"):
+                return "DELETED"
+        except ValueError:
+            return "RETRY"
+    if response.status_code == 429:
+        return "RETRY"
+    description = _telegram_api_description(response)
+    if response.status_code == 400 and (
+        "message to delete not found" in description
+        or "message can't be deleted" in description
+        or "message identifier is not specified" in description
+    ):
+        return "NOT_FOUND"
+    if response.status_code in {403, 404}:
+        return "NOT_FOUND"
+    return "RETRY" if response.status_code >= 500 else "NOT_FOUND"
+
+
+async def edit_telegram_message(
+    settings: Settings,
+    chat_id: int | str,
+    message_id: int | str,
+    text: str,
+    *,
+    reply_markup: dict[str, Any] | None = None,
+) -> str:
+    """Edit message text/keyboard in place with token-safe outcome classification."""
+    if not settings.telegram_enabled or not settings.telegram_bot_token:
+        return "DISABLED"
+    payload: dict[str, Any] = {
+        "chat_id": int(chat_id),
+        "message_id": int(message_id),
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
+            response = await client.post(
+                f"https://api.telegram.org/bot{settings.telegram_bot_token}/editMessageText",
+                json=payload,
+            )
+    except (httpx.HTTPError, ValueError):
+        return "RETRY"
+    if response.status_code == 200:
+        try:
+            if response.json().get("ok"):
+                return "EDITED"
+        except ValueError:
+            return "RETRY"
+    if response.status_code == 429:
+        return "RETRY"
+    description = _telegram_api_description(response)
+    if response.status_code == 400:
+        if "message is not modified" in description:
+            return "UNCHANGED"
+        if "message to edit not found" in description or "message can't be edited" in description:
+            return "NOT_FOUND"
+    if response.status_code in {403, 404}:
+        return "NOT_FOUND"
+    return "RETRY" if response.status_code >= 500 else "NOT_FOUND"
 
 
 async def get_notification_settings(
@@ -155,11 +242,14 @@ async def _deliver(
     payload: dict[str, Any],
     chat_ids: list[int] | None = None,
     reply_to_by_chat: dict[int, int] | None = None,
+    reply_markup: dict[str, Any] | None = None,
+    skip_delivery_guard: bool = False,
 ) -> dict[str, Any]:
     if message_type == "FLOOR_ALERT":
         return {"status": "DISABLED", "reason": "floor market engine retired"}
     if not settings.telegram_enabled:
         return {"status": "DISABLED"}
+    effective_markup = reply_markup if reply_markup is not None else payload.get("_reply_markup")
     targets = list(settings.telegram_chat_ids if chat_ids is None else chat_ids)
     if not targets:
         return {"status": "DISABLED", "reason": "No chat ids configured for category"}
@@ -197,6 +287,7 @@ async def _deliver(
                     **payload,
                     "_text": text,
                     **({"reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}),
+                    **({"_reply_markup": effective_markup} if effective_markup is not None else {}),
                 }
                 try:
                     body: dict[str, Any] | None = None
@@ -205,17 +296,60 @@ async def _deliver(
                         if wait > 0:
                             await asyncio.sleep(wait)
                         if message_type == "SHORT_TERM_SIGNAL":
+                            from titan.db.models import ShortTermSignalSubscription
+                            from titan.modules.short_term.interactive import (
+                                ACTIVE_MONITOR_STATUSES,
+                                aware,
+                                decision_deadline,
+                                is_interactive,
+                            )
+
                             signal_id = payload.get("signal_id")
                             signal = await session.get(ShortTermSignal, signal_id) if signal_id else None
                             if signal is None:
                                 raise _ExpiredSignal("signal missing")
+                            await session.flush()
                             await session.refresh(signal)
                             deadline = signal.expires_at
                             if deadline.tzinfo is None:
                                 deadline = deadline.replace(tzinfo=UTC)
-                            if signal.status != "NEW" or datetime.now(tz=UTC) >= deadline:
-                                raise _ExpiredSignal("entry expired or signal no longer new")
-                            if (signal.context or {}).get("selection_queue_v1"):
+                            if datetime.now(tz=UTC) >= deadline:
+                                raise _ExpiredSignal("entry expired")
+                            interactive_sig = is_interactive(signal)
+                            if interactive_sig:
+                                if signal.status not in {"NEW", *ACTIVE_MONITOR_STATUSES}:
+                                    raise _ExpiredSignal("interactive signal closed")
+                                sub = await session.get(
+                                    ShortTermSignalSubscription, (signal.id, str(chat_id))
+                                )
+                                if sub is not None and sub.decision != "AWAITING":
+                                    raise _ExpiredSignal("user already decided")
+                                offered_raw = (signal.context or {}).get("first_offered_at")
+                                offered = (
+                                    aware(datetime.fromisoformat(offered_raw))
+                                    if isinstance(offered_raw, str)
+                                    else datetime.now(tz=UTC)
+                                )
+                                if datetime.now(tz=UTC) >= decision_deadline(
+                                    signal, offered, settings.short_term_decision_timeout_minutes
+                                ):
+                                    raise _ExpiredSignal("15-minute decision window elapsed")
+                                if (signal.context or {}).get("selection_queue_v1"):
+                                    from titan.db.models import ShortTermSelectionCandidate
+
+                                    queued = await session.get(ShortTermSelectionCandidate, signal.id)
+                                    if queued is None or queued.state not in {
+                                        "SELECTED",
+                                        "DISPATCHED",
+                                    }:
+                                        raise _ExpiredSignal("signal not selected")
+                            elif signal.status != "NEW":
+                                raise _ExpiredSignal("signal no longer new")
+                            if (
+                                (signal.context or {}).get("selection_queue_v1")
+                                and not skip_delivery_guard
+                                and not interactive_sig
+                            ):
                                 from titan.modules.short_term.delivery_guard import (
                                     check_candidate_for_delivery,
                                 )
@@ -241,6 +375,8 @@ async def _deliver(
                         }
                         if reply_to_message_id:
                             send_payload["reply_to_message_id"] = reply_to_message_id
+                        if effective_markup is not None:
+                            send_payload["reply_markup"] = effective_markup
                         response = await client.post(
                             f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
                             json=send_payload,
@@ -485,8 +621,32 @@ async def _existing_signal_deliveries(
             .order_by(TelegramDelivery.sent_at.desc(), TelegramDelivery.id.desc())
         )
     ).all()
+    from titan.db.models import ShortTermSignalSubscription
+    from titan.modules.short_term.interactive import ACTIVE_MONITOR_STATUSES, is_interactive
+
+    interactive_ids = list({prev.id for prev, _ in pairs if is_interactive(prev)})
+    live_subs: set[tuple[str, str]] = set()
+    if interactive_ids:
+        sub_rows = (
+            await session.execute(
+                select(ShortTermSignalSubscription.signal_id, ShortTermSignalSubscription.chat_id).where(
+                    ShortTermSignalSubscription.signal_id.in_(interactive_ids),
+                    or_(
+                        (ShortTermSignalSubscription.decision == "ENTERED")
+                        & (ShortTermSignalSubscription.monitor_status.in_(ACTIVE_MONITOR_STATUSES)),
+                        (ShortTermSignalSubscription.decision == "AWAITING")
+                        & (ShortTermSignalSubscription.decision_deadline > now),
+                    ),
+                )
+            )
+        ).all()
+        live_subs = {(row[0], row[1]) for row in sub_rows}
     result: dict[int, tuple[ShortTermSignal, TelegramDelivery]] = {}
     for previous, delivery in pairs:
+        if is_interactive(previous) and (previous.id, delivery.chat_id) not in live_subs:
+            # Skipped, timed-out, too-late, or closed user subscriptions must neither
+            # suppress fresh same-direction signals nor emit false opposite warnings.
+            continue
         chat = int(delivery.chat_id)
         current = result.get(chat)
         if current is None or (
@@ -528,20 +688,51 @@ async def _send_opposite_warning(
 
 
 async def notify_short_term_signal(
-    session: AsyncSession, settings: Settings, signal_id: str
+    session: AsyncSession,
+    settings: Settings,
+    signal_id: str,
+    *,
+    guard_already_verified: bool = False,
 ) -> dict[str, Any]:
+    guard_already_verified = guard_already_verified or bool(
+        session.info.pop("delivery_guard_already_verified", False)
+    )
     row = await session.get(ShortTermSignal, signal_id)
     if row is None:
         return {"status": "NOT_FOUND"}
     expires = row.expires_at.replace(tzinfo=UTC) if row.expires_at.tzinfo is None else row.expires_at
     if row.status != "NEW" or datetime.now(tz=UTC) >= expires:
         return {"status": "FILTERED", "reason": "entry_opportunity_expired_or_not_new"}
-    if (row.context or {}).get("selection_queue_v1"):
-        from titan.db.models import ShortTermSelectionCandidate
+    from titan.db.models import ShortTermSelectionCandidate
+    from titan.modules.short_term.interactive import (
+        aware,
+        decision_deadline,
+        ensure_subscriptions,
+        is_interactive,
+        offer_text,
+        signal_keyboard,
+    )
 
+    queued = None
+    if (row.context or {}).get("selection_queue_v1"):
         queued = await session.get(ShortTermSelectionCandidate, row.id)
-        if queued is None or queued.state != "SELECTED":
+        if queued is None or queued.state not in {"SELECTED", "DISPATCHED"}:
             return {"status": "FILTERED", "reason": "not_selected"}
+    interactive = is_interactive(row)
+    first_offered_at = datetime.now(tz=UTC)
+    markup: dict[str, Any] | None = None
+    if interactive:
+        offered_raw = (row.context or {}).get("first_offered_at")
+        if isinstance(offered_raw, str):
+            first_offered_at = aware(datetime.fromisoformat(offered_raw))
+        elif queued is not None and queued.dispatch_at is not None:
+            dispatched = queued.dispatch_at
+            first_offered_at = dispatched.replace(tzinfo=UTC) if dispatched.tzinfo is None else dispatched
+        row.context = {**(row.context or {}), "first_offered_at": first_offered_at.isoformat()}
+        deadline = decision_deadline(row, first_offered_at, settings.short_term_decision_timeout_minutes)
+        if datetime.now(tz=UTC) >= deadline:
+            return {"status": "FILTERED", "reason": "decision_window_elapsed"}
+        markup = signal_keyboard(row.id)
     contract = await session.get(Contract, row.contract_id)
     if contract is None:
         return {"status": "NOT_FOUND"}
@@ -574,13 +765,19 @@ async def notify_short_term_signal(
                 await _send_opposite_warning(session, settings, row, previous, delivery, contract.symbol)
             )
             suppressed.append({"chat_id": chat_id, "status": "OPPOSITE_WARNING"})
+    base_text = _short_term_text(row, contract.symbol, contract.tick_size)
+    if interactive:
+        base_text = offer_text(
+            base_text,
+            decision_deadline(row, first_offered_at, settings.short_term_decision_timeout_minutes),
+        )
     result: dict[str, Any] = (
         await _deliver(
             session,
             settings,
             dedupe_key=f"short-term:{row.id}",
             message_type="SHORT_TERM_SIGNAL",
-            text=_short_term_text(row, contract.symbol, contract.tick_size),
+            text=base_text,
             payload={
                 "signal_id": row.id,
                 "symbol": contract.symbol,
@@ -590,12 +787,17 @@ async def notify_short_term_signal(
                 "score": float(row.score),
             },
             chat_ids=new_targets,
+            reply_markup=markup,
+            skip_delivery_guard=guard_already_verified,
         )
         if new_targets
         else {"status": "PROCESSED", "deliveries": []}
     )
     result.setdefault("deliveries", []).extend(suppressed)
     result["warnings"] = warnings
+    if interactive and any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
+        await session.flush()
+        await ensure_subscriptions(session, settings, row, targets, first_offered_at=first_offered_at)
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         sent_rows = (
             await session.scalars(
@@ -767,28 +969,39 @@ async def notify_trade_event(
 async def retry_failed_deliveries(
     session: AsyncSession, settings: Settings, *, limit: int = 10
 ) -> dict[str, int]:
-    rows = (
-        await session.scalars(
-            select(TelegramDelivery)
-            .where(
-                TelegramDelivery.status == "FAILED",
-                TelegramDelivery.attempts < 6,
-                # Telegram explicitly rejected the original reply target. Repeating
-                # the same reply cannot restore it, and sending without a reply
-                # would break the user's threading requirement. Retain the failure.
-                or_(
-                    TelegramDelivery.error.is_(None),
-                    TelegramDelivery.error != "Telegram HTTP 400: reply_not_found",
-                ),
+    # Fetch candidate IDs without locking the whole batch; lock only one row at a time
+    # during DB pre-checks and commit BEFORE _deliver so no FOR UPDATE lock survives into HTTP.
+    candidate_ids = list(
+        (
+            await session.scalars(
+                select(TelegramDelivery.id)
+                .where(
+                    TelegramDelivery.status == "FAILED",
+                    TelegramDelivery.attempts < 6,
+                    # Telegram explicitly rejected the original reply target. Repeating
+                    # the same reply cannot restore it, and sending without a reply
+                    # would break the user's threading requirement. Retain the failure.
+                    or_(
+                        TelegramDelivery.error.is_(None),
+                        TelegramDelivery.error != "Telegram HTTP 400: reply_not_found",
+                    ),
+                )
+                .order_by(TelegramDelivery.created_at)
+                .limit(max(1, limit * 3))
             )
-            .order_by(TelegramDelivery.created_at)
-            .limit(max(1, limit * 3))
-            .with_for_update(skip_locked=True)
-        )
-    ).all()
+        ).all()
+    )
     attempted = 0
     sent = 0
-    for delivery in rows:
+    for candidate_id in candidate_ids:
+        locked = await session.scalar(
+            select(TelegramDelivery)
+            .where(TelegramDelivery.id == candidate_id, TelegramDelivery.status == "FAILED")
+            .with_for_update(skip_locked=True)
+        )
+        if locked is None:
+            continue
+        delivery: TelegramDelivery = locked
         if delivery.message_type == "FLOOR_ALERT":
             delivery.status = "CANCELLED"
             delivery.error = "Floor market engine retired"
@@ -803,43 +1016,109 @@ async def retry_failed_deliveries(
                 delivery.status = "CANCELLED"
                 delivery.error = "Notification category disabled"
                 continue
+        skip_guard_in_deliver = False
         if delivery.message_type == "SHORT_TERM_SIGNAL":
+            from titan.db.models import ShortTermSignalSubscription
+            from titan.modules.short_term.interactive import (
+                ACTIVE_MONITOR_STATUSES,
+                aware,
+                decision_deadline,
+                is_interactive,
+            )
+
             signal_id = (delivery.payload or {}).get("signal_id")
             signal = await session.get(ShortTermSignal, signal_id) if signal_id else None
             expires = signal.expires_at if signal else None
             if expires is not None and expires.tzinfo is None:
                 expires = expires.replace(tzinfo=UTC)
-            if signal is None or signal.status != "NEW" or expires is None or datetime.now(tz=UTC) >= expires:
+            now_utc = datetime.now(tz=UTC)
+            interactive_retry = signal is not None and is_interactive(signal)
+            if signal is None or expires is None or now_utc >= expires:
                 delivery.status = "CANCELLED"
                 delivery.error = "Entry opportunity expired or no longer new"
                 continue
-            if (signal.context or {}).get("selection_queue_v1"):
+            if interactive_retry:
+                assert signal is not None
+                sub = await session.get(ShortTermSignalSubscription, (signal.id, str(delivery.chat_id)))
+                if sub is not None and sub.decision != "AWAITING":
+                    delivery.status = "CANCELLED"
+                    delivery.error = "User already decided on this signal"
+                    continue
+                offered_raw = (signal.context or {}).get("first_offered_at")
+                offered = (
+                    aware(datetime.fromisoformat(offered_raw))
+                    if isinstance(offered_raw, str)
+                    else delivery.created_at.replace(tzinfo=UTC)
+                )
+                if now_utc >= decision_deadline(
+                    signal, offered, settings.short_term_decision_timeout_minutes
+                ):
+                    delivery.status = "CANCELLED"
+                    delivery.error = "15-minute decision window elapsed"
+                    if sub is not None and sub.decision == "AWAITING":
+                        sub.decision = "EXPIRED_TIMEOUT"
+                        sub.decision_at = now_utc
+                    continue
+                if signal.status not in {"NEW", *ACTIVE_MONITOR_STATUSES}:
+                    delivery.status = "CANCELLED"
+                    delivery.error = "Signal already closed before retry"
+                    continue
+            elif signal.status != "NEW":
+                delivery.status = "CANCELLED"
+                delivery.error = "Entry opportunity expired or no longer new"
+                continue
+            if (signal.context or {}).get("selection_queue_v1") and not interactive_retry:
                 from titan.db.models import ShortTermSelectionCandidate
                 from titan.modules.short_term.delivery_guard import check_candidate_for_delivery
                 from titan.modules.short_term.selection import reserve_direction_slot
 
-                queued = await session.scalar(
-                    select(ShortTermSelectionCandidate)
-                    .where(ShortTermSelectionCandidate.signal_id == signal.id)
-                    .with_for_update(skip_locked=True)
-                )
-                if queued is None or queued.state != "DISPATCHED":
-                    continue
-                signal = await session.scalar(
-                    select(ShortTermSignal)
-                    .where(ShortTermSignal.id == signal.id)
-                    .with_for_update(skip_locked=True)
-                )
-                if signal is None:
-                    continue
-                check = await check_candidate_for_delivery(session, signal)
+                if session.info.get("short_term_market_client") is not None:
+                    # Release the initial read/FOR UPDATE snapshot BEFORE exchange HTTP;
+                    # persist any earlier loop iterations first so rollback loses nothing.
+                    # Capture PKs as plain values before commit/rollback expire ORM state.
+                    signal_pk = str(signal.id)
+                    delivery_pk = int(delivery.id)
+                    await session.commit()
+                    signal = await session.get(ShortTermSignal, signal_pk)
+                    if signal is None:
+                        continue
+                    session.info["delivery_guard_release_before_http"] = True
+                    check = await check_candidate_for_delivery(session, signal)
+                    refreshed_delivery = await session.get(TelegramDelivery, delivery_pk)
+                    if refreshed_delivery is None or refreshed_delivery.status != "FAILED":
+                        continue
+                    delivery = refreshed_delivery
+                else:
+                    signal_pk = str(signal.id)
+                    check = await check_candidate_for_delivery(session, signal)
                 if check == "DEFER":
                     continue
                 if check == "INVALID":
                     delivery.status = "CANCELLED"
                     delivery.error = "Entry no longer actionable before retry"
                     continue
+                skip_guard_in_deliver = True
+                queued = await session.scalar(
+                    select(ShortTermSelectionCandidate)
+                    .where(ShortTermSelectionCandidate.signal_id == signal_pk)
+                    .with_for_update(skip_locked=True)
+                )
+                if queued is None or queued.state != "DISPATCHED":
+                    continue
+                signal = await session.scalar(
+                    select(ShortTermSignal)
+                    .where(ShortTermSignal.id == signal_pk)
+                    .with_for_update(skip_locked=True)
+                )
+                if signal is None or signal.status != "NEW":
+                    continue
                 if not await reserve_direction_slot(session, queued, signal, wait=False):
+                    continue
+            elif (signal.context or {}).get("selection_queue_v1") and interactive_retry:
+                from titan.db.models import ShortTermSelectionCandidate
+
+                queued = await session.get(ShortTermSelectionCandidate, signal.id)
+                if queued is None or queued.state != "DISPATCHED":
                     continue
             existing = await _existing_signal_deliveries(session, signal, [int(delivery.chat_id)], wait=False)
             if existing is None:
@@ -892,6 +1171,25 @@ async def retry_failed_deliveries(
                 continue
         text = (delivery.payload or {}).get("_text")
         reply_to = (delivery.payload or {}).get("reply_to_message_id")
+        if delivery.message_type == "SHORT_TERM_INTERACTIVE_OUTCOME":
+            payload = delivery.payload or {}
+            outcome_id = payload.get("signal_id")
+            origin = await session.scalar(
+                select(TelegramDelivery).where(
+                    TelegramDelivery.dedupe_key == f"short-term:{outcome_id}:{delivery.chat_id}",
+                    TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
+                    TelegramDelivery.status == "SENT",
+                )
+            )
+            if (
+                origin is None
+                or not origin.telegram_message_id
+                or reply_to is None
+                or str(reply_to) != origin.telegram_message_id
+            ):
+                delivery.status = "CANCELLED"
+                delivery.error = "Original interactive reply target unavailable"
+                continue
         if delivery.message_type == "SHORT_TERM_OUTCOME":
             payload = delivery.payload or {}
             outcome_id = payload.get("signal_id")
@@ -924,23 +1222,55 @@ async def retry_failed_deliveries(
         if not text:
             continue
         base_key = delivery.dedupe_key.rsplit(":", 1)[0]
-        result = await _deliver(
-            session,
-            settings,
-            dedupe_key=base_key,
-            message_type=delivery.message_type,
-            text=str(text),
-            payload=dict(delivery.payload or {}),
-            chat_ids=[int(delivery.chat_id)],
-            reply_to_by_chat=({int(delivery.chat_id): int(reply_to)} if reply_to is not None else None),
-        )
+        delivery_pk = int(delivery.id)
+        signal_pk_final = str(signal.id) if signal is not None else None
+        deliver_kwargs = {
+            "dedupe_key": base_key,
+            "message_type": str(delivery.message_type),
+            "text": str(text),
+            "payload": {k: v for k, v in dict(delivery.payload or {}).items() if not k.startswith("_")},
+            "chat_ids": [int(delivery.chat_id)],
+            "reply_to_by_chat": ({int(delivery.chat_id): int(reply_to)} if reply_to is not None else None),
+            "skip_delivery_guard": skip_guard_in_deliver,
+        }
+        # Persist all earlier loop mutations (CANCELLED / subscription expiry) and release
+        # every FOR UPDATE + advisory lock before entering _deliver's Telegram HTTP call.
+        await session.commit()
+        result = await _deliver(session, settings, **deliver_kwargs)  # type: ignore[arg-type]
+        # Commit each item immediately so a later item's rollback never loses a SENT receipt.
+        await session.commit()
         attempted += 1
         delivered = sum(1 for item in result.get("deliveries", []) if item.get("status") == "SENT")
         sent += delivered
-        if delivered and signal is not None and signal.notified_at is None:
-            signal.notified_at = delivery.sent_at or datetime.now(tz=UTC)
+        if delivered and signal_pk_final is not None:
+            sent_delivery = await session.get(TelegramDelivery, delivery_pk)
+            sent_signal = await session.get(ShortTermSignal, signal_pk_final)
+            if sent_signal is not None and sent_delivery is not None:
+                if sent_signal.notified_at is None:
+                    sent_signal.notified_at = sent_delivery.sent_at or datetime.now(tz=UTC)
+                from titan.modules.short_term.interactive import ensure_subscriptions, is_interactive
+
+                if is_interactive(sent_signal):
+                    offered_raw = (sent_signal.context or {}).get("first_offered_at")
+                    created = sent_delivery.created_at
+                    created_utc = created.replace(tzinfo=UTC) if created.tzinfo is None else created
+                    offered = (
+                        aware(datetime.fromisoformat(offered_raw))
+                        if isinstance(offered_raw, str)
+                        else created_utc
+                    )
+                    await session.flush()
+                    await ensure_subscriptions(
+                        session,
+                        settings,
+                        sent_signal,
+                        [int(sent_delivery.chat_id)],
+                        first_offered_at=offered,
+                    )
+                    await session.commit()
         if attempted >= limit:
             break
+    await session.commit()
     return {"attempted": attempted, "sent": sent}
 
 

@@ -268,7 +268,9 @@ async def test_selected_real_dispatch_uses_live_data_and_fake_telegram(database,
     live = LiveClient()
     result = await dispatch_selected(database, settings, client=live)
     assert result["results"] == ["PROCESSED"]
-    assert len(sent) == 1 and live.calls == 2
+    # Phase-1b live guard verification is reused in Phase 2 instead of repeating exchange
+    # HTTP while holding candidate/signal row locks and the contract advisory lock.
+    assert len(sent) == 1 and live.calls == 1
     assert (await dispatch_selected(database, settings, client=live))["examined"] == 0
     async with database.session() as session:
         signal = await session.get(ShortTermSignal, signal_id)

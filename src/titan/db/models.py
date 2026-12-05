@@ -888,6 +888,66 @@ class ShortTermSelectionWindow(Base):
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ShortTermSignalSubscription(Base):
+    """Per-chat user decision and live-guard entry state for an interactive short-term signal."""
+
+    __tablename__ = "short_term_signal_subscriptions"
+    __table_args__ = (
+        Index(
+            "ix_st_sub_awaiting_deadline",
+            "decision_deadline",
+            "signal_id",
+            postgresql_where=text("decision = 'AWAITING'"),
+        ),
+        Index("ix_st_sub_signal_state", "signal_id", "decision", "monitor_status"),
+        Index("ix_st_sub_chat_active", "chat_id", "decision", "monitor_status"),
+    )
+    signal_id: Mapped[str] = mapped_column(
+        ForeignKey("short_term_signals.id", ondelete="CASCADE"), primary_key=True
+    )
+    chat_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    origin_delivery_id: Mapped[int | None] = mapped_column(
+        BigIntId, ForeignKey("telegram_deliveries.id", ondelete="SET NULL")
+    )
+    decision: Mapped[str] = mapped_column(String(20), default="AWAITING", nullable=False)
+    decision_deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    decision_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    entry_price: Mapped[Decimal | None] = mapped_column(Price)
+    monitor_status: Mapped[str] = mapped_column(String(24), default="NONE", nullable=False)
+    highest_tp: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    bars_cursor: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_price: Mapped[Decimal | None] = mapped_column(Price)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    context: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class ShortTermSubscriptionEvent(Base):
+    """Durable per-chat TP/SL/timeout outbox committed atomically with subscription state."""
+
+    __tablename__ = "short_term_subscription_events"
+    __table_args__ = (
+        UniqueConstraint("signal_id", "chat_id", "event_type", name="uq_st_sub_event"),
+        Index("ix_st_sub_event_dispatch", "dispatch_status", "id"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    signal_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    chat_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    previous_status: Mapped[str] = mapped_column(String(24), default="ENTERED", nullable=False)
+    price: Mapped[Decimal | None] = mapped_column(Price)
+    dispatch_status: Mapped[str] = mapped_column(String(16), default="PENDING", nullable=False)
+    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class ShortTermSelectionCandidate(Base):
     __tablename__ = "short_term_selection_candidates"
     __table_args__ = (Index("ix_short_term_selection_window", "window_start", "state"),)

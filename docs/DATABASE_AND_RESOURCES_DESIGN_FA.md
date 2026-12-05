@@ -365,3 +365,24 @@
 3. **سیاست نگهداری Hot برای 1m/3m در DB-3:** پیشنهاد پیش‌فرض **۳۰ روز Hot برای 1m/3m + نگهداری دائمی Hot برای 5m تا 1d** و آرشیو Parquet تست‌شده برای 1m/3m قدیمی‌تر. (اگر دیسک ≥160GB ارتقا یابد، می‌توان بازهٔ Hot را ۹۰ روز کرد.)
 4. **جداول بازنشستهٔ `floor_*` (~555 MB):** آیا پس از Export مجزا با `pg_dump` و تأیید سلامت فایل، مجوز حذف این ۳ جدول مرده داده می‌شود یا فعلاً دست‌نخورده بمانند؟
 5. **تصمیم ارتقای VPS:** تداوم موقت روی 1 vCPU / 2 GB (پروفایل A) تا پایان سنجش DB-1، یا برنامه‌ریزی ارتقا به 2 vCPU / 4 GB / 100 GB پیش از فاز WebSocket تمام‌بازار.
+
+---
+
+## ۱۰. ثبت اجرای DB-1، فازبندی SMD و جداول دروازهٔ تعاملی (2026-12-05)
+
+### ۱۰.۱. وضعیت اجرای DB-1 و نتیجهٔ اندازه‌گیری روی همان 1 vCPU
+DB-1 (`c8f1a2b3d4e5` + Profile A + اصلاحات `be6da420` → `83edabe7`) اجرا شد و Clean Slate در `07:11:21Z` حجم DB را از **3354MB به 1911MB** رساند. در حالت گرم، **Cache Hit دلتای ۶۰ثانیه‌ای = 93.65%** (عبور از گیت >۹۰٪) و خطاهای `idle_in_transaction` / اتصال اضافی ردیس **صفر** شد. با این حال Soak گرم نشان داد SMD به‌جای <۲۰ ثانیه میانگین ۴۹.۶ ثانیه طول می‌کشد؛ سنجش مستقیم نشان داد علت نه قفل PG (`wa=0%`)، بلکه **برخورد فاز همهٔ تریگرهای Interval در ثانیهٔ `:23` بوت** + شروع دیرهنگام SMD نسبت به بسته‌شدن `:00` + **۵۱۳ درخواست HTTP زائد `3m`/`5m`** بود.
+
+### ۱۰.۲. فازبندی قطعی Cron و مشتق‌سازی محلی `3m/5m`
+- `shared-market-data` با `CronTrigger(second="2")` دقیقاً ۲ ثانیه پس از بسته‌شدن هر دقیقه آغاز می‌شود و ابتدا **تمام** همگام‌سازی‌های `1m` را کامل می‌کند.
+- با `TITAN_MARKET_DATA_DERIVE_FROM_1M=true` (پیش‌فرض)، کندل‌های `3m` و `5m` از کندل‌های بستهٔ `1m` همان چرخه با همان تابع تست‌شدهٔ `derive_candles` ساخته می‌شوند (فقط سطل‌های کامل؛ OHLCV دقیقاً معادل تجمیع معاملات صرافی). در صورت نبود تاریخچهٔ اولیه یا ناقص‌بودن جدیدترین سطل بسته، مسیر به‌طور خودکار به HTTP صرافی (اکنون در لین `PRIORITY_BULK` تا `1m` را گرسنه نکند) برمی‌گردد. در هر چرخهٔ `1m+3m` یا `1m+5m`، **۵۱۳ درخواست HTTP حذف می‌شود** (`http_saved=513`).
+- فاز Jobهای سنگین روی ساعت دیواری: `short-term-signals` هر ۲ دقیقه در `:26`، `market-snapshot` در `:18`، `market-anomalies` در `:30`، `atl-monitor` در `:34`، `paper-trading` در `:44`، `asset-scoring` هر ۵ دقیقه در `:48`، `core-intelligence` در دقیقهٔ `1-59/5` ثانیهٔ `:16` و `strategy-signals` در `:24`؛ هیچ Job دورهٔ ≤۵ دقیقه‌ای در `:02` با SMD تداخل ندارد.
+- **تصمیم VPS:** مطابق دستور مالک، ارتقای VPS فقط پس از سنجش این تغییرات در پنجرهٔ Soak بدون بار جانبی توصیه می‌شود. هم‌زمانی سوییت کامل PG/Redis روی همان ۱ هسته بار را ~۲ برابر کرد و نباید در پنجرهٔ سنجش تکرار شود.
+
+### ۱۰.۳. جداول دروازهٔ تعاملی (`d9e1f2a3b4c5`)
+| جدول | کلید / ایندکس‌ها | نقش و چرخهٔ عمر |
+|---|---|---|
+| `short_term_signal_subscriptions` | PK `(signal_id, chat_id)`؛ FK `signal_id → short_term_signals.id ON DELETE CASCADE`؛ FK `origin_delivery_id → telegram_deliveries.id ON DELETE SET NULL`؛ جزئی `ix_st_sub_awaiting_deadline(decision_deadline, signal_id) WHERE decision='AWAITING'`؛ `(signal_id, decision, monitor_status)`؛ `(chat_id, decision, monitor_status)` | وضعیت مستقل هر چت: `AWAITING` (حداکثر ۱۵ دقیقه از `first_offered_at`) → `SKIPPED` / `EXPIRED_TIMEOUT` / `TOO_LATE` یا `ENTERED` با `entry_price` واقعی، `bars_cursor`، `highest_tp`، `monitor_status` (`ENTERED`/`TP1_HIT`/`TP2_HIT` → `STOPPED`/`TP3_HIT`/`TIME_STOP` در سقف ۲۴h). |
+| `short_term_subscription_events` | PK `id`؛ `UNIQUE(signal_id, chat_id, event_type)`؛ `ix_st_sub_event_dispatch(dispatch_status, id)` | Outbox اتمیک هم‌تراز با ترنزیشن اشتراک؛ `PENDING → DISPATCHING (≤120s) → DISPATCHED/SUPPRESSED` بدون نگه‌داشتن قفل DB هنگام HTTP تلگرام. |
+
+- **Retention:** رویدادهای `DISPATCHED/SUPPRESSED` و اشتراک‌های پایان‌یافته قدیمی‌تر از ۱۴ روز به‌صورت دسته‌ای (با پشتیبانی PK ترکیبی) حذف می‌شوند؛ `protected_candle_since` کندل‌ها را تا `min(data_timestamp) - 2d` هر سیگنال دارای اشتراک `AWAITING` یا `ENTERED` فعال حفاظت می‌کند. پیشنهادهای ارسال‌نشدهٔ یتیم نیز پس از ۱۵ دقیقه توسط `sweep_expired_decisions` به `EXPIRED` می‌روند.

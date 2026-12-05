@@ -9,7 +9,9 @@ def test_signal_only_invariant_cannot_be_disabled() -> None:
         Settings(environment="test", trading_enabled=True)
 
 
-def test_production_requires_postgres_and_nondefault_admin_key() -> None:
+def test_production_requires_postgres_and_nondefault_admin_key(monkeypatch) -> None:
+    monkeypatch.delenv("TITAN_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TITAN_ADMIN_API_KEY", raising=False)
     with pytest.raises(ValidationError, match="PostgreSQL"):
         Settings(environment="production", admin_api_key="a-secure-production-key")
     with pytest.raises(ValidationError, match="ADMIN_API_KEY"):

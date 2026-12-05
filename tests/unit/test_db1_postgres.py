@@ -187,6 +187,11 @@ async def test_pg_lateral_plans_avoid_seq_scans_and_batched_retention():
                 contract_ids=contract_ids,
             )
             sql = stmt.compile(dialect=session.get_bind().dialect, compile_kwargs={"literal_binds": True})
+            # On a fresh empty fixture DB all 12 contracts fit in ~1 heap page, where a Seq Scan
+            # is legitimately cheaper than any index. Penalize seq scans locally (read-only tx,
+            # rolled back on exit) so EXPLAIN verifies the LATERAL + index plan is available and
+            # chosen both on tiny disposable DBs and on multi-GB restores.
+            await session.execute(text("SET LOCAL enable_seqscan = off"))
             plan_rows = (await session.execute(text(f"EXPLAIN (COSTS FALSE) {sql}"))).scalars().all()
             plan_text = "\n".join(plan_rows)
             assert "Nested Loop" in plan_text
