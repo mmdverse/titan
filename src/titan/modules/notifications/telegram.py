@@ -606,6 +606,22 @@ async def dispatch_short_term_signals(
     return [await notify_short_term_signal(session, settings, signal_id) for signal_id in signal_ids]
 
 
+def _short_term_outcome_text(row: ShortTermSignal, contract: Contract, status: str) -> str:
+    prices = {"TP1_HIT": row.tp1, "TP2_HIT": row.tp2, "TP3_HIT": row.tp3, "STOPPED": row.stop_loss}
+    return signal_outcome(
+        direction=row.direction,
+        symbol=contract.symbol,
+        event=status,
+        exit_price=prices.get(status),
+        timeframe=row.timeframe,
+        tick_size=contract.tick_size,
+        uncertain_entry=(
+            bool((row.context or {}).get("lifecycle_uncertain_entry"))
+            or "lifecycle_checkpoint_v1" not in (row.context or {})
+        ),
+    )
+
+
 async def notify_short_term_transition(
     session: AsyncSession,
     settings: Settings,
@@ -628,7 +644,6 @@ async def notify_short_term_transition(
     )
     if category is not None and not category.enabled:
         return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
-    target_prices = {"TP1_HIT": row.tp1, "TP2_HIT": row.tp2, "TP3_HIT": row.tp3, "STOPPED": row.stop_loss}
     origin_rows = (
         await session.scalars(
             select(TelegramDelivery).where(
@@ -652,15 +667,7 @@ async def notify_short_term_transition(
         settings,
         dedupe_key=f"short-term-event:{row.id}:{status}",
         message_type="SHORT_TERM_OUTCOME",
-        text=signal_outcome(
-            direction=row.direction,
-            symbol=contract.symbol,
-            event=status,
-            exit_price=target_prices.get(status),
-            timeframe=row.timeframe,
-            tick_size=contract.tick_size,
-            uncertain_entry=bool((row.context or {}).get("lifecycle_uncertain_entry")),
-        ),
+        text=_short_term_outcome_text(row, contract, status),
         payload={
             "signal_id": row.id,
             "symbol": contract.symbol,
@@ -749,7 +756,17 @@ async def retry_failed_deliveries(
     rows = (
         await session.scalars(
             select(TelegramDelivery)
-            .where(TelegramDelivery.status == "FAILED", TelegramDelivery.attempts < 6)
+            .where(
+                TelegramDelivery.status == "FAILED",
+                TelegramDelivery.attempts < 6,
+                # Telegram explicitly rejected the original reply target. Repeating
+                # the same reply cannot restore it, and sending without a reply
+                # would break the user's threading requirement. Retain the failure.
+                or_(
+                    TelegramDelivery.error.is_(None),
+                    TelegramDelivery.error != "Telegram HTTP 400: reply_not_found",
+                ),
+            )
             .order_by(TelegramDelivery.created_at)
             .limit(max(1, limit * 3))
             .with_for_update(skip_locked=True)
@@ -860,10 +877,35 @@ async def retry_failed_deliveries(
                 delivery.error = "Warning entry window expired"
                 continue
         text = (delivery.payload or {}).get("_text")
+        reply_to = (delivery.payload or {}).get("reply_to_message_id")
+        if delivery.message_type == "SHORT_TERM_OUTCOME":
+            payload = delivery.payload or {}
+            outcome_id = payload.get("signal_id")
+            outcome_signal = await session.get(ShortTermSignal, outcome_id) if outcome_id else None
+            status = payload.get("status")
+            valid_statuses = {"ACTIVE", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "EXPIRED", "INVALIDATED"}
+            origin = await session.scalar(
+                select(TelegramDelivery).where(
+                    TelegramDelivery.dedupe_key == f"short-term:{outcome_id}:{delivery.chat_id}",
+                    TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
+                    TelegramDelivery.status == "SENT",
+                )
+            )
+            contract = await session.get(Contract, outcome_signal.contract_id) if outcome_signal else None
+            if (
+                outcome_signal is None or contract is None or status not in valid_statuses
+                or origin is None or not origin.telegram_message_id or reply_to is None
+                or str(reply_to) != origin.telegram_message_id
+            ):
+                delivery.status = "CANCELLED"
+                delivery.error = "Original reply target or outcome unavailable"
+                continue
+            # Stored retry text can predate uncertainty fixes. Rebuild it from
+            # the current signal instead of resending a misleading old claim.
+            text = _short_term_outcome_text(outcome_signal, contract, status)
         if not text:
             continue
         base_key = delivery.dedupe_key.rsplit(":", 1)[0]
-        reply_to = (delivery.payload or {}).get("reply_to_message_id")
         result = await _deliver(
             session,
             settings,

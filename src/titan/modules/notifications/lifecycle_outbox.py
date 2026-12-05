@@ -2,10 +2,10 @@
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 
 from titan.core.config import Settings
-from titan.db.models import ShortTermLifecycleEvent
+from titan.db.models import ShortTermLifecycleEvent, TelegramDelivery
 from titan.db.session import Database
 from titan.modules.notifications.telegram import notify_short_term_transition
 
@@ -16,12 +16,18 @@ async def dispatch_pending_lifecycle_events(
     if limit < 1:
         raise ValueError("limit must be positive")
     async with database.session() as session:
+        delivered_origins = select(TelegramDelivery.payload["signal_id"].as_string()).where(
+            TelegramDelivery.message_type == "SHORT_TERM_SIGNAL", TelegramDelivery.status == "SENT"
+        )
         ids = list(
             (
                 await session.scalars(
                     select(ShortTermLifecycleEvent.id)
                     .where(ShortTermLifecycleEvent.dispatch_status == "PENDING")
-                    .order_by(ShortTermLifecycleEvent.id)
+                    .order_by(
+                        case((ShortTermLifecycleEvent.signal_id.in_(delivered_origins), 0), else_=1),
+                        ShortTermLifecycleEvent.id,
+                    )
                     .limit(limit)
                 )
             ).all()

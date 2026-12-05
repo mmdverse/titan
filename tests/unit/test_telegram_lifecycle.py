@@ -199,7 +199,8 @@ async def test_tp_notification_is_reply_to_the_persisted_original_and_deduped(se
         payload = json.loads(route.calls[0].request.content)
         assert payload["reply_to_message_id"] == 910
         assert payload["parse_mode"] == "HTML"
-        assert "حد سود اول فعال شد" in payload["text"]
+        assert "نتیجه معامله: <b>نامشخص</b>" in payload["text"]
+        assert "این پیام فقط برخورد قیمت" in payload["text"]
 
 
 @pytest.mark.asyncio
