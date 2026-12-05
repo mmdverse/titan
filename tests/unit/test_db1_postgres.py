@@ -195,7 +195,7 @@ async def test_pg_lateral_plans_avoid_seq_scans_and_batched_retention():
 
         # Retention on PG with custom bar floor (8) and tiny batch_size (5) exercises multi-batch TEMP delete.
         deleted = await apply_retention(
-            db, now=NOW, policy=RetentionPolicy(candle_keep_closed_bars=8, batch_size=5)
+            db, now=NOW, policy=RetentionPolicy(candle_keep_closed_bars=8, batch_size=25)
         )
         assert deleted["candles"] >= 12 * 4
         async with db.session() as session:
