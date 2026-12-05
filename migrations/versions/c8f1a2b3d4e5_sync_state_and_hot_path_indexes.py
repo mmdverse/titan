@@ -85,15 +85,28 @@ _DROP_REDUNDANT_INDEXES = [
 def _drop_if_invalid(index_name: str) -> None:
     invalid = (
         op.get_bind()
-        .exec_driver_sql(
-            "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
-            "WHERE c.relname = %s AND NOT i.indisvalid",
-            (index_name,),
+        .execute(
+            sa.text(
+                "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = :name AND NOT i.indisvalid"
+            ),
+            {"name": index_name},
         )
         .first()
     )
     if invalid:
         op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+
+
+def _is_lock_contention(exc: BaseException) -> bool:
+    if isinstance(exc, OperationalError):
+        return True
+    orig: BaseException | None = getattr(exc, "orig", None)
+    for candidate in (orig, getattr(orig, "__cause__", None)):
+        code = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        if code in {"55P03", "40P01", "40001"}:
+            return True
+    return False
 
 
 def _run_concurrent(sql: str, *, index_name: str | None = None, attempts: int = 3) -> None:
@@ -104,8 +117,9 @@ def _run_concurrent(sql: str, *, index_name: str | None = None, attempts: int = 
         try:
             op.execute(sql)
             return
-        except (OperationalError, ProgrammingError):
-            if attempt >= attempts:
+        except (OperationalError, ProgrammingError) as exc:
+            op.get_bind().rollback()
+            if attempt >= attempts or not _is_lock_contention(exc):
                 raise
             if index_name is not None:
                 _drop_if_invalid(index_name)
