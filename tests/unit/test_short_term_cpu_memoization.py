@@ -87,13 +87,14 @@ def test_multi_timeframe_context_cache_computes_each_frame_once(monkeypatch) -> 
         calls.append(id(f))
         return original(f)
 
+    subsets = [{k: v for k, v in frames.items() if INTERVAL_MS[k] > INTERVAL_MS[tf]} for tf in tfs[:-1]]
+    expected_all = features.multi_timeframe_context(frames)
+    expected_subsets = [features.multi_timeframe_context(sub) for sub in subsets]
+
     monkeypatch.setattr(features, "timeframe_bias", spy)
     cache: dict[int, dict] = {}
     cached_all = features.multi_timeframe_context(frames, bias_cache=cache)
-    for tf in tfs[:-1]:
-        higher = {k: v for k, v in frames.items() if INTERVAL_MS[k] > INTERVAL_MS[tf]}
-        cached = features.multi_timeframe_context(higher, bias_cache=cache)
-        uncached = features.multi_timeframe_context(higher)
-        assert cached == uncached
+    cached_subsets = [features.multi_timeframe_context(sub, bias_cache=cache) for sub in subsets]
     assert len(calls) == len(tfs)  # 8 instead of 36 evaluations per contract
-    assert cached_all == features.multi_timeframe_context(frames)
+    assert cached_all == expected_all
+    assert cached_subsets == expected_subsets
