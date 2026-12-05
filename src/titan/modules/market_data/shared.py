@@ -81,6 +81,7 @@ async def sync_shared_market_candles(
         "timeframes": list(timeframes),
         "jobs": len(results),
         "failed": len(failed),
+        "failed_timeframes": sorted({item["timeframe"] for item in failed}),
         "errors": failed[:30],
         "reports": results,
     }

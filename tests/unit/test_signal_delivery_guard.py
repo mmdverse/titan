@@ -12,7 +12,7 @@ from titan.modules.short_term.service import _persist_candidate, update_short_te
 
 
 @pytest.mark.asyncio
-async def test_delivery_guard_requires_complete_history_fresh_ticker_and_no_prior_touch(database):
+async def test_delivery_guard_requires_complete_history_and_accepts_prior_entry_touch(database):
     now = datetime.now(UTC).replace(second=30, microsecond=0)
     start = now.replace(second=0) - timedelta(minutes=2)
     async with database.session() as session:
@@ -48,6 +48,9 @@ async def test_delivery_guard_requires_complete_history_fresh_ticker_and_no_prio
         )
         assert original is not None
         original.low = bar.low
+        await session.flush()
+        assert await check_candidate_for_delivery(session, signal, now=now) == "VALID"
+        original.low = Decimal("89")
         await session.flush()
         assert await check_candidate_for_delivery(session, signal, now=now) == "INVALID"
 
@@ -219,7 +222,7 @@ async def test_selected_real_dispatch_uses_live_data_and_fake_telegram(database,
                     close_time=start + timedelta(minutes=i + 1),
                     open=Decimal("102"),
                     high=Decimal("103"),
-                    low=Decimal("102"),
+                    low=Decimal("100"),
                     close=Decimal("102"),
                     is_closed=i == 0,
                 )
@@ -389,3 +392,23 @@ async def test_undelivered_queue_does_not_starve_active_lifecycle(database):
                 session.add(_bar(contract.id, start, 101, 106, 101, 105))
     result = await update_short_term_lifecycle(database, now=now, limit=1)
     assert result["checked"] == 1 and result["targets"] == 1
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_prior_entry_touch_is_not_fill_or_invalidation_but_target_and_stop_are(direction):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from titan.modules.short_term.delivery_guard import _check_range
+
+    candidate = _candidate(datetime.now(UTC))
+    if direction == "SHORT":
+        candidate = replace(candidate, direction="SHORT", stop_loss=110, tp1=95, tp2=92, tp3=88)
+    touch = SimpleNamespace(open=100, high=102, low=99, close=101, quality_flags=[])
+    target = SimpleNamespace(open=100, high=106 if direction == "LONG" else 102,
+                             low=99 if direction == "LONG" else 94, close=101, quality_flags=[])
+    stop = SimpleNamespace(open=100, high=102 if direction == "LONG" else 111,
+                           low=89 if direction == "LONG" else 99, close=101, quality_flags=[])
+    assert _check_range(touch, candidate) == "VALID"
+    assert _check_range(target, candidate) == "INVALID"
+    assert _check_range(stop, candidate) == "INVALID"

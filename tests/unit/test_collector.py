@@ -143,3 +143,48 @@ async def test_offline_period_is_backfilled_from_last_persisted_bar(database) ->
         assert result["validation"].missing_bar_count == 0
         assert result["validation"].valid_count >= 58
         assert result["validation"].status == "PASS"
+
+
+@pytest.mark.asyncio
+async def test_incremental_catchup_fetches_missing_span_not_bootstrap_history(database) -> None:
+    class MeasuredClient(FakeKlineClient):
+        def __init__(self, now):
+            super().__init__(now)
+            self.limits = []
+
+        async def klines(self, symbol, interval, **kwargs):
+            self.limits.append(kwargs.get("limit"))
+            return await super().klines(symbol, interval, **kwargs)
+
+    initial = datetime(2026, 1, 10, 12, tzinfo=UTC)
+    client = MeasuredClient(initial)
+    async with database.session() as session:
+        item = contract()
+        session.add(item)
+        await session.flush()
+        await sync_candles(session, client, item, "1h", target_bars=100, now=initial)
+    client.now = initial + timedelta(hours=2)
+    client.limits.clear()
+    async with database.session() as session:
+        item = await session.scalar(select(Contract).where(Contract.symbol == "TEST-SWAP-USDT"))
+        result = await sync_candles(session, client, item, "1h", target_bars=100, now=client.now)
+        assert result["validation"].missing_bar_count == 0
+        assert result["validation"].valid_count == 102
+        assert client.limits == [5]
+
+
+@pytest.mark.asyncio
+async def test_incremental_catchup_pages_without_losing_long_gap(database) -> None:
+    initial = datetime(2026, 1, 10, 12, tzinfo=UTC)
+    client = FakeKlineClient(initial)
+    async with database.session() as session:
+        item = contract()
+        session.add(item)
+        await session.flush()
+        await sync_candles(session, client, item, "1h", target_bars=50, now=initial)
+    client.now = initial + timedelta(hours=1300)
+    async with database.session() as session:
+        item = await session.scalar(select(Contract).where(Contract.symbol == "TEST-SWAP-USDT"))
+        result = await sync_candles(session, client, item, "1h", target_bars=50, now=client.now)
+        assert result["validation"].missing_bar_count == 0
+        assert result["validation"].valid_count == 1350

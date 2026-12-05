@@ -322,7 +322,9 @@ async def sync_candles(
                     client,
                     contract.symbol,
                     timeframe,
-                    target_bars=min(5000, max(target_bars, missing_estimate)),
+                    # History already exists: fetch only the missing span plus overlap,
+                    # not the entire bootstrap window on every ordinary refresh.
+                    target_bars=min(5000, missing_estimate),
                     start_time=start,
                     end_time=now,
                     server_now=now,

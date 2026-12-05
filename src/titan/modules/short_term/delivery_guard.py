@@ -19,12 +19,13 @@ def _check_range(bar: Any, signal: ShortTermSignal) -> str:
         return "DEFER"
     if getattr(bar, "quality_flags", None):
         return "DEFER"
-    touched = low <= float(signal.entry_high) and high >= float(signal.entry_low)
     stopped = (
         low <= float(signal.stop_loss) if signal.direction == "LONG" else high >= float(signal.stop_loss)
     )
     targeted = high >= float(signal.tp1) if signal.direction == "LONG" else low <= float(signal.tp1)
-    return "INVALID" if touched or stopped or targeted else "VALID"
+    # A prior entry-zone touch is not a fill and does not itself invalidate
+    # a future opportunity; only an invalidation level ends the setup.
+    return "INVALID" if stopped or targeted else "VALID"
 
 
 async def check_candidate_for_delivery(

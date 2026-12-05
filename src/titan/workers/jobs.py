@@ -8,6 +8,7 @@ from titan.core.config import Settings
 from titan.db.models import (
     Contract,
     Exchange,
+    JobRun,
     MarketCandle,
     MarketTicker,
     OrderBookSnapshot,
@@ -294,11 +295,78 @@ async def _missing_timeframes(database: Database, timeframes: tuple[str, ...]) -
             return timeframes
         rows = await session.execute(
             select(MarketCandle.timeframe, func.count(func.distinct(MarketCandle.contract_id)))
-            .where(MarketCandle.timeframe.in_(timeframes))
+            .join(Contract, MarketCandle.contract_id == Contract.id)
+            .where(
+                MarketCandle.timeframe.in_(timeframes),
+                Contract.is_active.is_(True),
+                Contract.is_crypto.is_(True),
+                Contract.contract_type == "PERPETUAL",
+            )
             .group_by(MarketCandle.timeframe)
         )
         covered = {timeframe: count for timeframe, count in rows}
     return tuple(timeframe for timeframe in timeframes if covered.get(timeframe, 0) < monitorable)
+
+
+async def _overdue_market_timeframes(
+    database: Database, timeframes: tuple[str, ...], now: datetime
+) -> tuple[str, ...]:
+    """Include boundaries missed while an earlier sync was still running.
+
+    A successful all-contract run is credited to the exchange time captured at
+    its start, not completion. Failed or incomplete runs cannot prove freshness.
+    If history is unavailable we conservatively schedule the timeframe.
+    """
+    from titan.exchange.toobit.client import INTERVAL_MS
+
+    now = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+    async with database.session() as session:
+        runs = (
+            await session.scalars(
+                select(JobRun)
+                .where(
+                    JobRun.job_name == "shared-market-data",
+                    JobRun.status == "SUCCESS",
+                    JobRun.started_at >= now - timedelta(days=3),
+                )
+                .order_by(JobRun.started_at.desc())
+                .limit(5000)
+            )
+        ).all()
+    last: dict[str, datetime] = {}
+    for run in runs:
+        result = (run.details or {}).get("result") or {}
+        if not isinstance(result, dict):
+            continue
+        failed = result.get("failed")
+        failed_timeframes = result.get("failed_timeframes")
+        if failed != 0 and not isinstance(failed_timeframes, list):
+            continue
+        try:
+            observed = datetime.fromisoformat(result["observed_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        observed = observed.replace(tzinfo=UTC) if observed.tzinfo is None else observed.astimezone(UTC)
+        if observed > now:
+            continue
+        for timeframe in result.get("timeframes", []):
+            if (
+                timeframe in timeframes
+                and timeframe not in last
+                and timeframe not in (failed_timeframes or [])
+            ):
+                last[timeframe] = observed
+        if len(last) == len(timeframes):
+            break
+    overdue = [
+        timeframe
+        for timeframe in timeframes
+        if timeframe not in last
+        or int(last[timeframe].timestamp() * 1000) // INTERVAL_MS[timeframe]
+        < int(now.timestamp() * 1000) // INTERVAL_MS[timeframe]
+    ]
+    # The oldest last-successful interval gets priority; unknown history comes first.
+    return tuple(sorted(overdue, key=lambda name: last.get(name, datetime.min.replace(tzinfo=UTC))))
 
 
 async def sync_shared_market_data(
@@ -314,8 +382,16 @@ async def sync_shared_market_data(
     now = now or await client.server_time()
     all_timeframes = ("1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d")
     due = all_timeframes if force_all else due_market_timeframes(now)
+    overdue = () if force_all else await _overdue_market_timeframes(database, all_timeframes, now)
     missing = await _missing_timeframes(database, all_timeframes)
-    selected = tuple(dict.fromkeys((*due, *missing)))
+    selected: tuple[str, ...]
+    if force_all:
+        selected = all_timeframes
+    else:
+        # Bound a catch-up batch to avoid one long run starving every other job.
+        # Always refresh 1m; older missed timeframes rotate ahead of newer ones.
+        candidates = tuple(dict.fromkeys(("1m", *overdue, *missing, *due)))
+        selected = candidates[:3]
     if not selected:
         return {"status": "SKIPPED", "reason": "No closed interval due", "observed_at": now}
     result = await sync_shared_market_candles(
