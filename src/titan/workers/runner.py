@@ -195,8 +195,12 @@ class TitanWorker:
             lambda: run_core_intelligence(self.database),
             self.settings.core_analysis_interval_seconds,
             600,
-            cron_minute="1-59/5",
-            cron_second="16",
+            # ~92s CPU-bound job: :16 preempted SMD :02 mid-flight and also collided with the
+            # next :02. At m=3 :40 -> ~m=5 :12, SMD on minutes 0,1,2,3 runs completely free of it,
+            # it finishes 36s before asset-scoring (m=0 :48), and strategy-signals (m=1 :24)
+            # consumes fresher features (~72s old vs ~216s).
+            cron_minute="3-59/5",
+            cron_second="40",
             default_seconds=300,
         )
         self._add(

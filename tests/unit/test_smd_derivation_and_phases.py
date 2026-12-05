@@ -184,6 +184,16 @@ def test_worker_wall_clock_phases_keep_smd_at_02_and_isolate_heavy_jobs(settings
         smd_fields = {f.name: str(f) for f in smd.fields}
         assert smd_fields["second"] == "2"
 
+        # core-intelligence (~92s CPU on 1 vCPU) must start after m=3 SMD+snapshot finish
+        # and never preempt m=0..3 SMD runs mid-flight (period stays 5m).
+        ci = jobs["core-intelligence"].trigger
+        assert type(ci).__name__ == "CronTrigger"
+        ci_fields = {f.name: str(f) for f in ci.fields}
+        assert ci_fields["minute"] == "3-59/5"
+        assert int(ci_fields["second"]) >= 35
+        # m=3 :40 + 95s = 315s (m=5 :12): only m=4 SMD shares meaningful CPU.
+        assert int(ci_fields["second"]) + 95 <= 315
+
         # Every job that runs at most once per minute must never fire at :02 with SMD.
         smd_collisions = []
         for name, job in jobs.items():
