@@ -47,7 +47,9 @@ async def sync_shared_market_candles(
     # Actual exchange HTTP in-flight is bounded (and prioritized) by ToobitPublicClient's
     # PriorityHttpLimiter; DB checkouts are released before network I/O. Bounding the whole
     # DB+HTTP+DB cycle to the HTTP limit needlessly serialized ~20ms of local DB work per bar.
-    semaphore = asyncio.Semaphore(max(16, settings.toobit_max_concurrency * 2))
+    # Match the HTTP concurrency cap (12): 24 outer tasks only contended for the 10-conn DB pool
+    # while waiting on the same 12-slot PriorityHttpLimiter on 1 vCPU.
+    semaphore = asyncio.Semaphore(max(8, settings.toobit_max_concurrency))
 
     async def sync_one(
         contract: Contract, timeframe: str, *, prefer_derivation: bool = False

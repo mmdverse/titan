@@ -118,6 +118,11 @@ class JobLockManager:
         if self._is_pg:
             key = _advisory_key(job_name)
             async with self._mu:
+                # Session-scoped PG advisory locks are re-entrant on the SAME connection:
+                # without this guard, _bootstrap and cron sharing one JobLockManager both
+                # acquire the same job concurrently (observed: duplicate 10:06:02 SMD runs).
+                if job_name in self._held_pg:
+                    return False
                 try:
                     conn = await self._ensure_pg_conn()
                     got = bool(await conn.scalar(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}))

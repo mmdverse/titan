@@ -427,12 +427,13 @@ async def test_pg_stored_window_summary_matches_python_bit_exact_and_repairs_gap
             async def klines(self, symbol, interval, *, start_time=None, end_time=None, limit=1000, **kw):
                 if start_time is None:
                     return []
+                ref_now = kw.get("server_now") or now
                 s = datetime.fromtimestamp(start_time / 1000, tz=UTC)
-                e = datetime.fromtimestamp(end_time / 1000, tz=UTC) if end_time else now
+                e = datetime.fromtimestamp(end_time / 1000, tz=UTC) if end_time else ref_now
                 out = []
                 cur = s
-                while cur <= e and cur <= now:
-                    out.append(bar(cur, closed=cur + timedelta(minutes=1) <= now))
+                while cur <= e and cur <= ref_now and len(out) < limit:
+                    out.append(bar(cur, closed=cur + timedelta(minutes=1) <= ref_now))
                     cur += timedelta(minutes=1)
                 return out
 
@@ -459,6 +460,117 @@ async def test_pg_stored_window_summary_matches_python_bit_exact_and_repairs_gap
             expected_last_closed = max(o for o, ct, _, isc in tuples_after if isc and ct <= now)
             assert state.last_closed_open_time == expected_last_closed
             assert state.last_closed_open_time >= base + timedelta(minutes=40)
+
+        # Clean steady-state tick (t+1m): fast path must skip full 2,000-row median scan,
+        # use an Index Only Scan for counts, and stay bit-identical to Python summary.
+        from titan.modules.market_data import collector as col_mod
+
+        now2 = now + timedelta(minutes=1)
+        full_calls = {"n": 0}
+        orig_full = col_mod._stored_window_summary_pg
+
+        async def spy_full(*args, **kwargs):
+            full_calls["n"] += 1
+            return await orig_full(*args, **kwargs)
+
+        col_mod._stored_window_summary_pg = spy_full  # type: ignore[assignment]
+        try:
+            async with db.session() as session:
+                await session.execute(text("SET LOCAL enable_seqscan = off"))
+                io_plan = "\n".join(
+                    (
+                        await session.execute(
+                            text("EXPLAIN " + col_mod._STORED_WINDOW_COUNTS_IO_SQL.text),
+                            {
+                                "cid": cids[0],
+                                "tf": "1m",
+                                "lim": 2000,
+                                "last_closed": now2.replace(second=0) - timedelta(minutes=1),
+                            },
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert "Index Only Scan" in io_plan
+
+            async with db.session() as session:
+                # Force clean state: the previous window had 1 extreme-volume bar (WARN).
+                # Seed a fresh all-clean contract window first so PASS/100.0 is recorded.
+                c2 = await session.get(Contract, cids[1])
+                assert c2 is not None
+                await store_candles(
+                    session,
+                    cids[1],
+                    [bar(base + timedelta(minutes=i)) for i in range(41)]
+                    + [bar(base + timedelta(minutes=41), closed=False)],
+                )
+                r1 = await sync_candles(
+                    session,
+                    RepairClient(),
+                    c2,
+                    "1m",
+                    target_bars=600,
+                    now=now,
+                    repair_gaps=True,  # type: ignore[arg-type]
+                )
+                assert r1["validation"].status == "PASS"
+                assert r1["validation"].score == 100.0
+            after_r1 = full_calls["n"]
+            assert after_r1 == 1  # initial sync without prior state always runs full summary
+            async with db.session() as session:
+                c2 = await session.get(Contract, cids[1])
+                assert c2 is not None
+                r2 = await sync_candles(
+                    session,
+                    RepairClient(),
+                    c2,
+                    "1m",
+                    target_bars=600,
+                    now=now2,
+                    repair_gaps=True,  # type: ignore[arg-type]
+                )
+                assert full_calls["n"] == after_r1, "clean tick must use index-only fast path"
+                tuples2 = await _recent_window_tuples(session, cids[1], "1m", limit=2000)
+                py2 = summarize_stored_window(tuples2, "1m", reference_candles=[], now=now2)
+                got2 = r2["validation"].as_dict()
+                got2["issues"] = []
+                assert got2 == py2.as_dict()
+
+            # Next tick (t+2m) injects a 5,000x volume spike -> fast path must bail out to full
+            # summary and detect ABNORMAL_VOLUME exactly like the Python reference.
+            now3 = now + timedelta(minutes=2)
+
+            class SpikeClient(GapClient):
+                async def klines(self, symbol, interval, *, start_time=None, end_time=None, limit=1000, **kw):
+                    s = datetime.fromtimestamp(start_time / 1000, tz=UTC) if start_time else now2
+                    out = []
+                    cur = s
+                    while cur <= now3:
+                        vol = "50000" if cur == now2.replace(second=0) else "10"
+                        out.append(bar(cur, vol=vol, closed=cur + timedelta(minutes=1) <= now3))
+                        cur += timedelta(minutes=1)
+                    return out
+
+            async with db.session() as session:
+                c2 = await session.get(Contract, cids[1])
+                assert c2 is not None
+                r3 = await sync_candles(
+                    session,
+                    SpikeClient(),
+                    c2,
+                    "1m",
+                    target_bars=600,
+                    now=now3,
+                    repair_gaps=True,  # type: ignore[arg-type]
+                )
+                assert full_calls["n"] == after_r1 + 1, "volume spike must fall back to full median scan"
+                tuples3 = await _recent_window_tuples(session, cids[1], "1m", limit=2000)
+                py3 = summarize_stored_window(tuples3, "1m", reference_candles=[], now=now3)
+                assert r3["validation"].as_dict() == py3.as_dict()
+                assert r3["validation"].abnormal_volume_count == 1
+        finally:
+            col_mod._stored_window_summary_pg = orig_full  # type: ignore[assignment]
     finally:
         async with db.session() as session:
             if cids:

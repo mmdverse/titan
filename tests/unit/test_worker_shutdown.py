@@ -126,10 +126,12 @@ async def test_pg_dead_owner_lease_is_reclaimed_immediately_and_live_owner_exclu
             row = await session.scalar(select(JobLock).where(JobLock.job_name == name))
             assert row is not None and row.owner_id == "worker-B"
 
-        # 2) Live holder excludes a second worker EVEN IF its row disappears or expires.
+        # 2) Live holder excludes a second worker EVEN IF its row disappears or expires,
+        #    and excludes same-manager re-entrancy (bootstrap + cron on one JobLockManager).
         async with db.session() as session:
             await session.execute(delete(JobLock).where(JobLock.job_name == name))
         assert await a.acquire(name, ttl_seconds=180) is False
+        assert await b.acquire(name, ttl_seconds=180) is False
 
         # 3) Simulated SIGKILL / connection loss: aclose() drops B's PG session WITHOUT release().
         await b.aclose()
