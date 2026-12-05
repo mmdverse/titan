@@ -162,6 +162,7 @@ def signal_outcome(
     realized_pnl: Any = None,
     final: bool = False,
     tick_size: Any = None,
+    uncertain_entry: bool = False,
 ) -> str:
     direction_fa = "لانگ" if direction.upper() in {"LONG", "BUY"} else "شورت"
     normalized = event.upper()
@@ -191,7 +192,15 @@ def signal_outcome(
         lines.append(f"{pnl_label}: <b>{price(pnl_value)} USDT</b>")
         if final:
             result = "سود" if pnl_value > 0 else "زیان" if pnl_value < 0 else "سربه‌سر"
-    lines.append(f"نتیجه معامله: <b>{result}</b>")
+    if uncertain_entry:
+        if normalized.startswith("TP"):
+            lines[0] = "<b>🔔 قیمت به محدودهٔ هدف رسید</b>"
+        elif normalized in {"STOP_LOSS", "STOPPED", "LOSS"}:
+            lines[0] = "<b>🔔 قیمت به محدودهٔ حد ضرر رسید</b>"
+        lines.append("نتیجه معامله: <b>نامشخص</b>")
+        lines.append("⚠️ ترتیب یا زمان ورود از دادهٔ کندلی مشخص نیست؛ این پیام فقط برخورد قیمت را گزارش می‌کند.")
+    else:
+        lines.append(f"نتیجه معامله: <b>{result}</b>")
     return "\n".join(lines)
 
 

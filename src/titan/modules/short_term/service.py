@@ -513,8 +513,14 @@ async def _advance_checkpointed_lifecycle(
                         if row.direction == "LONG"
                         else high >= float(row.stop_loss)
                     )
+                    target_touched = (
+                        high >= float(row.tp1) if row.direction == "LONG" else low <= float(row.tp1)
+                    )
                     if stop_touched:
                         context["lifecycle_uncertain_entry"] = "ENTRY_AND_STOP_SAME_BAR"
+                    elif target_touched:
+                        # OHLC does not reveal whether entry preceded the target.
+                        context["lifecycle_uncertain_entry"] = "ENTRY_AND_TARGET_SAME_BAR"
                 row.status = "ACTIVE"
                 counts["activated"] += 1
             else:

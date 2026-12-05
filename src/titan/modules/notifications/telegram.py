@@ -61,6 +61,26 @@ def _safe_error(exc: Exception, token: str) -> str:
     return text[:1000]
 
 
+def _telegram_http_error(response: httpx.Response) -> str:
+    """Classify known Telegram errors without storing response text or credentials."""
+    try:
+        description = str(response.json().get("description", "")).lower()
+    except (ValueError, AttributeError):
+        description = ""
+    reasons = (
+        ("parse entities", "parse_entities"),
+        ("message to be replied not found", "reply_not_found"),
+        ("reply message not found", "reply_not_found"),
+        ("message thread not found", "thread_not_found"),
+        ("chat not found", "chat_not_found"),
+        ("message is too long", "message_too_long"),
+        ("not enough rights", "insufficient_rights"),
+        ("bot was blocked", "bot_blocked"),
+    )
+    reason = next((name for phrase, name in reasons if phrase in description), "unclassified")
+    return f"Telegram HTTP {response.status_code}: {reason}"
+
+
 async def get_notification_settings(
     session: AsyncSession, settings: Settings
 ) -> dict[str, NotificationSetting]:
@@ -225,6 +245,8 @@ async def _deliver(
                                 retry_after = 2
                             await asyncio.sleep(min(max(retry_after, 1), 30) + 0.2)
                             continue
+                        if response.status_code >= 400:
+                            raise RuntimeError(_telegram_http_error(response))
                         response.raise_for_status()
                         response_body = response.json()
                         if not response_body.get("ok"):
@@ -637,11 +659,7 @@ async def notify_short_term_transition(
             exit_price=target_prices.get(status),
             timeframe=row.timeframe,
             tick_size=contract.tick_size,
-        )
-        + (
-            "\n\n⚠️ زمان دقیق ورود از دادهٔ کندلی مشخص نیست؛ این پیام فقط برخورد قیمت را گزارش می‌کند."
-            if (row.context or {}).get("lifecycle_uncertain_entry")
-            else ""
+            uncertain_entry=bool((row.context or {}).get("lifecycle_uncertain_entry")),
         ),
         payload={
             "signal_id": row.id,

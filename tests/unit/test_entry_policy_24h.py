@@ -166,3 +166,30 @@ async def test_stop_in_delivery_bar_is_uncertain_not_fake_stop_outcome(database)
         assert row.context["lifecycle_uncertain_entry"] == "STOP_IN_DELIVERY_BAR"
         events = (await session.scalars(select(ShortTermLifecycleEvent))).all()
         assert len(events) == 1 and events[0].status == "INVALIDATED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+async def test_same_bar_entry_and_target_is_not_proven_profit(database, direction):
+    from dataclasses import replace
+
+    start = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(minutes=4)
+    candidate = _candidate(start)
+    if direction == "SHORT":
+        candidate = replace(candidate, direction="SHORT", stop_loss=110, tp1=95, tp2=90, tp3=85)
+    async with database.session() as session:
+        contract = await _contract(session, symbol=f"AMBIG-TARGET-{direction}-SWAP-USDT")
+        row = await _persist_candidate(session, contract, candidate)
+        assert row is not None
+        row.notified_at = start
+        await session.flush()
+        signal_id = row.id
+        if direction == "LONG":
+            session.add(_bar(contract.id, start, 99, 116, 115, 100))
+        else:
+            session.add(_bar(contract.id, start, 84, 102, 85, 101))
+    await update_short_term_lifecycle(database, now=start + timedelta(minutes=2))
+    async with database.session() as session:
+        row = await session.get(ShortTermSignal, signal_id)
+        assert row is not None and row.status == "TP3_HIT"
+        assert row.context["lifecycle_uncertain_entry"] == "ENTRY_AND_TARGET_SAME_BAR"

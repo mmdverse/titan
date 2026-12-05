@@ -190,3 +190,50 @@ def test_origin_message_ids_are_mapped_per_chat() -> None:
         SimpleNamespace(chat_id="200", telegram_message_id="88"),
     ]
     assert _origin_reply_map(rows, [200, 300, 100]) == {200: 88, 100: 45}
+
+
+def test_uncertain_outcome_is_not_claimed_as_trade_success() -> None:
+    for status in ("TP3_HIT", "STOPPED"):
+        text = signal_outcome(
+            direction="SHORT", symbol="BTC-SWAP-USDT", event=status,
+            exit_price=100, uncertain_entry=True,
+        )
+        assert "نتیجه معامله: <b>نامشخص</b>" in text
+        assert "این پیام فقط برخورد قیمت" in text
+        assert "نتیجه معامله: <b>موفق</b>" not in text
+        assert "نتیجه معامله: <b>ناموفق</b>" not in text
+
+
+def test_telegram_http_error_is_classified_without_leaking_body_or_url() -> None:
+    from titan.modules.notifications.telegram import _telegram_http_error
+
+    error = _telegram_http_error(
+        Response(400, json={"description": "Bad Request: can't parse entities SECRET"})
+    )
+    assert error == "Telegram HTTP 400: parse_entities"
+    assert "SECRET" not in error
+    assert _telegram_http_error(Response(400, json={"description": "Bad Request: unknown SECRET"})) == (
+        "Telegram HTTP 400: unclassified"
+    )
+    assert _telegram_http_error(Response(500, content=b"not json")) == "Telegram HTTP 500: unclassified"
+
+
+async def test_delivery_records_safe_telegram_response_class(settings, database) -> None:
+    configured = settings.model_copy(
+        update={"telegram_enabled": True, "telegram_bot_token": "test-token", "telegram_chat_ids": [12345]}
+    )
+    async with database.session() as session:
+        async with respx.mock:
+            respx.post("https://api.telegram.org/bottest-token/sendMessage").mock(
+                return_value=Response(
+                    400, json={"description": "Bad Request: message to be replied not found"}
+                )
+            )
+            result = await _deliver(
+                session, configured, dedupe_key="debug-failure", message_type="SHORT_TERM_OUTCOME",
+                text="test", payload={}, chat_ids=[12345], reply_to_by_chat={12345: 812},
+            )
+        row = await session.scalar(select(TelegramDelivery))
+        assert result["deliveries"][0]["status"] == "FAILED"
+        assert row is not None and row.error == "Telegram HTTP 400: reply_not_found"
+        assert "test-token" not in row.error
