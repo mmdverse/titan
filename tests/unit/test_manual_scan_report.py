@@ -63,3 +63,5 @@ async def test_manual_and_scheduled_scan_use_one_shared_lock(database):
     finally:
         finish.set()
         await task
+        await scheduled.aclose()
+        await manual.aclose()

@@ -65,6 +65,7 @@ async def test_shutdown_releases_postgres_lease_if_configured():
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        await worker.locks.aclose()
         await worker.client.close()
         await worker.database.dispose()
 
@@ -89,3 +90,97 @@ async def test_shutdown_refuses_queued_jobs(database, settings):
             await session.scalar(select(JobLock).where(JobLock.job_name == "queued-after-shutdown")) is None
         )
     await worker.client.close()
+
+
+@pytest.mark.asyncio
+async def test_pg_dead_owner_lease_is_reclaimed_immediately_and_live_owner_excludes():
+    import os
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from sqlalchemy import delete
+
+    from titan.core.config import Settings
+    from titan.db.session import Database
+
+    url = os.getenv("TITAN_TEST_PG_URL")
+    if not url:
+        pytest.skip("disposable PostgreSQL URL not configured")
+    db = Database(Settings(environment="test", database_url=url))
+    name = f"crash-lock-{uuid4().hex[:12]}"
+    a = JobLockManager(db, owner_id="worker-A")
+    b = JobLockManager(db, owner_id="worker-B")
+    try:
+        # 1) Orphaned unexpired row from a dead container (acquired 2 min ago, TTL 30 min).
+        async with db.session() as session:
+            session.add(
+                JobLock(
+                    job_name=name,
+                    owner_id="dead-container",
+                    acquired_at=datetime.now(tz=UTC) - timedelta(minutes=2),
+                    expires_at=datetime.now(tz=UTC) + timedelta(minutes=28),
+                )
+            )
+        assert await b.acquire(name, ttl_seconds=180) is True
+        async with db.session() as session:
+            row = await session.scalar(select(JobLock).where(JobLock.job_name == name))
+            assert row is not None and row.owner_id == "worker-B"
+
+        # 2) Live holder excludes a second worker EVEN IF its row disappears or expires.
+        async with db.session() as session:
+            await session.execute(delete(JobLock).where(JobLock.job_name == name))
+        assert await a.acquire(name, ttl_seconds=180) is False
+
+        # 3) Simulated SIGKILL / connection loss: aclose() drops B's PG session WITHOUT release().
+        await b.aclose()
+        assert await a.acquire(name, ttl_seconds=180) is True
+        async with db.session() as session:
+            row = await session.scalar(select(JobLock).where(JobLock.job_name == name))
+            assert row is not None and row.owner_id == "worker-A"
+        await a.release(name)
+        assert await b.acquire(name, ttl_seconds=180) is True
+        await b.release(name)
+        async with db.session() as session:
+            assert await session.scalar(select(JobLock).where(JobLock.job_name == name)) is None
+    finally:
+        async with db.session() as session:
+            await session.execute(delete(JobLock).where(JobLock.job_name == name))
+        await a.aclose()
+        await b.aclose()
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_release_row_cleanup_failure_does_not_mask_job_error(database, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.exc import OperationalError
+
+    from titan.workers.locks import run_tracked_job
+
+    locks = JobLockManager(database, owner_id="flaky-pool")
+    real_session = database.session
+    calls = {"n": 0}
+
+    @asynccontextmanager
+    async def flaky_session():
+        calls["n"] += 1
+        # acquire(#1) ok; JobRun insert(#2) ok; raise inside operation; JobRun FAILED(#3) fails;
+        # release(#4) fails too -> original RuntimeError must still propagate unchanged.
+        if calls["n"] >= 3:
+            raise OperationalError("SELECT 1", {}, Exception("QueuePool timeout"))
+        async with real_session() as s:
+            yield s
+
+    monkeypatch.setattr(database, "session", flaky_session)
+
+    async def boom():
+        raise RuntimeError("original-job-error")
+
+    with pytest.raises(RuntimeError, match="original-job-error"):
+        await run_tracked_job(database, locks, "flaky-release-job", boom, ttl_seconds=60)
+    monkeypatch.setattr(database, "session", real_session)
+    async with database.session() as session:
+        from sqlalchemy import delete
+
+        await session.execute(delete(JobLock).where(JobLock.job_name == "flaky-release-job"))

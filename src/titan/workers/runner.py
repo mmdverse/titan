@@ -119,7 +119,7 @@ class TitanWorker:
             "shared-market-data",
             lambda: sync_shared_market_data(self.database, self.client, self.settings),
             self.settings.market_data_sync_interval_seconds,
-            1800,
+            max(180, self.settings.market_data_sync_interval_seconds * 3),
             cron_second="2",
             default_seconds=60,
         )
@@ -185,7 +185,7 @@ class TitanWorker:
             "asset-scoring",
             lambda: score_assets(self.database, self.client),
             self.settings.core_analysis_interval_seconds,
-            1800,
+            max(600, self.settings.core_analysis_interval_seconds * 2),
             cron_minute="*/5",
             cron_second="48",
             default_seconds=300,
@@ -246,7 +246,7 @@ class TitanWorker:
         )
         for name, function in steps:
             try:
-                await run_tracked_job(self.database, self.locks, name, function, ttl_seconds=1800)
+                await run_tracked_job(self.database, self.locks, name, function, ttl_seconds=600)
             except Exception as exc:
                 self.log.error("bootstrap_step_failed", step=name, error=str(exc))
 
@@ -293,6 +293,7 @@ class TitanWorker:
                     try:
                         await TelegramCommandBot(self.settings, bot_db, bot_client, bot_locks).run()
                     finally:
+                        await bot_locks.aclose()
                         await bot_client.close()
                         await bot_db.dispose()
 
@@ -317,6 +318,7 @@ class TitanWorker:
             self.scheduler.pause()
             await self._cancel_running_jobs()
             self.scheduler.shutdown(wait=False)
+            await self.locks.aclose()
             await self.client.close()
             await self.database.dispose()
             self.log.info("worker_stopped")

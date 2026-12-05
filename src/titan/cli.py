@@ -91,6 +91,7 @@ async def command_scan(settings: Settings, include_oi: bool) -> dict[str, Any]:
             )
             return {"universe": universe, "snapshot": snapshot}
     finally:
+        await locks.aclose()
         await database.dispose()
 
 
@@ -107,6 +108,7 @@ async def command_score(settings: Settings) -> dict[str, Any]:
                 ttl_seconds=1800,
             )
     finally:
+        await locks.aclose()
         await database.dispose()
 
 
@@ -503,6 +505,7 @@ def main() -> None:
                 async with ToobitPublicClient(settings) as client:
                     await TelegramCommandBot(settings, database, client, locks).run()
             finally:
+                await locks.aclose()
                 await database.dispose()
 
         asyncio.run(run_bot())
