@@ -237,7 +237,8 @@ async def scan_contract_short_term(
         health[timeframe] = frame_health
         if frame is not None:
             frames[timeframe] = frame
-    mtf = multi_timeframe_context(frames)
+    bias_cache: dict[int, dict[str, Any]] = {}
+    mtf = multi_timeframe_context(frames, bias_cache=bias_cache)
     created: list[ShortTermSignal] = []
     rejected: list[dict[str, Any]] = []
     for timeframe in selected:
@@ -247,7 +248,7 @@ async def scan_contract_short_term(
         higher_frames = {
             name: value for name, value in frames.items() if INTERVAL_MS[name] > INTERVAL_MS[timeframe]
         }
-        higher = multi_timeframe_context(higher_frames)
+        higher = multi_timeframe_context(higher_frames, bias_cache=bias_cache)
         bias = float(higher["bias_score"]) if higher["available"] else 0.0
         candidates = detect_short_term_setups(frame, timeframe, higher_timeframe_bias=bias)
         passing = [

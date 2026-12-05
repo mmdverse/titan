@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from titan.exchange.toobit.client import INTERVAL_MS
-from titan.modules.intelligence.indicators import adx, atr, ema, macd, rsi
+from titan.modules.intelligence.indicators import adx, atr, ema, macd, rsi, true_range
 
 SHORT_TERM_TIMEFRAMES = ("1m", "3m", "5m", "15m", "30m", "1h", "4h")
 
@@ -52,21 +52,39 @@ def _points(condition: bool, value: float) -> float:
     return value if condition else 0.0
 
 
-def _score_setup(
-    frame: pd.DataFrame,
-    *,
-    setup: str,
-    direction: str,
-    timeframe: str,
-    higher_bias: float,
-) -> SetupCandidate | None:
+@dataclass(frozen=True, slots=True)
+class _SetupFrame:
+    """Frame-invariant indicator values computed once per closed candle window."""
+
+    observed_at: datetime
+    price: float
+    current_open: float
+    candle_range: float
+    close_location: float
+    values: dict[str, float]
+    relative_volume: float
+    recent_low: float
+    recent_high: float
+    prior_high: float
+    prior_low: float
+    high_prev2: float
+    low_prev2: float
+    low_tail: np.ndarray
+    high_tail: np.ndarray
+    ema21_tail: np.ndarray
+    ema50_tail: np.ndarray
+
+
+def _prepare_setup_frame(frame: pd.DataFrame) -> _SetupFrame | None:
     if len(frame) < 210:
         return None
     close = frame["close"]
     high = frame["high"]
     low = frame["low"]
     volume = frame["volume"]
-    current = frame.iloc[-1]
+    current_high = float(high.iloc[-1])
+    current_low = float(low.iloc[-1])
+    current_open = float(frame["open"].iloc[-1])
     price = float(close.iloc[-1])
     if price <= 0:
         return None
@@ -76,8 +94,9 @@ def _score_setup(
     ema50 = ema(close, 50)
     ema200 = ema(close, 200)
     rsi14 = rsi(close, 14)
-    atr14 = atr(frame, 14)
-    adx14 = adx(frame, 14)
+    tr = true_range(frame)
+    atr14 = atr(frame, 14, _tr=tr)
+    adx14 = adx(frame, 14, _tr=tr)
     macd_frame = macd(close)
     values = {
         "ema9": _finite(ema9.iloc[-1]),
@@ -95,15 +114,55 @@ def _score_setup(
     }
     if values["atr"] <= 0 or values["ema200"] <= 0:
         return None
-    long = direction == "LONG"
-    candle_range = max(float(current["high"] - current["low"]), 1e-12)
-    close_location = (price - float(current["low"])) / candle_range
+    candle_range = max(current_high - current_low, 1e-12)
+    close_location = (price - current_low) / candle_range
     average_volume = float(volume.iloc[-21:-1].mean())
     relative_volume = float(volume.iloc[-1]) / average_volume if average_volume > 0 else 0.0
-    recent_low = float(low.iloc[-10:].min())
-    recent_high = float(high.iloc[-10:].max())
-    prior_high = float(high.iloc[-21:-1].max())
-    prior_low = float(low.iloc[-21:-1].min())
+    observed_at = frame.index[-1]
+    if isinstance(observed_at, pd.Timestamp):
+        observed_at = observed_at.to_pydatetime()
+    return _SetupFrame(
+        observed_at=observed_at,
+        price=price,
+        current_open=current_open,
+        candle_range=candle_range,
+        close_location=close_location,
+        values=values,
+        relative_volume=relative_volume,
+        recent_low=float(low.iloc[-10:].min()),
+        recent_high=float(high.iloc[-10:].max()),
+        prior_high=float(high.iloc[-21:-1].max()),
+        prior_low=float(low.iloc[-21:-1].min()),
+        high_prev2=float(high.iloc[-2]),
+        low_prev2=float(low.iloc[-2]),
+        low_tail=low.to_numpy(dtype=float)[-4:-1],
+        high_tail=high.to_numpy(dtype=float)[-4:-1],
+        ema21_tail=ema21.to_numpy(dtype=float)[-4:-1],
+        ema50_tail=ema50.to_numpy(dtype=float)[-4:-1],
+    )
+
+
+def _score_setup(
+    frame: pd.DataFrame | _SetupFrame,
+    *,
+    setup: str,
+    direction: str,
+    timeframe: str,
+    higher_bias: float,
+) -> SetupCandidate | None:
+    prep = _prepare_setup_frame(frame) if isinstance(frame, pd.DataFrame) else frame
+    if prep is None:
+        return None
+    values = prep.values
+    price = prep.price
+    candle_range = prep.candle_range
+    close_location = prep.close_location
+    relative_volume = prep.relative_volume
+    recent_low = prep.recent_low
+    recent_high = prep.recent_high
+    prior_high = prep.prior_high
+    prior_low = prep.prior_low
+    long = direction == "LONG"
 
     trend = 0.0
     trend += _points(values["ema9"] > values["ema21"] if long else values["ema9"] < values["ema21"], 8)
@@ -135,22 +194,20 @@ def _score_setup(
         trend_ok = values["ema21"] > values["ema50"] if long else values["ema21"] < values["ema50"]
         if not trend_ok or values["adx"] < 15:
             return None
-        recent = frame.iloc[-4:-1]
-        offsets = (-4, -3, -2)
         if long:
             pullback = any(
-                float(row["low"]) <= float(ema21.iloc[offset]) * 1.001
-                or float(row["low"]) <= float(ema50.iloc[offset]) * 1.002
-                for offset, (_, row) in zip(offsets, recent.iterrows(), strict=True)
+                float(prep.low_tail[i]) <= float(prep.ema21_tail[i]) * 1.001
+                or float(prep.low_tail[i]) <= float(prep.ema50_tail[i]) * 1.002
+                for i in range(3)
             )
-            rejection = price > values["ema9"] and price > float(current["open"]) and close_location >= 0.6
+            rejection = price > values["ema9"] and price > prep.current_open and close_location >= 0.6
         else:
             pullback = any(
-                float(row["high"]) >= float(ema21.iloc[offset]) * 0.999
-                or float(row["high"]) >= float(ema50.iloc[offset]) * 0.998
-                for offset, (_, row) in zip(offsets, recent.iterrows(), strict=True)
+                float(prep.high_tail[i]) >= float(prep.ema21_tail[i]) * 0.999
+                or float(prep.high_tail[i]) >= float(prep.ema50_tail[i]) * 0.998
+                for i in range(3)
             )
-            rejection = price < values["ema9"] and price < float(current["open"]) and close_location <= 0.4
+            rejection = price < values["ema9"] and price < prep.current_open and close_location <= 0.4
         if not pullback or not rejection:
             return None
         structure = 15 + _points(close_location >= 0.7 if long else close_location <= 0.3, 10)
@@ -168,7 +225,7 @@ def _score_setup(
         rsi_band = 52 <= values["rsi"] <= 72 if long else 28 <= values["rsi"] <= 48
         if not (aligned and price_ok and hist_ok and rsi_band):
             return None
-        structure = 10 + _points(price > float(high.iloc[-2]) if long else price < float(low.iloc[-2]), 10)
+        structure = 10 + _points(price > prep.high_prev2 if long else price < prep.low_prev2, 10)
         reasons.append("EMA/MACD momentum continuation with RSI in a non-exhausted band")
     else:
         raise ValueError(f"unsupported short-term setup: {setup}")
@@ -216,9 +273,7 @@ def _score_setup(
             f"Higher-timeframe directional bias {directional_bias:+.2f}",
         ]
     )
-    observed_at = frame.index[-1]
-    if isinstance(observed_at, pd.Timestamp):
-        observed_at = observed_at.to_pydatetime()
+    observed_at = prep.observed_at
     interval_ms = INTERVAL_MS[timeframe]
     return SetupCandidate(
         setup=setup,
@@ -264,12 +319,15 @@ def detect_short_term_setups(
     required = {"open", "high", "low", "close", "volume"}
     if not required.issubset(frame.columns) or len(frame) < 210:
         return []
+    prep = _prepare_setup_frame(frame)
+    if prep is None:
+        return []
     candidates: list[SetupCandidate] = []
     for direction in ("LONG", "SHORT"):
         directional: list[SetupCandidate] = []
         for setup in ("TREND_PULLBACK", "BREAKOUT", "MOMENTUM"):
             candidate = _score_setup(
-                frame,
+                prep,
                 setup=setup,
                 direction=direction,
                 timeframe=timeframe,

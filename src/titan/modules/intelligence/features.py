@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.db.models import Contract, MarketRegime
-from titan.modules.intelligence.indicators import adx, atr, ema, rsi
+from titan.modules.intelligence.indicators import adx, atr, ema, rsi, true_range
 from titan.modules.intelligence.regime import REGIMES, RegimeResult, detect_regime
 from titan.modules.market_data.collector import candles_to_frame, recent_candles
 from titan.modules.market_data.validation import validate_candles
@@ -33,8 +33,9 @@ def timeframe_bias(frame: pd.DataFrame) -> dict[str, Any]:
     ema50 = ema(close, 50)
     ema200 = ema(close, 200)
     rsi14 = rsi(close, 14)
-    atr14 = atr(frame, 14)
-    adx14 = adx(frame, 14)
+    tr = true_range(frame)
+    atr14 = atr(frame, 14, _tr=tr)
+    adx14 = adx(frame, 14, _tr=tr)
     current_close = float(close.iloc[-1])
     current_ema20 = float(ema20.iloc[-1])
     current_ema50 = float(ema50.iloc[-1])
@@ -64,10 +65,27 @@ def timeframe_bias(frame: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def multi_timeframe_context(frames: dict[str, pd.DataFrame]) -> dict[str, Any]:
-    """Combine available timeframes without inventing missing higher-timeframe context."""
+def multi_timeframe_context(
+    frames: dict[str, pd.DataFrame], *, bias_cache: dict[int, dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Combine available timeframes without inventing missing higher-timeframe context.
+
+    ``bias_cache`` lets a caller scanning multiple lower timeframes reuse each frame's
+    immutable closed-bar ``timeframe_bias`` snapshot instead of recomputing indicators
+    on overlapping higher-timeframe subsets (36 -> 8 evaluations per contract).
+    """
     weights = {"1d": 0.35, "4h": 0.30, "1h": 0.20, "15m": 0.10, "5m": 0.05}
-    snapshots = {timeframe: timeframe_bias(frame) for timeframe, frame in frames.items()}
+    if bias_cache is None:
+        snapshots = {timeframe: timeframe_bias(frame) for timeframe, frame in frames.items()}
+    else:
+        snapshots = {}
+        for timeframe, frame in frames.items():
+            key = id(frame)
+            snapshot = bias_cache.get(key)
+            if snapshot is None:
+                snapshot = timeframe_bias(frame)
+                bias_cache[key] = snapshot
+            snapshots[timeframe] = snapshot
     weighted_sum = 0.0
     available_weight = 0.0
     for timeframe, weight in weights.items():

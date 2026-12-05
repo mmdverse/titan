@@ -86,23 +86,21 @@ def roc(close: pd.Series, length: int = 12) -> pd.Series:
 
 def true_range(frame: pd.DataFrame) -> pd.Series:
     _require_columns(frame, "high", "low", "close")
-    previous_close = frame["close"].shift(1)
-    return (
-        pd.concat(
-            [
-                frame["high"] - frame["low"],
-                (frame["high"] - previous_close).abs(),
-                (frame["low"] - previous_close).abs(),
-            ],
-            axis=1,
-        )
-        .max(axis=1)
-        .rename("true_range")
-    )
+    # np.fmax matches DataFrame.max(axis=1, skipna=True): at bar 0, prev_close is NaN so
+    # fmax(high - low, NaN) == high - low. Avoids pd.concat(axis=1) + 4 temporary Series
+    # on every ATR/ADX call (hot path in short-term scanning).
+    high = frame["high"].to_numpy(dtype=float)
+    low = frame["low"].to_numpy(dtype=float)
+    close = frame["close"].to_numpy(dtype=float)
+    previous_close = np.empty_like(close)
+    previous_close[0] = np.nan
+    previous_close[1:] = close[:-1]
+    values = np.fmax(high - low, np.fmax(np.abs(high - previous_close), np.abs(low - previous_close)))
+    return pd.Series(values, index=frame.index, name="true_range")
 
 
-def atr(frame: pd.DataFrame, length: int = 14) -> pd.Series:
-    return rma(true_range(frame), length).rename(f"atr_{length}")
+def atr(frame: pd.DataFrame, length: int = 14, *, _tr: pd.Series | None = None) -> pd.Series:
+    return rma(true_range(frame) if _tr is None else _tr, length).rename(f"atr_{length}")
 
 
 def cci(frame: pd.DataFrame, length: int = 20) -> pd.Series:
@@ -122,15 +120,15 @@ def williams_r(frame: pd.DataFrame, length: int = 14) -> pd.Series:
     return (-100 * (highest - frame["close"]) / (highest - lowest).replace(0, np.nan)).rename("williams_r")
 
 
-def adx(frame: pd.DataFrame, length: int = 14) -> pd.DataFrame:
+def adx(frame: pd.DataFrame, length: int = 14, *, _tr: pd.Series | None = None) -> pd.DataFrame:
     _require_columns(frame, "high", "low", "close")
     up_move = frame["high"].diff()
     down_move = -frame["low"].diff()
     plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=frame.index)
     minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=frame.index)
-    true_range_rma = rma(true_range(frame), length)
-    plus_di = 100 * rma(plus_dm, length) / true_range_rma.replace(0, np.nan)
-    minus_di = 100 * rma(minus_dm, length) / true_range_rma.replace(0, np.nan)
+    true_range_rma = rma(true_range(frame) if _tr is None else _tr, length).replace(0, np.nan)
+    plus_di = 100 * rma(plus_dm, length) / true_range_rma
+    minus_di = 100 * rma(minus_dm, length) / true_range_rma
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     return pd.DataFrame({"adx": rma(dx, length), "plus_di": plus_di, "minus_di": minus_di})
 
