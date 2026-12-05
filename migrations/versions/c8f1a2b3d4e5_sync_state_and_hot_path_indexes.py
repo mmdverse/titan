@@ -5,9 +5,11 @@ Revises: 5b37d9ac8421
 """
 
 from collections.abc import Sequence
+import time
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from titan.db.base import BigIntId
 from titan.db.models import JSONType
@@ -17,56 +19,106 @@ down_revision: str | None = "5b37d9ac8421"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+_CREATE_CONCURRENT_INDEXES: list[tuple[str, str]] = [
+    (
+        "ix_candles_open_time_brin",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_candles_open_time_brin "
+        "ON market_candles USING brin (open_time) WITH (pages_per_range = 32)",
+    ),
+    (
+        "ix_tickers_observed_at_brin",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_tickers_observed_at_brin "
+        "ON market_tickers USING brin (observed_at) WITH (pages_per_range = 32)",
+    ),
+    (
+        "ix_oi_observed_at",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_oi_observed_at ON open_interest_history (observed_at)",
+    ),
+    (
+        "ix_dq_contract_time",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_dq_contract_time "
+        "ON data_quality_reports (contract_id, observed_at)",
+    ),
+    (
+        "ix_dq_observed_at_brin",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_dq_observed_at_brin "
+        "ON data_quality_reports USING brin (observed_at) WITH (pages_per_range = 32)",
+    ),
+    (
+        "ix_telegram_retry_status",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_telegram_retry_status "
+        "ON telegram_deliveries (status, created_at) "
+        "WHERE status IN ('PENDING', 'FAILED', 'RETRYABLE', 'LEASED')",
+    ),
+    (
+        "ix_asset_scores_contract_time",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_asset_scores_contract_time "
+        "ON asset_scores (contract_id, observed_at)",
+    ),
+    (
+        "ix_asset_rankings_contract_time",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_asset_rankings_contract_time "
+        "ON asset_rankings (contract_id, observed_at)",
+    ),
+    (
+        "ix_regimes_contract_tf_time",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_regimes_contract_tf_time "
+        "ON market_regimes (contract_id, timeframe, observed_at)",
+    ),
+    (
+        "ix_rotation_core_contract_time",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_rotation_core_contract_time "
+        "ON asset_rotation_history (to_tier, contract_id, observed_at)",
+    ),
+]
+
+_DROP_REDUNDANT_INDEXES = [
+    "ix_atl_history_lookup",
+    "ix_open_interest_history_contract_id",
+    "ix_data_quality_reports_contract_id",
+    "ix_asset_scores_contract_id",
+    "ix_asset_rankings_contract_id",
+    "ix_market_regimes_contract_id",
+]
+
+
+def _drop_if_invalid(index_name: str) -> None:
+    invalid = (
+        op.get_bind()
+        .exec_driver_sql(
+            "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = %s AND NOT i.indisvalid",
+            (index_name,),
+        )
+        .first()
+    )
+    if invalid:
+        op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+
+
+def _run_concurrent(sql: str, *, index_name: str | None = None, attempts: int = 3) -> None:
+    """Run CONCURRENTLY DDL, cleaning up invalid leftovers and retrying brief lock contention."""
+    if index_name is not None:
+        _drop_if_invalid(index_name)
+    for attempt in range(1, attempts + 1):
+        try:
+            op.execute(sql)
+            return
+        except (OperationalError, ProgrammingError):
+            if attempt >= attempts:
+                raise
+            if index_name is not None:
+                _drop_if_invalid(index_name)
+            time.sleep(2)
+
 
 def _create_indexes(concurrently: bool) -> None:
     if concurrently:
-        op.execute("SET lock_timeout = '5s'")
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_candles_open_time_brin "
-            "ON market_candles USING brin (open_time) WITH (pages_per_range = 32)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_tickers_observed_at_brin "
-            "ON market_tickers USING brin (observed_at) WITH (pages_per_range = 32)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_oi_observed_at ON open_interest_history (observed_at)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_dq_contract_time "
-            "ON data_quality_reports (contract_id, observed_at)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_dq_observed_at_brin "
-            "ON data_quality_reports USING brin (observed_at) WITH (pages_per_range = 32)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_telegram_retry_status "
-            "ON telegram_deliveries (status, created_at) "
-            "WHERE status IN ('PENDING', 'FAILED', 'RETRYABLE', 'LEASED')"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_asset_scores_contract_time "
-            "ON asset_scores (contract_id, observed_at)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_asset_rankings_contract_time "
-            "ON asset_rankings (contract_id, observed_at)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_regimes_contract_tf_time "
-            "ON market_regimes (contract_id, timeframe, observed_at)"
-        )
-        op.execute(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_rotation_core_contract_time "
-            "ON asset_rotation_history (to_tier, contract_id, observed_at)"
-        )
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_atl_history_lookup")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_open_interest_history_contract_id")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_data_quality_reports_contract_id")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_asset_scores_contract_id")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_asset_rankings_contract_id")
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS ix_market_regimes_contract_id")
+        op.execute("SET lock_timeout = '10s'")
+        for name, sql in _CREATE_CONCURRENT_INDEXES:
+            _run_concurrent(sql, index_name=name)
+        for name in _DROP_REDUNDANT_INDEXES:
+            _run_concurrent(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
         return
 
     op.create_index(
@@ -182,8 +234,13 @@ def _drop_indexes(concurrently: bool) -> None:
     op.drop_index("ix_candles_open_time_brin", table_name="market_candles")
 
 
+def _ensure_table(name: str, *columns: sa.Column) -> None:
+    if not sa.inspect(op.get_bind()).has_table(name):
+        op.create_table(name, *columns)
+
+
 def upgrade() -> None:
-    op.create_table(
+    _ensure_table(
         "candle_sync_state",
         sa.Column("contract_id", BigIntId, sa.ForeignKey("contracts.id"), primary_key=True),
         sa.Column("timeframe", sa.String(8), primary_key=True),
@@ -197,7 +254,7 @@ def upgrade() -> None:
         sa.Column("last_reported_at", sa.DateTime(timezone=True)),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
-    op.create_table(
+    _ensure_table(
         "timeframe_sync_state",
         sa.Column("timeframe", sa.String(8), primary_key=True),
         sa.Column("last_clean_observed_at", sa.DateTime(timezone=True)),
@@ -205,8 +262,7 @@ def upgrade() -> None:
         sa.Column("last_failed_count", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
-
-    op.create_table(
+    _ensure_table(
         "runtime_state",
         sa.Column("key", sa.String(64), primary_key=True),
         sa.Column("value", JSONType, nullable=False),
@@ -229,6 +285,7 @@ def upgrade() -> None:
             FROM market_candles
             WHERE is_closed IS TRUE
             ORDER BY contract_id, timeframe, open_time DESC
+            ON CONFLICT DO NOTHING
             """
         )
         op.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
@@ -246,6 +303,7 @@ def upgrade() -> None:
             FROM market_candles
             WHERE is_closed = 1
             GROUP BY contract_id, timeframe
+            ON CONFLICT DO NOTHING
             """
         )
         _create_indexes(concurrently=False)
