@@ -213,8 +213,8 @@ async def test_pg_lateral_plans_avoid_seq_scans_and_batched_retention():
                 assert count_1h == 8
                 assert count_1d == 1
         async with db.session() as session:
-            # 45d lookback from NOW - 55d covers [NOW - 100d, NOW - 55d]: all 8 retained bars.
-            stats = await _history_stats(session, NOW - timedelta(days=55))
+            # 45d lookback from NOW - 56d starts at NOW - 101d: covers all 8 retained bars at NOW - 100d - h.
+            stats = await _history_stats(session, NOW - timedelta(days=56))
             assert all(stats[cid]["bars"] == 8 for cid in contract_ids)
     finally:
         async with db.session() as session:
@@ -249,21 +249,30 @@ async def test_redis_lua_shared_bucket_enforces_bulk_subbudget():
         await b.acquire(500, priority=PRIORITY_NORMAL)  # P1 unaffected by exhausted P2 bucket
 
         fast_ns = f"{ns}-fast"
+        # Bucket capacity == per_minute: low cap 600, refill 10/s.
         c = SharedToobitRateLimiter(
-            redis_url, global_per_minute=6000, low_priority_per_minute=6000, namespace=fast_ns
+            redis_url, global_per_minute=6000, low_priority_per_minute=600, namespace=fast_ns
         )
         d = SharedToobitRateLimiter(
-            redis_url, global_per_minute=6000, low_priority_per_minute=6000, namespace=fast_ns
+            redis_url, global_per_minute=6000, low_priority_per_minute=600, namespace=fast_ns
         )
         try:
-            await c.acquire(100, priority=PRIORITY_BULK)
+            from redis.asyncio import Redis
+
+            # Instance C drains the entire 600-token low bucket.
+            await c.acquire(600, priority=PRIORITY_BULK)
+            probe = Redis.from_url(redis_url)
+            shared_low = float(await probe.hget(f"{fast_ns}:low", "tokens") or 0)
+            await probe.aclose()
+            assert shared_low < 5.0  # visible to any other client instance immediately
+
             import time
 
             started = time.monotonic()
             await d.acquire(50, priority=PRIORITY_BULK)
             elapsed = time.monotonic() - started
-            # 100/sec low refill -> 50 tokens need ~0.5s shared across both instances.
-            assert elapsed >= 0.2
+            # 50 tokens at 10/s shared refill -> instance D genuinely waits on C's consumption (~5s).
+            assert 0.5 <= elapsed < 15.0
         finally:
             await c.close()
             await d.close()
