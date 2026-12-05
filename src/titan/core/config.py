@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     toobit_rest_url: str = "https://api.toobit.com"
     toobit_ws_url: str = "wss://stream.toobit.com/quote/ws/v1"
     toobit_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
-    toobit_max_concurrency: int = Field(default=5, ge=1, le=50)
+    toobit_max_concurrency: int = Field(default=12, ge=1, le=50)
     # Global weight/min shared across worker + Telegram bot via Redis (Toobit ceiling: 3000).
     toobit_requests_per_minute: int = Field(default=2400, ge=60, le=3000)
     # Sub-budget for P2 work (higher-TF klines, OI, depth) so it can never starve P0/P1.

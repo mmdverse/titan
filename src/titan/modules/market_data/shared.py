@@ -9,8 +9,14 @@ from sqlalchemy import select
 from titan.core.config import Settings
 from titan.db.models import CandleSyncState, Contract, TimeframeSyncState
 from titan.db.session import Database
-from titan.exchange.toobit.client import ToobitPublicClient
+from titan.exchange.toobit.client import INTERVAL_MS, ToobitPublicClient
 from titan.modules.market_data.collector import sync_candles
+
+
+def _tf_scheduling_rank(timeframe: str) -> tuple[int, int]:
+    """Ingest 1m bars first so downstream consumers see fresh closes within the first seconds."""
+    lane = 0 if timeframe == "1m" else (1 if timeframe in {"3m", "5m"} else 2)
+    return (lane, INTERVAL_MS.get(timeframe, 0))
 
 
 async def sync_shared_market_candles(
@@ -38,7 +44,10 @@ async def sync_shared_market_candles(
                 )
             ).all()
         )
-    semaphore = asyncio.Semaphore(max(1, settings.toobit_max_concurrency))
+    # Actual exchange HTTP in-flight is bounded (and prioritized) by ToobitPublicClient's
+    # PriorityHttpLimiter; DB checkouts are released before network I/O. Bounding the whole
+    # DB+HTTP+DB cycle to the HTTP limit needlessly serialized ~20ms of local DB work per bar.
+    semaphore = asyncio.Semaphore(max(16, settings.toobit_max_concurrency * 2))
 
     async def sync_one(contract: Contract, timeframe: str) -> dict[str, Any]:
         async with semaphore:
@@ -75,7 +84,8 @@ async def sync_shared_market_candles(
                         "error": str(exc)[:500],
                     }
 
-    tasks = [sync_one(contract, timeframe) for contract in contracts for timeframe in timeframes]
+    ordered_timeframes = tuple(sorted(timeframes, key=_tf_scheduling_rank))
+    tasks = [sync_one(contract, timeframe) for timeframe in ordered_timeframes for contract in contracts]
     results = await asyncio.gather(*tasks)
     failed = [item for item in results if item["status"] == "FAILED"]
     await _record_timeframe_results(database, timeframes, results, observed_at=now)

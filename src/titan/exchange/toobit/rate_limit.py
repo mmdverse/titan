@@ -135,6 +135,10 @@ class SharedToobitRateLimiter:
         self.namespace = namespace
         self._redis: Any = None
         self._redis_retry_at = 0.0
+        # Lua EVAL is sub-millisecond; serializing it per client instance keeps at most 1
+        # pooled Redis connection in flight even when 1,500+ candle tasks call acquire()
+        # concurrently (previously exhausted max_connections=16 -> false "outage" cooldown).
+        self._eval_lock = asyncio.Lock()
         self.log = get_logger("toobit-rate-limit")
         # Conservative fallback: half of each budget per client instance so worker + bot <= ceiling.
         self._local_global = AsyncTokenBucket(
@@ -178,18 +182,22 @@ class SharedToobitRateLimiter:
         is_low = 1 if priority >= PRIORITY_BULK else 0
         while True:
             try:
-                allowed, wait_ms = await self._redis.eval(
-                    _LUA_ACQUIRE,
-                    2,
-                    f"{self.namespace}:global",
-                    f"{self.namespace}:low",
-                    self.global_per_minute,
-                    self.global_per_minute / 60.0,
-                    self.low_priority_per_minute,
-                    self.low_priority_per_minute / 60.0,
-                    weight,
-                    is_low,
-                )
+                async with self._eval_lock:
+                    if time.monotonic() < self._redis_retry_at:
+                        await self._acquire_local(weight, priority)
+                        return
+                    allowed, wait_ms = await self._redis.eval(
+                        _LUA_ACQUIRE,
+                        2,
+                        f"{self.namespace}:global",
+                        f"{self.namespace}:low",
+                        self.global_per_minute,
+                        self.global_per_minute / 60.0,
+                        self.low_priority_per_minute,
+                        self.low_priority_per_minute / 60.0,
+                        weight,
+                        is_low,
+                    )
             except (RedisError, OSError) as exc:
                 self._redis_retry_at = time.monotonic() + 15.0
                 self.log.warning(

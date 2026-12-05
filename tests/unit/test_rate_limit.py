@@ -112,6 +112,57 @@ async def test_redis_outage_falls_back_to_local_bucket_with_cooldown(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_redis_eval_is_serialized_under_high_concurrency(monkeypatch) -> None:
+    limiter = SharedToobitRateLimiter(
+        "redis://localhost:6379/0", global_per_minute=2400, low_priority_per_minute=900
+    )
+    in_flight = 0
+    max_in_flight = 0
+    calls = 0
+
+    async def contended_eval(*args: Any, **kwargs: Any) -> list[int]:
+        nonlocal in_flight, max_in_flight, calls
+        in_flight += 1
+        calls += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.001)
+        in_flight -= 1
+        return [1, 0]
+
+    monkeypatch.setattr(limiter._redis, "eval", contended_eval)
+    await asyncio.gather(*(limiter.acquire(1, priority=PRIORITY_NORMAL) for _ in range(64)))
+    assert calls == 64
+    assert max_in_flight == 1
+    assert limiter._redis_retry_at == 0.0
+    await limiter.close()
+
+
+@pytest.mark.asyncio
+async def test_shared_sync_schedules_1m_before_higher_timeframes(database, settings, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from tests.unit.test_expanded_engines import _contract
+    from titan.modules.market_data import shared
+
+    real_semaphore = asyncio.Semaphore
+    monkeypatch.setattr(shared.asyncio, "Semaphore", lambda _n: real_semaphore(1))
+    now = __import__("datetime").datetime.now(__import__("datetime").UTC)
+    async with database.session() as session:
+        await _contract(session, symbol="ORDER-SWAP-USDT")
+    started: list[str] = []
+
+    async def fake_sync(session, client, contract, timeframe, **kwargs):
+        started.append(timeframe)
+        return {"validation": SimpleNamespace(status="PASS", valid_count=3), "inserted": 1, "updated": 0}
+
+    monkeypatch.setattr(shared, "sync_candles", fake_sync)
+    await shared.sync_shared_market_candles(
+        database, None, settings, timeframes=("1h", "15m", "1m", "5m"), target_bars=100, now=now
+    )
+    assert started == ["1m", "5m", "15m", "1h"]
+
+
+@pytest.mark.asyncio
 async def test_token_bucket_rejects_weight_above_capacity() -> None:
     bucket = AsyncTokenBucket(10, 60)
     with pytest.raises(ValueError):
