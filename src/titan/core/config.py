@@ -24,18 +24,26 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite+aiosqlite:///./data/titan.db"
     database_echo: bool = False
-    db_pool_size: int = Field(default=10, ge=1, le=100)
-    db_max_overflow: int = Field(default=10, ge=0, le=100)
+    db_pool_size: int = Field(default=6, ge=1, le=100)
+    db_max_overflow: int = Field(default=4, ge=0, le=100)
     db_pool_timeout: int = Field(default=30, ge=1, le=300)
     db_pool_recycle: int = Field(default=1800, ge=60, le=86400)
+    telegram_db_pool_size: int = Field(default=2, ge=1, le=20)
+    telegram_db_max_overflow: int = Field(default=1, ge=0, le=20)
     redis_url: str | None = None
 
     toobit_rest_url: str = "https://api.toobit.com"
     toobit_ws_url: str = "wss://stream.toobit.com/quote/ws/v1"
     toobit_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
     toobit_max_concurrency: int = Field(default=5, ge=1, le=50)
+    # Global weight/min shared across worker + Telegram bot via Redis (Toobit ceiling: 3000).
     toobit_requests_per_minute: int = Field(default=2400, ge=60, le=3000)
+    # Sub-budget for P2 work (higher-TF klines, OI, depth) so it can never starve P0/P1.
+    toobit_low_priority_per_minute: int = Field(default=900, ge=60, le=2400)
     toobit_max_retries: int = Field(default=3, ge=0, le=8)
+    # Bulk OI does not exist on Toobit; rotate a slice each minute and carry forward latest OI.
+    open_interest_batch_size: int = Field(default=171, ge=0, le=600)
+    open_interest_stale_seconds: int = Field(default=900, ge=60, le=3600)
 
     universe_scan_interval_seconds: int = Field(default=21_600, ge=60)
     market_snapshot_interval_seconds: int = Field(default=60, ge=15)

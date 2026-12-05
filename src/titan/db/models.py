@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -78,6 +79,14 @@ class MarketCandle(Base):
         # The unique constraint creates a B-tree over the same lookup key; a second
         # identical index only increases candle insert/update I/O and disk usage.
         UniqueConstraint("contract_id", "timeframe", "open_time", name="uq_candle_identity"),
+        # Cross-contract recent-window scans (anomalies, retention) prune by time via BRIN
+        # without paying for a second multi-gigabyte B-tree as history grows.
+        Index(
+            "ix_candles_open_time_brin",
+            "open_time",
+            postgresql_using="brin",
+            postgresql_with={"pages_per_range": 32},
+        ),
     )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
     contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
@@ -99,9 +108,49 @@ class MarketCandle(Base):
     ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class CandleSyncState(Base):
+    """O(1) per-(contract, timeframe) ingestion summary; replaces full candle history scans."""
+
+    __tablename__ = "candle_sync_state"
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), primary_key=True)
+    timeframe: Mapped[str] = mapped_column(String(8), primary_key=True)
+    last_closed_open_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_sync_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_sync_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    quality_score: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
+    quality_flags: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
+    last_reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class TimeframeSyncState(Base):
+    """Latest clean shared-sync exchange timestamp per timeframe (at most one row per TF)."""
+
+    __tablename__ = "timeframe_sync_state"
+    timeframe: Mapped[str] = mapped_column(String(8), primary_key=True)
+    last_clean_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class MarketTicker(Base):
     __tablename__ = "market_tickers"
-    __table_args__ = (Index("ix_tickers_contract_time", "contract_id", "observed_at"),)
+    __table_args__ = (
+        Index("ix_tickers_contract_time", "contract_id", "observed_at"),
+        Index(
+            "ix_tickers_observed_at_brin",
+            "observed_at",
+            postgresql_using="brin",
+            postgresql_with={"pages_per_range": 32},
+        ),
+    )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
     contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -151,17 +200,31 @@ class FundingHistory(Base):
 
 class OpenInterestHistory(Base):
     __tablename__ = "open_interest_history"
-    __table_args__ = (UniqueConstraint("contract_id", "observed_at", name="uq_oi_contract_time"),)
+    __table_args__ = (
+        UniqueConstraint("contract_id", "observed_at", name="uq_oi_contract_time"),
+        Index("ix_oi_observed_at", "observed_at"),
+    )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    # uq_oi_contract_time already covers (contract_id, observed_at); a standalone
+    # contract_id index would be a redundant left-prefix B-tree.
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     open_interest: Mapped[Decimal] = mapped_column(Price, nullable=False)
 
 
 class DataQualityReport(Base):
     __tablename__ = "data_quality_reports"
+    __table_args__ = (
+        Index("ix_dq_contract_time", "contract_id", "observed_at"),
+        Index(
+            "ix_dq_observed_at_brin",
+            "observed_at",
+            postgresql_using="brin",
+            postgresql_with={"pages_per_range": 32},
+        ),
+    )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
     timeframe: Mapped[str | None] = mapped_column(String(8))
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
@@ -171,9 +234,13 @@ class DataQualityReport(Base):
 
 class AssetScore(Base):
     __tablename__ = "asset_scores"
+    __table_args__ = (
+        Index("ix_asset_scores_contract_time", "contract_id", "observed_at"),
+        Index("ix_asset_scores_observed_at", "observed_at"),
+    )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
-    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     total_score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
     components: Mapped[dict] = mapped_column(JSONType, nullable=False)
     eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
@@ -182,9 +249,13 @@ class AssetScore(Base):
 
 class AssetRanking(Base):
     __tablename__ = "asset_rankings"
+    __table_args__ = (
+        Index("ix_asset_rankings_contract_time", "contract_id", "observed_at"),
+        Index("ix_asset_rankings_observed_at", "observed_at"),
+    )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
-    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     tier: Mapped[str] = mapped_column(String(20), nullable=False)
     rank: Mapped[int | None] = mapped_column(Integer)
     score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
@@ -193,6 +264,7 @@ class AssetRanking(Base):
 
 class AssetRotationHistory(Base):
     __tablename__ = "asset_rotation_history"
+    __table_args__ = (Index("ix_rotation_core_contract_time", "to_tier", "contract_id", "observed_at"),)
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
     contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -207,8 +279,9 @@ class AssetRotationHistory(Base):
 
 class MarketRegime(Base):
     __tablename__ = "market_regimes"
+    __table_args__ = (Index("ix_regimes_contract_tf_time", "contract_id", "timeframe", "observed_at"),)
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
     timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     regime: Mapped[str] = mapped_column(String(40), nullable=False)
@@ -436,6 +509,17 @@ class SystemEvent(Base):
     details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
 
 
+class RuntimeState(Base):
+    """Single-row hot-updated cursors (Telegram offset, ATL rotation) without SystemEvent bloat."""
+
+    __tablename__ = "runtime_state"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class ApiHealthLog(Base):
     __tablename__ = "api_health_logs"
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
@@ -474,7 +558,15 @@ class JobLock(Base):
 
 class TelegramDelivery(Base):
     __tablename__ = "telegram_deliveries"
-    __table_args__ = (UniqueConstraint("dedupe_key", name="uq_telegram_dedupe"),)
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_telegram_dedupe"),
+        Index(
+            "ix_telegram_retry_status",
+            "status",
+            "created_at",
+            postgresql_where=text("status IN ('PENDING', 'FAILED', 'RETRYABLE', 'LEASED')"),
+        ),
+    )
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
     dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
     chat_id: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -609,7 +701,8 @@ class ATLHistoricalCandle(Base):
             "open_time",
             name="uq_atl_history_contract_fingerprint_time",
         ),
-        Index("ix_atl_history_lookup", "contract_id", "contract_fingerprint", "open_time"),
+        # ix_atl_history_lookup was removed: uq_atl_history_contract_fingerprint_time
+        # already has the identical (contract_id, contract_fingerprint, ...) prefix.
     )
 
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)

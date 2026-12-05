@@ -7,11 +7,12 @@ from decimal import Decimal
 from statistics import median
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.db.models import Contract, MarketCondition, MarketOverviewSnapshot, MarketTicker
 from titan.db.session import Database
+from titan.modules.market_data.queries import latest_tickers_by_contract
 
 
 def _bucket(now: datetime, minutes: int) -> str:
@@ -21,22 +22,6 @@ def _bucket(now: datetime, minutes: int) -> str:
 
 def _severity(score: float) -> str:
     return "CRITICAL" if score >= 85 else "WARNING" if score >= 65 else "INFO"
-
-
-def _latest_ticker_query():
-    latest = (
-        select(
-            MarketTicker.contract_id.label("contract_id"),
-            func.max(MarketTicker.observed_at).label("observed_at"),
-        )
-        .group_by(MarketTicker.contract_id)
-        .subquery()
-    )
-    return select(MarketTicker).join(
-        latest,
-        (MarketTicker.contract_id == latest.c.contract_id)
-        & (MarketTicker.observed_at == latest.c.observed_at),
-    )
 
 
 async def capture_market_overview(database: Database, *, now: datetime | None = None) -> dict[str, Any]:
@@ -51,7 +36,7 @@ async def capture_market_overview(database: Database, *, now: datetime | None = 
                 )
             )
         ).all()
-        tickers = {row.contract_id: row for row in (await session.scalars(_latest_ticker_query())).all()}
+        tickers = await latest_tickers_by_contract(session, contract_ids=[c.id for c in contracts])
         observed: list[tuple[Contract, MarketTicker, float]] = []
         stale = 0
         for contract in contracts:

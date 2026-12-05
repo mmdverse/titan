@@ -3,13 +3,18 @@ from decimal import Decimal
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from titan.db.models import Contract, DataQualityReport, MarketCandle
+from titan.db.models import CandleSyncState, Contract, DataQualityReport, MarketCandle
 from titan.exchange.toobit.client import INTERVAL_MS, ToobitError, ToobitPublicClient
 from titan.exchange.toobit.schemas import Candle
-from titan.modules.market_data.validation import CandleValidationResult, validate_candles
+from titan.modules.market_data.validation import (
+    CandleValidationResult,
+    summarize_stored_window,
+    validate_candles,
+)
 
 # A target interval is only synthesized from a strictly lower interval when the exchange
 # does not provide it.  The first entry is preferred; all candidates must divide the target.
@@ -175,24 +180,110 @@ def derive_candles(
     return derived
 
 
+async def _release_idle_tx(session: AsyncSession) -> None:
+    """Release the pooled DB connection before network I/O once pending writes are flushed.
+
+    ``expire_on_commit=False`` keeps loaded scalar attributes usable after commit, while
+    unflushed caller-staged changes (if any) are left untouched.
+    """
+    if session.in_transaction() and not (session.new or session.dirty or session.deleted):
+        await session.commit()
+
+
+def _is_structurally_valid(candle: Candle) -> bool:
+    """Never persist corrupt/misaligned exchange rows into the canonical candle store."""
+    interval = INTERVAL_MS.get(candle.timeframe)
+    if interval is None or int(candle.open_time.timestamp() * 1000) % interval != 0:
+        return False
+    prices = (candle.open, candle.high, candle.low, candle.close)
+    return not (
+        any(not value.is_finite() or value <= 0 for value in prices)
+        or not candle.volume.is_finite()
+        or candle.volume < 0
+        or candle.high < candle.low
+        or candle.high < max(candle.open, candle.close)
+        or candle.low > min(candle.open, candle.close)
+        or candle.close_time <= candle.open_time
+    )
+
+
 async def store_candles(
     session: AsyncSession,
-    contract: Contract,
+    contract_id: int,
     candles: list[Candle],
     *,
     quality_flags: list[str] | None = None,
     source: str = "toobit-rest",
 ) -> tuple[int, int]:
-    unique = {candle.open_time: candle for candle in candles}
-    existing = await _existing_candles(
-        session, contract.id, candles[0].timeframe if candles else "", list(unique)
-    )
+    unique = {candle.open_time: candle for candle in candles if _is_structurally_valid(candle)}
+    if not unique:
+        return 0, 0
+
+    flags = list(quality_flags or [])
+    items = list(unique.values())
+    timeframe = items[0].timeframe
+    if session.get_bind().dialect.name == "postgresql":
+        inserted = updated = 0
+        excluded = pg_insert(MarketCandle).excluded
+        update_columns = {
+            column: getattr(excluded, column)
+            for column in (
+                "close_time",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "quote_volume",
+                "trade_count",
+                "taker_buy_base_volume",
+                "taker_buy_quote_volume",
+                "is_closed",
+                "quality_flags",
+                "source",
+            )
+        }
+        for offset in range(0, len(items), 500):
+            chunk = items[offset : offset + 500]
+            values = [
+                {
+                    "contract_id": contract_id,
+                    "timeframe": candle.timeframe,
+                    "open_time": candle.open_time,
+                    "close_time": candle.close_time,
+                    "open": candle.open,
+                    "high": candle.high,
+                    "low": candle.low,
+                    "close": candle.close,
+                    "volume": candle.volume,
+                    "quote_volume": candle.quote_volume,
+                    "trade_count": candle.trade_count,
+                    "taker_buy_base_volume": candle.taker_buy_base_volume,
+                    "taker_buy_quote_volume": candle.taker_buy_quote_volume,
+                    "is_closed": candle.is_closed,
+                    "quality_flags": flags,
+                    "source": source,
+                }
+                for candle in chunk
+            ]
+            stmt = (
+                pg_insert(MarketCandle)
+                .values(values)
+                .on_conflict_do_update(constraint="uq_candle_identity", set_=update_columns)
+                .returning(text("(xmax = 0)"))
+            )
+            flags_inserted = (await session.scalars(stmt)).all()
+            inserted += sum(1 for was_inserted in flags_inserted if was_inserted)
+            updated += sum(1 for was_inserted in flags_inserted if not was_inserted)
+        return inserted, updated
+
+    existing = await _existing_candles(session, contract_id, timeframe, list(unique))
     inserted = updated = 0
     for candle in unique.values():
         row = existing.get(candle.open_time)
         if row is None:
             row = MarketCandle(
-                contract_id=contract.id, timeframe=candle.timeframe, open_time=candle.open_time
+                contract_id=contract_id, timeframe=candle.timeframe, open_time=candle.open_time
             )
             session.add(row)
             inserted += 1
@@ -209,7 +300,7 @@ async def store_candles(
         row.taker_buy_base_volume = candle.taker_buy_base_volume
         row.taker_buy_quote_volume = candle.taker_buy_quote_volume
         row.is_closed = candle.is_closed
-        row.quality_flags = quality_flags or []
+        row.quality_flags = flags
         row.source = source
     await session.flush()
     return inserted, updated
@@ -234,7 +325,7 @@ async def recent_candles(
         await session.scalars(select(MarketCandle).where(*conditions).order_by(ordering).limit(limit))
     ).all()
     result: list[Candle] = []
-    for row in (rows if start_at is not None else reversed(rows)):
+    for row in rows if start_at is not None else reversed(rows):
         open_time = row.open_time.replace(tzinfo=UTC) if row.open_time.tzinfo is None else row.open_time
         close_time = row.close_time.replace(tzinfo=UTC) if row.close_time.tzinfo is None else row.close_time
         result.append(
@@ -258,17 +349,44 @@ async def recent_candles(
     return result
 
 
-async def _gap_ranges(
-    candles: list[Candle], timeframe: str, now: datetime
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+async def _recent_window_tuples(
+    session: AsyncSession,
+    contract_id: int,
+    timeframe: str,
+    *,
+    limit: int,
+) -> list[tuple[datetime, datetime, Decimal, bool]]:
+    """Read only (open_time, close_time, volume, is_closed) ascending without ORM hydration."""
+    rows = (
+        await session.execute(
+            select(
+                MarketCandle.open_time,
+                MarketCandle.close_time,
+                MarketCandle.volume,
+                MarketCandle.is_closed,
+            )
+            .where(MarketCandle.contract_id == contract_id, MarketCandle.timeframe == timeframe)
+            .order_by(MarketCandle.open_time.desc())
+            .limit(limit)
+        )
+    ).all()
+    return [(_as_utc(r[0]), _as_utc(r[1]), r[2], bool(r[3])) for r in reversed(rows)]
+
+
+def _gap_ranges_from_opens(
+    open_times: list[datetime], timeframe: str
 ) -> list[tuple[datetime, datetime, int]]:
-    validation = validate_candles(candles, timeframe, now=now)
     expected = timedelta(milliseconds=INTERVAL_MS[timeframe])
     gaps: list[tuple[datetime, datetime, int]] = []
-    for previous, current in zip(validation.candles, validation.candles[1:], strict=False):
-        distance = current.open_time - previous.open_time
+    for previous, current in zip(open_times, open_times[1:], strict=False):
+        distance = current - previous
         if distance > expected:
             missing = int(distance / expected) - 1
-            gaps.append((previous.open_time + expected, current.open_time - expected, missing))
+            gaps.append((previous + expected, current - expected, missing))
     return gaps
 
 
@@ -287,28 +405,34 @@ async def sync_candles(
 
     The first run backfills ``target_bars``. Later runs refresh a small overlap and, when the
     service was offline, backfill the missing interval. Detected interior gaps are repaired in
-    bounded follow-up requests; remaining gaps stay visible in the quality report.
+    bounded follow-up requests; remaining gaps stay visible in the quality report. No exchange
+    HTTP call is executed while holding a checked-out database transaction.
     """
     now = now or await client.server_time()
+    contract_id = contract.id
+    symbol = contract.symbol
     latest = await session.scalar(
         select(MarketCandle.open_time)
-        .where(MarketCandle.contract_id == contract.id, MarketCandle.timeframe == timeframe)
+        .where(MarketCandle.contract_id == contract_id, MarketCandle.timeframe == timeframe)
         .order_by(MarketCandle.open_time.desc())
         .limit(1)
     )
+    if latest is not None:
+        latest = _as_utc(latest)
+    await _release_idle_tx(session)
+
     download_error: ToobitError | None = None
     try:
         if latest is None:
             downloaded = await download_history(
                 client,
-                contract.symbol,
+                symbol,
                 timeframe,
                 target_bars=target_bars,
                 end_time=now,
                 server_now=now,
             )
         else:
-            latest = latest.replace(tzinfo=UTC) if latest.tzinfo is None else latest
             interval = timedelta(milliseconds=INTERVAL_MS[timeframe])
             epoch = datetime(1970, 1, 1, tzinfo=UTC)
             elapsed_intervals = (now - epoch) // interval
@@ -320,7 +444,7 @@ async def sync_candles(
                 missing_estimate = max(2, int((now - latest) / interval) + 2)
                 downloaded = await download_history(
                     client,
-                    contract.symbol,
+                    symbol,
                     timeframe,
                     # History already exists: fetch only the missing span plus overlap,
                     # not the entire bootstrap window on every ordinary refresh.
@@ -331,7 +455,7 @@ async def sync_candles(
                 )
             else:
                 downloaded = await client.klines(
-                    contract.symbol,
+                    symbol,
                     timeframe,
                     start_time=_ms(start),
                     end_time=_ms(now),
@@ -349,9 +473,10 @@ async def sync_candles(
         for source_timeframe in DERIVATION_SOURCES[timeframe]:
             ratio = INTERVAL_MS[timeframe] // INTERVAL_MS[source_timeframe]
             lower = await recent_candles(
-                session, contract.id, source_timeframe, limit=target_bars * ratio + ratio, closed_only=True
+                session, contract_id, source_timeframe, limit=target_bars * ratio + ratio, closed_only=True
             )
             if len(lower) < ratio:
+                await _release_idle_tx(session)
                 try:
                     await sync_candles(
                         session,
@@ -367,7 +492,7 @@ async def sync_candles(
                     continue
                 lower = await recent_candles(
                     session,
-                    contract.id,
+                    contract_id,
                     source_timeframe,
                     limit=target_bars * ratio + ratio,
                     closed_only=True,
@@ -383,7 +508,7 @@ async def sync_candles(
             source = f"derived-from-{source_timeframe}"
             await store_candles(
                 session,
-                contract,
+                contract_id,
                 derived,
                 quality_flags=[source.upper().replace("-", "_")],
                 source=source,
@@ -398,27 +523,32 @@ async def sync_candles(
     if download_error is not None and not downloaded:
         raise download_error
 
-    inserted, updated = await store_candles(session, contract, downloaded)
+    downloaded_validation = validate_candles(downloaded, timeframe, now=now)
+    inserted, updated = await store_candles(session, contract_id, downloaded)
     gap_repairs = 0
     if repair_gaps:
         for _ in range(max_gap_repairs):
-            stored_for_gaps = await recent_candles(
-                session, contract.id, timeframe, limit=max(target_bars, 2000), closed_only=True
+            window = await _recent_window_tuples(
+                session, contract_id, timeframe, limit=max(target_bars, 2000)
             )
-            gaps = await _gap_ranges(stored_for_gaps, timeframe, now)
+            closed_opens = [
+                open_time for open_time, close_time, _, is_closed in window if is_closed and close_time <= now
+            ]
+            gaps = _gap_ranges_from_opens(closed_opens, timeframe)
             if not gaps:
                 break
             gap_start, gap_end, missing = gaps[0]
+            await _release_idle_tx(session)
             repaired = await download_history(
                 client,
-                contract.symbol,
+                symbol,
                 timeframe,
                 target_bars=missing + 2,
                 start_time=gap_start,
                 end_time=gap_end + timedelta(milliseconds=INTERVAL_MS[timeframe]),
                 server_now=now,
             )
-            new_inserted, new_updated = await store_candles(session, contract, repaired)
+            new_inserted, new_updated = await store_candles(session, contract_id, repaired)
             if new_inserted == 0:
                 break
             inserted += new_inserted
@@ -426,28 +556,68 @@ async def sync_candles(
             downloaded.extend(repaired)
             gap_repairs += 1
 
-    stored = await recent_candles(
+    stored_rows = await _recent_window_tuples(
         session,
-        contract.id,
+        contract_id,
         timeframe,
         limit=max(target_bars, len(downloaded), 2000),
-        closed_only=False,
     )
-    validation = validate_candles(stored, timeframe, now=now)
-    session.add(
-        DataQualityReport(
-            contract_id=contract.id,
-            timeframe=timeframe,
-            observed_at=now,
-            score=Decimal(str(validation.score)),
-            status=validation.status,
-            checks=validation.as_dict(),
+    reference = (
+        downloaded_validation.candles
+        if gap_repairs == 0
+        else validate_candles(downloaded, timeframe, now=now).candles
+    )
+    validation = summarize_stored_window(stored_rows, timeframe, reference_candles=reference, now=now)
+    score = Decimal(str(validation.score))
+    quality_flags = sorted({issue.code for issue in validation.issues})
+    finished_at = datetime.now(tz=UTC)
+
+    state = await session.get(CandleSyncState, (contract_id, timeframe))
+    previous_reported = _as_utc(state.last_reported_at) if state and state.last_reported_at else None
+    should_report = (
+        state is None
+        or state.last_reported_at is None
+        or state.last_status != validation.status
+        or state.quality_score is None
+        or abs(float(state.quality_score) - validation.score) >= 1.0
+        or previous_reported is None
+        or now - previous_reported >= timedelta(hours=1)
+    )
+    if should_report:
+        session.add(
+            DataQualityReport(
+                contract_id=contract_id,
+                timeframe=timeframe,
+                observed_at=now,
+                score=score,
+                status=validation.status,
+                checks=validation.as_dict(),
+            )
         )
-    )
-    contract.data_quality_score = Decimal(str(validation.score))
+    closed_times = [
+        open_time for open_time, close_time, _, is_closed in stored_rows if is_closed and close_time <= now
+    ]
+    last_closed = closed_times[-1] if closed_times else None
+    if state is None:
+        state = CandleSyncState(contract_id=contract_id, timeframe=timeframe)
+        session.add(state)
+    state.last_closed_open_time = last_closed
+    state.last_sync_observed_at = now
+    state.last_sync_finished_at = finished_at
+    state.last_status = validation.status
+    state.consecutive_failures = 0
+    state.quality_score = score
+    state.quality_flags = quality_flags
+    if should_report:
+        state.last_reported_at = now
+    state.updated_at = finished_at
+
+    current_contract = await session.get(Contract, contract_id)
+    if current_contract is not None:
+        current_contract.data_quality_score = score
     await session.flush()
     return {
-        "symbol": contract.symbol,
+        "symbol": symbol,
         "timeframe": timeframe,
         "downloaded": len(downloaded),
         "inserted": inserted,

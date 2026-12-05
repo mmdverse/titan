@@ -4,10 +4,10 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from titan.db.models import Contract, MarketAnomaly, MarketCandle, MarketTicker, OpenInterestHistory
+from titan.db.models import Contract, MarketAnomaly, MarketTicker
 from titan.db.session import Database
 
 
@@ -21,22 +21,9 @@ def _severity(score: float) -> str:
 
 
 async def _latest_tickers(session: AsyncSession) -> dict[int, MarketTicker]:
-    latest = (
-        select(
-            MarketTicker.contract_id.label("contract_id"),
-            func.max(MarketTicker.observed_at).label("observed_at"),
-        )
-        .group_by(MarketTicker.contract_id)
-        .subquery()
-    )
-    rows = await session.scalars(
-        select(MarketTicker).join(
-            latest,
-            (MarketTicker.contract_id == latest.c.contract_id)
-            & (MarketTicker.observed_at == latest.c.observed_at),
-        )
-    )
-    return {row.contract_id: row for row in rows}
+    from titan.modules.market_data.queries import latest_tickers_by_contract
+
+    return await latest_tickers_by_contract(session)
 
 
 async def detect_market_anomalies(
@@ -57,34 +44,36 @@ async def detect_market_anomalies(
                 )
             )
         ).all()
+        from titan.modules.market_data.queries import (
+            ANOMALY_CANDLE_COLUMNS,
+            recent_oi_by_contract,
+            window_candle_select,
+        )
+
+        contract_ids = [c.id for c in contracts]
+        dialect = session.get_bind().dialect.name
         tickers = await _latest_tickers(session)
         since = now - timedelta(minutes=35)
-        candle_rows = (
-            await session.scalars(
-                select(MarketCandle)
-                .where(
-                    MarketCandle.timeframe == "1m",
-                    MarketCandle.is_closed.is_(True),
-                    MarketCandle.open_time >= since,
-                )
-                .order_by(MarketCandle.contract_id, MarketCandle.open_time)
-            )
-        ).all()
-        candles: dict[int, list[MarketCandle]] = {}
-        for candle_row in candle_rows:
+        candle_stmt = window_candle_select(
+            dialect,
+            timeframe="1m",
+            since=since,
+            columns=ANOMALY_CANDLE_COLUMNS,
+            contract_ids=contract_ids,
+        )
+        candles: dict[int, list[Any]] = {}
+        for candle_row in (await session.execute(candle_stmt)).all():
             candles.setdefault(candle_row.contract_id, []).append(candle_row)
-        oi_rows = (
-            await session.scalars(
-                select(OpenInterestHistory)
-                .where(OpenInterestHistory.observed_at >= now - timedelta(hours=2))
-                .order_by(OpenInterestHistory.contract_id, OpenInterestHistory.observed_at)
-            )
-        ).all()
-        oi_values: dict[int, list[Decimal]] = {}
-        for oi_row in oi_rows:
-            oi_values.setdefault(oi_row.contract_id, []).append(oi_row.open_interest)
+        oi_recent = await recent_oi_by_contract(
+            session,
+            limit=2,
+            since=now - timedelta(hours=2),
+            contract_ids=contract_ids,
+        )
+        oi_values = {cid: list(reversed(values)) for cid, values in oi_recent.items()}
 
         detected: list[MarketAnomaly] = []
+        pending: list[tuple[Contract, MarketTicker | None, str, str, float, dict[str, Any]]] = []
         for contract in contracts:
             ticker = tickers.get(contract.id)
             observations: list[tuple[str, float, dict[str, Any]]] = []
@@ -170,27 +159,39 @@ async def detect_market_anomalies(
                             )
             for anomaly_type, score, details in observations:
                 dedupe = f"{anomaly_type}:{contract.id}:{_bucket(now, cooldown_minutes)}"
-                exists = await session.scalar(
-                    select(MarketAnomaly.id).where(MarketAnomaly.dedupe_key == dedupe)
-                )
-                if exists is not None:
-                    continue
-                row = MarketAnomaly(
-                    dedupe_key=dedupe,
-                    contract_id=contract.id,
-                    anomaly_type=anomaly_type,
-                    severity=_severity(score),
-                    score=Decimal(str(round(score, 4))),
-                    observed_at=now,
-                    details={
-                        **details,
-                        "symbol": contract.symbol,
-                        "source": "shared_market_candles_and_tickers",
-                        "data_stale": bool(ticker.is_stale) if ticker is not None else None,
-                    },
-                )
-                session.add(row)
-                detected.append(row)
+                pending.append((contract, ticker, dedupe, anomaly_type, score, details))
+
+        existing_keys: set[str] = set()
+        if pending:
+            existing_keys = set(
+                (
+                    await session.scalars(
+                        select(MarketAnomaly.dedupe_key).where(
+                            MarketAnomaly.dedupe_key.in_([item[2] for item in pending])
+                        )
+                    )
+                ).all()
+            )
+        for contract, ticker, dedupe, anomaly_type, score, details in pending:
+            if dedupe in existing_keys:
+                continue
+            existing_keys.add(dedupe)
+            row = MarketAnomaly(
+                dedupe_key=dedupe,
+                contract_id=contract.id,
+                anomaly_type=anomaly_type,
+                severity=_severity(score),
+                score=Decimal(str(round(score, 4))),
+                observed_at=now,
+                details={
+                    **details,
+                    "symbol": contract.symbol,
+                    "source": "shared_market_candles_and_tickers",
+                    "data_stale": bool(ticker.is_stale) if ticker is not None else None,
+                },
+            )
+            session.add(row)
+            detected.append(row)
         await session.flush()
         return {
             "observed_at": now,

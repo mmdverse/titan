@@ -95,7 +95,9 @@ async def sync_funding_for_symbols(
         if contract is None:
             reports.append({"symbol": symbol, "status": "NOT_FOUND"})
             continue
+        await session.commit()
         reports.append(await sync_funding_history(session, client, contract))
+        await session.commit()
     return reports
 
 

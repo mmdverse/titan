@@ -21,6 +21,7 @@ from titan.db.models import (
     JobRun,
     MarketAnomaly,
     MarketCondition,
+    RuntimeState,
     ShortTermSignal,
     Signal,
     SystemEvent,
@@ -197,6 +198,10 @@ class TelegramCommandBot:
 
     async def _load_offset(self) -> None:
         async with self.database.session() as session:
+            state = await session.get(RuntimeState, "telegram_update_offset")
+            if state is not None:
+                self._offset = int((state.value or {}).get("offset", 0))
+                return
             row = await session.scalar(
                 select(SystemEvent)
                 .where(
@@ -212,27 +217,15 @@ class TelegramCommandBot:
     async def _save_offset(self) -> None:
         now = datetime.now(tz=UTC)
         async with self.database.session() as session:
-            row = await session.scalar(
-                select(SystemEvent)
-                .where(
-                    SystemEvent.component == "telegram-bot",
-                    SystemEvent.event_type == "UPDATE_OFFSET",
+            state = await session.get(RuntimeState, "telegram_update_offset")
+            if state is None:
+                state = RuntimeState(
+                    key="telegram_update_offset", value={"offset": self._offset}, updated_at=now
                 )
-                .order_by(SystemEvent.observed_at.desc())
-                .limit(1)
-            )
-            if row is None:
-                row = SystemEvent(
-                    level="INFO",
-                    component="telegram-bot",
-                    event_type="UPDATE_OFFSET",
-                    message="Telegram long-polling offset",
-                    details={"offset": self._offset},
-                )
-                session.add(row)
+                session.add(state)
             else:
-                row.details = {"offset": self._offset}
-                row.observed_at = now
+                state.value = {"offset": self._offset}
+                state.updated_at = now
 
     async def _discard_stale_updates(self) -> None:
         if self._offset:

@@ -143,6 +143,8 @@ async def _bootstrap_page(
     now: datetime,
 ) -> dict[str, Any]:
     cursor = _aware(state.history_cursor_before)
+    # Release any read transaction before exchange HTTP; state remains attached (expire_on_commit=False).
+    await session.commit()
     try:
         rows = await client.klines(
             contract.symbol,

@@ -170,7 +170,8 @@ class TitanWorker:
             28_800,
             3600,
         )
-        self._add("retention", lambda: apply_retention(self.database), 86_400, 3600)
+        # Batched lookback-safe retention every 6h keeps dead-tuple/WAL churn small and bounded.
+        self._add("retention", lambda: apply_retention(self.database), 21_600, 3600)
         self._add(
             "telegram-notification-retries",
             lambda: retry_telegram_notifications(self.database, self.settings, client=self.client),
@@ -200,9 +201,23 @@ class TitanWorker:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
+    async def _heartbeat_loop(self) -> None:
+        """Touch an event-loop liveness file (tmpfs) so Docker detects a wedged loop."""
+        import os
+        from pathlib import Path
+
+        path = Path(os.environ.get("TITAN_WORKER_HEARTBEAT_FILE", "/tmp/titan-worker.heartbeat"))
+        while not self._stopping:
+            try:
+                await asyncio.to_thread(path.touch)
+            except OSError:
+                pass
+            await asyncio.sleep(15)
+
     async def run(self) -> None:
         self.configure()
         self.scheduler.start()
+        self._start_background(self._heartbeat_loop())
         if self.settings.telegram_enabled and self.settings.telegram_polling_enabled:
             import threading
 
@@ -213,7 +228,12 @@ class TitanWorker:
                     from titan.modules.notifications.bot import TelegramCommandBot
                     from titan.workers.locks import JobLockManager
 
-                    bot_db = Database(self.settings)
+                    bot_db = Database(
+                        self.settings,
+                        pool_size=self.settings.telegram_db_pool_size,
+                        max_overflow=self.settings.telegram_db_max_overflow,
+                        application_name="titan-telegram-bot",
+                    )
                     bot_client = ToobitPublicClient(self.settings)
                     bot_locks = JobLockManager(bot_db)
                     try:

@@ -8,6 +8,13 @@ import httpx
 
 from titan.core.config import Settings
 from titan.core.logging import get_logger
+from titan.exchange.toobit.rate_limit import (
+    PRIORITY_BULK,
+    PRIORITY_CRITICAL,
+    PRIORITY_NORMAL,
+    AsyncTokenBucket,  # noqa: F401  (re-exported for backward compatibility)
+    SharedToobitRateLimiter,
+)
 from titan.exchange.toobit.schemas import Candle, OrderBook
 
 INTERVAL_MS: dict[str, int] = {
@@ -37,30 +44,14 @@ class RetryableToobitError(ToobitError):
         self.retry_after = retry_after
 
 
-class AsyncTokenBucket:
-    """Async request-weight limiter; capacity is kept below Toobit's documented ceiling."""
-
-    def __init__(self, capacity: int, refill_per_minute: int):
-        self.capacity = float(capacity)
-        self.tokens = float(capacity)
-        self.refill_per_second = refill_per_minute / 60.0
-        self.updated_at = time.monotonic()
-        self._lock = asyncio.Lock()
-
-    async def acquire(self, weight: int) -> None:
-        if weight > self.capacity:
-            raise ValueError("request weight exceeds limiter capacity")
-        while True:
-            async with self._lock:
-                now = time.monotonic()
-                elapsed = max(0.0, now - self.updated_at)
-                self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_second)
-                self.updated_at = now
-                if self.tokens >= weight:
-                    self.tokens -= weight
-                    return
-                delay = (weight - self.tokens) / self.refill_per_second
-            await asyncio.sleep(max(delay, 0.001))
+def _infer_priority(path: str, params: dict[str, Any]) -> int:
+    if path in {"/quote/v1/openInterest", "/quote/v1/depth"} or "history" in path:
+        return PRIORITY_BULK
+    if path == "/quote/v1/klines":
+        return PRIORITY_NORMAL if params.get("interval") in {"1m", "3m", "5m"} else PRIORITY_BULK
+    if path == "/quote/v1/contract/ticker/24hr" and params.get("symbol"):
+        return PRIORITY_CRITICAL
+    return PRIORITY_NORMAL
 
 
 def utc_from_ms(value: int | str | float) -> datetime:
@@ -90,9 +81,10 @@ class ToobitPublicClient:
             headers={"Accept": "application/json", "User-Agent": "TITAN/0.1 public-market-data"},
             follow_redirects=False,
         )
-        self.bucket = AsyncTokenBucket(
-            settings.toobit_requests_per_minute,
-            settings.toobit_requests_per_minute,
+        self.bucket = SharedToobitRateLimiter(
+            settings.redis_url,
+            global_per_minute=settings.toobit_requests_per_minute,
+            low_priority_per_minute=settings.toobit_low_priority_per_minute,
         )
         self.semaphore = asyncio.Semaphore(settings.toobit_max_concurrency)
         self.log = get_logger("toobit")
@@ -105,6 +97,7 @@ class ToobitPublicClient:
         }
 
     async def close(self) -> None:
+        await self.bucket.close()
         if self._owns_http:
             await self.http.aclose()
 
@@ -120,13 +113,15 @@ class ToobitPublicClient:
         *,
         params: dict[str, Any] | None = None,
         weight: int = 1,
+        priority: int | None = None,
     ) -> Any:
         clean_params = {key: value for key, value in (params or {}).items() if value is not None}
-        await self.bucket.acquire(weight)
-        async with self.semaphore:
-            for attempt in range(self.settings.toobit_max_retries + 1):
-                started = time.perf_counter()
-                try:
+        resolved_priority = _infer_priority(path, clean_params) if priority is None else priority
+        await self.bucket.acquire(weight, priority=resolved_priority)
+        for attempt in range(self.settings.toobit_max_retries + 1):
+            started = time.perf_counter()
+            try:
+                async with self.semaphore:
                     response = await self.http.get(path, params=clean_params)
                     latency_ms = (time.perf_counter() - started) * 1000
                     self.metrics["requests"] = int(self.metrics["requests"] or 0) + 1
@@ -158,21 +153,21 @@ class ToobitPublicClient:
                         detail = payload.get("msg") or payload.get("message")
                         raise ToobitError(f"Toobit API error {payload.get('code')}: {detail}")
                     return payload
-                except (RetryableToobitError, httpx.TimeoutException, httpx.NetworkError) as exc:
-                    self.metrics["errors"] = int(self.metrics["errors"] or 0) + 1
-                    if attempt >= self.settings.toobit_max_retries:
-                        raise ToobitError(str(exc)) from exc
-                    self.metrics["retries"] = int(self.metrics["retries"] or 0) + 1
-                    retry_after = exc.retry_after if isinstance(exc, RetryableToobitError) else None
-                    delay = retry_after if retry_after is not None else min(10.0, 0.4 * (2**attempt))
-                    self.log.warning(
-                        "toobit_retry",
-                        path=path,
-                        attempt=attempt + 1,
-                        delay_seconds=round(delay, 3),
-                        error=str(exc),
-                    )
-                    await asyncio.sleep(delay)
+            except (RetryableToobitError, httpx.TimeoutException, httpx.NetworkError) as exc:
+                self.metrics["errors"] = int(self.metrics["errors"] or 0) + 1
+                if attempt >= self.settings.toobit_max_retries:
+                    raise ToobitError(str(exc)) from exc
+                self.metrics["retries"] = int(self.metrics["retries"] or 0) + 1
+                retry_after = exc.retry_after if isinstance(exc, RetryableToobitError) else None
+                delay = retry_after if retry_after is not None else min(10.0, 0.4 * (2**attempt))
+                self.log.warning(
+                    "toobit_retry",
+                    path=path,
+                    attempt=attempt + 1,
+                    delay_seconds=round(delay, 3),
+                    error=str(exc),
+                )
+                await asyncio.sleep(delay)
         raise ToobitError("unreachable retry state")
 
     async def server_time(self) -> datetime:
@@ -212,8 +207,8 @@ class ToobitPublicClient:
             params={"symbol": symbol, "fromId": from_id, "endId": end_id, "limit": limit},
         )
 
-    async def open_interest(self, symbol: str) -> list[dict[str, Any]]:
-        payload = await self.request("/quote/v1/openInterest", params={"symbol": symbol})
+    async def open_interest(self, symbol: str, *, priority: int = PRIORITY_BULK) -> list[dict[str, Any]]:
+        payload = await self.request("/quote/v1/openInterest", params={"symbol": symbol}, priority=priority)
         return payload.get("openInterestList", [])
 
     async def long_short_ratio(
@@ -267,6 +262,7 @@ class ToobitPublicClient:
         end_time: int | None = None,
         limit: int = 1000,
         server_now: datetime | None = None,
+        priority: int | None = None,
     ) -> list[Candle]:
         if interval not in INTERVAL_MS:
             raise ValueError(f"unsupported Toobit interval: {interval}")
@@ -281,6 +277,7 @@ class ToobitPublicClient:
                 "endTime": end_time,
                 "limit": limit,
             },
+            priority=priority,
         )
         if not isinstance(rows, list):
             raise ToobitError(f"unexpected kline payload for {symbol} {interval}")

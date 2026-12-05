@@ -1,6 +1,64 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+x-postgres-profile: &postgres-profile
+  # PG Profile A — tuned for 1 vCPU / 2 GB RAM (DB-1). Version-controlled; one planned restart.
+  - postgres
+  - -c
+  - shared_preload_libraries=pg_stat_statements
+  - -c
+  - shared_buffers=512MB
+  - -c
+  - effective_cache_size=1280MB
+  - -c
+  - work_mem=4MB
+  - -c
+  - maintenance_work_mem=128MB
+  - -c
+  - max_connections=40
+  - -c
+  - random_page_cost=1.1
+  - -c
+  - effective_io_concurrency=16
+  - -c
+  - max_parallel_workers_per_gather=0
+  - -c
+  - max_parallel_workers=1
+  - -c
+  - max_worker_processes=4
+  - -c
+  - jit=off
+  - -c
+  - wal_buffers=16MB
+  - -c
+  - checkpoint_timeout=15min
+  - -c
+  - max_wal_size=2GB
+  - -c
+  - min_wal_size=512MB
+  - -c
+  - log_min_duration_statement=1000ms
+  - -c
+  - lock_timeout=5s
+  - -c
+  - idle_in_transaction_session_timeout=15s
+  - -c
+  - track_io_timing=on
+  - -c
+  - pg_stat_statements.track=all
+  - -c
+  - pg_stat_statements.max=2000
+
 services:
   postgres:
     image: postgres:17-alpine
+    restart: unless-stopped
+    stop_grace_period: 60s
+    logging: *default-logging
+    command: *postgres-profile
     environment:
       POSTGRES_DB: titan
       POSTGRES_USER: titan
@@ -15,7 +73,19 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    restart: unless-stopped
+    logging: *default-logging
+    # Holds only ephemeral Toobit weight buckets: no AOF/RDB disk fsync needed.
+    command:
+      - redis-server
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lru
     volumes:
       - redis_data:/var/lib/redis/data
     healthcheck:
@@ -27,7 +97,11 @@ services:
   # Optional local-only web/API profile. Telegram-only deployments do not start it.
   api:
     profiles: ["web"]
+    image: titan-worker:${TITAN_IMAGE_TAG:-latest}
     build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *default-logging
     env_file: .env
     environment:
       TITAN_API_HOST: 0.0.0.0
@@ -47,13 +121,15 @@ services:
       retries: 5
 
   worker:
+    image: titan-worker:${TITAN_IMAGE_TAG:-latest}
     build: .
     command: ["titan-worker"]
-    # The worker does not expose the API health endpoint inherited from the image.
-    healthcheck:
-      disable: true
-    # Recover from a crash, but stop after repeated failures rather than crash-looping forever.
-    restart: "on-failure:3"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *default-logging
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
     env_file: .env
     environment:
       TITAN_DATABASE_URL: postgresql+asyncpg://titan:${POSTGRES_PASSWORD:-titan-local-only}@postgres:5432/titan
@@ -63,6 +139,19 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # Event-loop liveness (keeps beating during a brief PG restart; trips if the loop wedges).
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/tmp/titan-worker.heartbeat') < 120 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
 
 volumes:
   postgres_data:

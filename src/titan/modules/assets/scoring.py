@@ -6,7 +6,7 @@ from statistics import mean, pstdev
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.db.models import (
@@ -16,9 +16,7 @@ from titan.db.models import (
     AssetScore,
     Contract,
     DataQualityReport,
-    MarketCandle,
     MarketTicker,
-    OpenInterestHistory,
     OrderBookSnapshot,
 )
 from titan.domain.enums import AssetTier
@@ -111,40 +109,23 @@ def _log_values(values: dict[int, float | None]) -> dict[int, float | None]:
 
 
 async def _latest_tickers(session: AsyncSession) -> dict[int, MarketTicker]:
-    latest = (
-        select(MarketTicker.contract_id, func.max(MarketTicker.observed_at).label("observed_at"))
-        .group_by(MarketTicker.contract_id)
-        .subquery()
-    )
-    rows = await session.scalars(
-        select(MarketTicker).join(
-            latest,
-            (MarketTicker.contract_id == latest.c.contract_id)
-            & (MarketTicker.observed_at == latest.c.observed_at),
-        )
-    )
-    return {row.contract_id: row for row in rows}
+    from titan.modules.market_data.queries import latest_tickers_by_contract
+
+    return await latest_tickers_by_contract(session)
 
 
 async def _history_stats(session: AsyncSession, observed_at: datetime) -> dict[int, dict[str, Any]]:
+    from titan.modules.market_data.queries import SCORING_CANDLE_COLUMNS, window_candle_select
+
     # Stream in contract order, retaining one contract rather than the entire
     # 45-day market history. The existing calculation is intentionally unchanged.
     since = observed_at - timedelta(days=45)
-    query = (
-        select(
-            MarketCandle.contract_id,
-            MarketCandle.open_time,
-            MarketCandle.quote_volume,
-            MarketCandle.high,
-            MarketCandle.low,
-            MarketCandle.close,
-        )
-        .where(
-            MarketCandle.timeframe == "1h", MarketCandle.is_closed.is_(True), MarketCandle.open_time >= since
-        )
-        .order_by(MarketCandle.contract_id, MarketCandle.open_time)
-        .execution_options(yield_per=1000)
-    )
+    query = window_candle_select(
+        session.get_bind().dialect.name,
+        timeframe="1h",
+        since=since,
+        columns=SCORING_CANDLE_COLUMNS,
+    ).execution_options(yield_per=1000)
     result = await session.stream(query)
     stats: dict[int, dict[str, Any]] = {}
     current_id: int | None = None
@@ -185,44 +166,15 @@ async def _history_stats(session: AsyncSession, observed_at: datetime) -> dict[i
 
 
 async def _latest_quality(session: AsyncSession) -> dict[int, DataQualityReport]:
-    ranked = select(
-        DataQualityReport.id.label("id"),
-        func.row_number()
-        .over(
-            partition_by=DataQualityReport.contract_id,
-            order_by=(DataQualityReport.observed_at.desc(), DataQualityReport.id.desc()),
-        )
-        .label("rank"),
-    ).subquery()
-    rows = await session.scalars(
-        select(DataQualityReport).join(ranked, DataQualityReport.id == ranked.c.id).where(ranked.c.rank == 1)
-    )
-    return {row.contract_id: row for row in rows}
+    from titan.modules.market_data.queries import latest_quality_by_contract
+
+    return await latest_quality_by_contract(session)
 
 
 async def _oi_changes(session: AsyncSession, observed_at: datetime) -> dict[int, float]:
-    ranked = (
-        select(
-            OpenInterestHistory.contract_id.label("contract_id"),
-            OpenInterestHistory.open_interest.label("open_interest"),
-            func.row_number()
-            .over(
-                partition_by=OpenInterestHistory.contract_id,
-                order_by=(OpenInterestHistory.observed_at.desc(), OpenInterestHistory.id.desc()),
-            )
-            .label("rank"),
-        )
-        .where(OpenInterestHistory.observed_at >= observed_at - timedelta(days=2))
-        .subquery()
-    )
-    rows = await session.execute(
-        select(ranked.c.contract_id, ranked.c.open_interest, ranked.c.rank)
-        .where(ranked.c.rank <= 2)
-        .order_by(ranked.c.contract_id, ranked.c.rank)
-    )
-    grouped: dict[int, list[Decimal]] = {}
-    for row in rows:
-        grouped.setdefault(row.contract_id, []).append(row.open_interest)
+    from titan.modules.market_data.queries import recent_oi_by_contract
+
+    grouped = await recent_oi_by_contract(session, limit=2, since=observed_at - timedelta(days=2))
     changes: dict[int, float] = {}
     for contract_id, values in grouped.items():
         if len(values) >= 2 and values[1] > 0:
@@ -260,8 +212,10 @@ async def capture_order_books(
             OrderBookSnapshot(
                 contract_id=contract.id,
                 observed_at=observed_at,
-                bids=[[str(price), str(quantity)] for price, quantity in result.bids],
-                asks=[[str(price), str(quantity)] for price, quantity in result.asks],
+                # Full 20-level depth is aggregated into the notional/imbalance columns below;
+                # no reader consumes raw level arrays from DB, so retain top-of-book only.
+                bids=[[str(price), str(quantity)] for price, quantity in result.bids[:1]],
+                asks=[[str(price), str(quantity)] for price, quantity in result.asks[:1]],
                 spread_bps=Decimal(str(spread_bps)) if spread_bps is not None else None,
                 bid_depth_notional=Decimal(str(bid_depth)),
                 ask_depth_notional=Decimal(str(ask_depth)),
@@ -327,6 +281,8 @@ async def evaluate_assets(
             return value if value is not None else -1.0
 
         liquid_candidates = sorted(contracts, key=liquidity_key, reverse=True)[:200]
+        # All DB reads above are complete; release the read tx before 200 order-book HTTP calls.
+        await session.commit()
         orderbooks = await capture_order_books(session, client, liquid_candidates, observed_at)
 
     raw: dict[int, dict[str, float | None]] = {}
@@ -489,9 +445,35 @@ async def evaluate_assets(
 
 
 async def persist_asset_scores(
-    session: AsyncSession, evaluations: list[AssetEvaluation], observed_at: datetime
+    session: AsyncSession,
+    evaluations: list[AssetEvaluation],
+    observed_at: datetime,
+    *,
+    rollup_hourly: bool = True,
 ) -> None:
+    from titan.modules.market_data.queries import is_hourly_anchor, latest_states_by_key
+
+    previous: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    anchor = not rollup_hourly or is_hourly_anchor(observed_at)
+    if rollup_hourly and not anchor and evaluations:
+        previous = await latest_states_by_key(
+            session,
+            model=AssetScore,
+            key_columns=(AssetScore.contract_id,),
+            value_columns=(AssetScore.eligible, AssetScore.hard_filter_failures),
+            contract_ids=[ev.contract.id for ev in evaluations],
+        )
     for evaluation in evaluations:
+        # Contract.asset_score is consumed live by strategies/core-intelligence: always update it.
+        evaluation.contract.asset_score = Decimal(str(evaluation.score))
+        if not anchor:
+            prior = previous.get((evaluation.contract.id,))
+            if (
+                prior is not None
+                and prior[0] == evaluation.eligible
+                and list(prior[1] or []) == list(evaluation.failures)
+            ):
+                continue
         session.add(
             AssetScore(
                 contract_id=evaluation.contract.id,
@@ -502,7 +484,6 @@ async def persist_asset_scores(
                 hard_filter_failures=evaluation.failures,
             )
         )
-        evaluation.contract.asset_score = Decimal(str(evaluation.score))
     await session.flush()
 
 
@@ -544,16 +525,16 @@ async def select_tiers(
         for evaluation in evaluations
         if evaluation.contract.tier == AssetTier.CORE and evaluation.eligible
     }
-    last_rotation_rows = await session.scalars(
-        select(AssetRotationHistory)
-        .where(AssetRotationHistory.to_tier == AssetTier.CORE)
-        .order_by(AssetRotationHistory.observed_at.desc())
+    from titan.modules.market_data.queries import (
+        is_hourly_anchor,
+        latest_core_rotation_entries,
+        latest_states_by_key,
     )
-    last_core_entry: dict[int, datetime] = {}
-    for row in last_rotation_rows:
-        if row.contract_id not in last_core_entry:
-            value = row.observed_at
-            last_core_entry[row.contract_id] = value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+    last_core_entry = {
+        contract_id: value.replace(tzinfo=UTC) if value.tzinfo is None else value
+        for contract_id, value in (await latest_core_rotation_entries(session)).items()
+    }
 
     selected = [evaluation for evaluation in eligible if evaluation.score >= filters.min_core_score][
         :max_core
@@ -598,6 +579,17 @@ async def select_tiers(
     watchlist_candidates.sort(key=lambda item: (-item.opportunity_score, -item.score, item.contract.symbol))
     watchlist = watchlist_candidates[:max_watchlist]
     watchlist_ids = {evaluation.contract.id for evaluation in watchlist}
+
+    anchor = is_hourly_anchor(observed_at)
+    previous_rankings: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    if not anchor and evaluations:
+        previous_rankings = await latest_states_by_key(
+            session,
+            model=AssetRanking,
+            key_columns=(AssetRanking.contract_id,),
+            value_columns=(AssetRanking.tier, AssetRanking.rank),
+            contract_ids=[ev.contract.id for ev in evaluations],
+        )
 
     changes: list[dict[str, Any]] = []
     for evaluation in evaluations:
@@ -645,6 +637,15 @@ async def select_tiers(
                     "reason": reason,
                 }
             )
+        if not anchor:
+            prior = previous_rankings.get((contract.id,))
+            if prior is not None:
+                prev_tier, prev_rank = prior[0], prior[1]
+                meaningful_rank_change = (prev_rank or 10_000) <= 80 or (contract.rank or 10_000) <= 80
+                if str(prev_tier) == str(new_tier) and not (
+                    meaningful_rank_change and prev_rank != contract.rank
+                ):
+                    continue
         session.add(
             AssetRanking(
                 contract_id=contract.id,

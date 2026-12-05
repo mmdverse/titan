@@ -207,3 +207,86 @@ def validate_candles(
         issues=issues,
         candles=valid,
     )
+
+
+def summarize_stored_window(
+    stored_rows: list[tuple[datetime, datetime, Decimal, bool]],
+    timeframe: str,
+    *,
+    reference_candles: list[Candle],
+    now: datetime,
+) -> CandleValidationResult:
+    """Score an already validated persisted window from narrow (time, volume) tuples only.
+
+    Rows in ``market_candles`` are structurally validated before write and deduplicated by
+    ``(contract_id, timeframe, open_time)``. Re-reading eight Numeric(38, 18) OHLC/volume columns
+    into ORM objects on every minute refresh wastes CPU without changing gap/volume findings.
+    ``stored_rows`` must be ascending ``(open_time, close_time, volume, is_closed)`` tuples.
+    """
+    if timeframe not in INTERVAL_MS:
+        raise ValueError(f"unsupported timeframe: {timeframe}")
+    if not stored_rows:
+        return validate_candles([], timeframe, now=now)
+
+    expected_ms = INTERVAL_MS[timeframe]
+    issues: list[DataIssue] = []
+    closed_rows = [
+        (open_time, volume)
+        for open_time, close_time, volume, is_closed in stored_rows
+        if is_closed and close_time <= now
+    ]
+    open_count = len(stored_rows) - len(closed_rows)
+
+    missing = 0
+    for (previous_open, _), (current_open, _) in zip(closed_rows, closed_rows[1:], strict=False):
+        delta_ms = (current_open - previous_open).total_seconds() * 1000
+        if delta_ms > expected_ms:
+            count = max(0, int(round(delta_ms / expected_ms)) - 1)
+            missing += count
+            issues.append(
+                DataIssue(
+                    "HISTORICAL_GAP",
+                    "critical" if count > 2 else "warning",
+                    f"{count} candle(s) missing between closed bars",
+                    previous_open,
+                )
+            )
+
+    volumes = [float(volume) for _, volume in closed_rows if volume > 0]
+    abnormal = 0
+    if len(volumes) >= 20:
+        center = median(volumes)
+        if center > 0:
+            threshold = Decimal(str(center * 100))
+            abnormal = sum(1 for _, volume in closed_rows if volume > threshold)
+            if abnormal:
+                issues.append(
+                    DataIssue("ABNORMAL_VOLUME", "warning", f"{abnormal} extreme volume observations")
+                )
+
+    valid_count = len(closed_rows)
+    score = max(0.0, 100.0 - min(30.0, missing * 1.5) - min(10.0, abnormal * 0.5))
+    missing_ratio = missing / max(1, valid_count + missing)
+    if missing_ratio > 0.01:
+        status = "FAIL"
+    elif score < 98 or missing or abnormal:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    return CandleValidationResult(
+        timeframe=timeframe,
+        input_count=len(stored_rows),
+        valid_count=valid_count,
+        duplicate_count=0,
+        out_of_order_count=0,
+        invalid_ohlc_count=0,
+        missing_bar_count=missing,
+        open_candle_count=open_count,
+        misaligned_count=0,
+        abnormal_volume_count=abnormal,
+        score=round(score, 4),
+        status=status,
+        issues=issues,
+        candles=reference_candles,
+    )

@@ -2,24 +2,26 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 
 from titan.core.config import Settings
 from titan.db.models import (
+    CandleSyncState,
     Contract,
     Exchange,
     JobRun,
-    MarketCandle,
-    MarketTicker,
-    OrderBookSnapshot,
+    RuntimeState,
     SystemEvent,
+    TimeframeSyncState,
 )
 from titan.db.session import Database
 from titan.exchange.toobit.client import ToobitPublicClient
+from titan.exchange.toobit.rate_limit import PRIORITY_CRITICAL
 from titan.modules.assets.scoring import HardFilterConfig, ScoringWeights, refresh_asset_intelligence
 from titan.modules.market_data.collector import sync_candles
 from titan.modules.universe.market_snapshot import capture_market_snapshot
 from titan.modules.universe.service import sync_universe
+from titan.workers.retention import apply_retention
 
 
 async def discover_universe(database: Database, client: ToobitPublicClient) -> dict[str, Any]:
@@ -120,44 +122,6 @@ async def sync_core_candles(
         "errors": [str(result) for result in failures[:20]],
         "reports": reports,
     }
-
-
-async def apply_retention(
-    database: Database,
-    *,
-    now: datetime | None = None,
-    ticker_retention_days: int = 14,
-    orderbook_retention_days: int = 3,
-) -> dict[str, int]:
-    """Prune reproducible high-volume snapshots; retain all candle history by default.
-
-    Candles feed ATL/research reconstruction and may not be recoverable from the exchange later.
-    Consequently this automated policy never deletes MarketCandle rows. A future archival policy
-    must verify a durable archive and explicit recovery path before moving or pruning candles.
-    """
-    now = now or datetime.now(tz=UTC)
-    cutoffs = {
-        "tickers": now - timedelta(days=ticker_retention_days),
-        "orderbooks": now - timedelta(days=orderbook_retention_days),
-    }
-    deleted: dict[str, int] = {"candles": 0}
-    async with database.session() as session:
-        for name, model, column in (
-            ("tickers", MarketTicker, MarketTicker.observed_at),
-            ("orderbooks", OrderBookSnapshot, OrderBookSnapshot.observed_at),
-        ):
-            result = await session.execute(delete(model).where(column < cutoffs[name]))
-            deleted[name] = getattr(result, "rowcount", 0) or 0
-        session.add(
-            SystemEvent(
-                level="INFO",
-                component="retention",
-                event_type="RETENTION_APPLIED",
-                message="Expired reproducible ticker/orderbook snapshots removed; candle history preserved",
-                details={"deleted": deleted, "cutoffs": {k: v.isoformat() for k, v in cutoffs.items()}},
-            )
-        )
-    return deleted
 
 
 __all__ = [
@@ -294,18 +258,79 @@ async def _missing_timeframes(database: Database, timeframes: tuple[str, ...]) -
         if not monitorable:
             return timeframes
         rows = await session.execute(
-            select(MarketCandle.timeframe, func.count(func.distinct(MarketCandle.contract_id)))
-            .join(Contract, MarketCandle.contract_id == Contract.id)
+            select(CandleSyncState.timeframe, func.count())
+            .join(Contract, CandleSyncState.contract_id == Contract.id)
             .where(
-                MarketCandle.timeframe.in_(timeframes),
+                CandleSyncState.timeframe.in_(timeframes),
+                CandleSyncState.last_closed_open_time.is_not(None),
                 Contract.is_active.is_(True),
                 Contract.is_crypto.is_(True),
                 Contract.contract_type == "PERPETUAL",
             )
-            .group_by(MarketCandle.timeframe)
+            .group_by(CandleSyncState.timeframe)
         )
         covered = {timeframe: count for timeframe, count in rows}
     return tuple(timeframe for timeframe in timeframes if covered.get(timeframe, 0) < monitorable)
+
+
+async def _seed_timeframe_state_from_job_runs(
+    database: Database, timeframes: tuple[str, ...], now: datetime
+) -> None:
+    """One-time handoff from pre-DB-1 JobRun history into O(1) timeframe_sync_state."""
+    async with database.session() as session:
+        existing = await session.scalar(select(func.count()).select_from(TimeframeSyncState))
+        if existing:
+            return
+        runs: list[dict[str, Any] | None] = list(
+            (
+                await session.scalars(
+                    select(JobRun.details)
+                    .where(
+                        JobRun.job_name == "shared-market-data",
+                        JobRun.status == "SUCCESS",
+                        JobRun.started_at >= now - timedelta(days=3),
+                    )
+                    .order_by(JobRun.started_at.desc())
+                    .limit(5000)
+                )
+            ).all()
+        )
+        last: dict[str, datetime] = {}
+        for details in runs:
+            result = (details or {}).get("result") or {}
+            if not isinstance(result, dict):
+                continue
+            failed = result.get("failed")
+            failed_timeframes = result.get("failed_timeframes")
+            if failed != 0 and not isinstance(failed_timeframes, list):
+                continue
+            try:
+                observed = datetime.fromisoformat(result["observed_at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            observed = observed.replace(tzinfo=UTC) if observed.tzinfo is None else observed.astimezone(UTC)
+            if observed > now:
+                continue
+            for timeframe in result.get("timeframes", []):
+                if (
+                    timeframe in timeframes
+                    and timeframe not in last
+                    and timeframe not in (failed_timeframes or [])
+                ):
+                    last[timeframe] = observed
+            if len(last) == len(timeframes):
+                break
+        seeded_at = datetime.now(tz=UTC)
+        for timeframe in timeframes:
+            session.add(
+                TimeframeSyncState(
+                    timeframe=timeframe,
+                    last_clean_observed_at=last.get(timeframe),
+                    last_run_at=seeded_at,
+                    last_failed_count=0,
+                    updated_at=seeded_at,
+                )
+            )
 
 
 async def _overdue_market_timeframes(
@@ -321,43 +346,27 @@ async def _overdue_market_timeframes(
 
     now = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
     async with database.session() as session:
-        runs = (
+        if not await session.scalar(select(func.count()).select_from(TimeframeSyncState)):
+            initialized = True
+        else:
+            initialized = False
+    if initialized:
+        await _seed_timeframe_state_from_job_runs(database, timeframes, now)
+
+    async with database.session() as session:
+        rows = (
             await session.scalars(
-                select(JobRun)
-                .where(
-                    JobRun.job_name == "shared-market-data",
-                    JobRun.status == "SUCCESS",
-                    JobRun.started_at >= now - timedelta(days=3),
-                )
-                .order_by(JobRun.started_at.desc())
-                .limit(5000)
+                select(TimeframeSyncState).where(TimeframeSyncState.timeframe.in_(timeframes))
             )
         ).all()
     last: dict[str, datetime] = {}
-    for run in runs:
-        result = (run.details or {}).get("result") or {}
-        if not isinstance(result, dict):
-            continue
-        failed = result.get("failed")
-        failed_timeframes = result.get("failed_timeframes")
-        if failed != 0 and not isinstance(failed_timeframes, list):
-            continue
-        try:
-            observed = datetime.fromisoformat(result["observed_at"])
-        except (KeyError, TypeError, ValueError):
+    for row in rows:
+        observed = row.last_clean_observed_at
+        if observed is None:
             continue
         observed = observed.replace(tzinfo=UTC) if observed.tzinfo is None else observed.astimezone(UTC)
-        if observed > now:
-            continue
-        for timeframe in result.get("timeframes", []):
-            if (
-                timeframe in timeframes
-                and timeframe not in last
-                and timeframe not in (failed_timeframes or [])
-            ):
-                last[timeframe] = observed
-        if len(last) == len(timeframes):
-            break
+        if observed <= now:
+            last[row.timeframe] = observed
     overdue = [
         timeframe
         for timeframe in timeframes
@@ -406,7 +415,12 @@ async def sync_shared_market_data(
 
 
 async def _cursor(database: Database, component: str) -> int:
+    key = f"rotation_cursor:{component}"
     async with database.session() as session:
+        state = await session.get(RuntimeState, key)
+        if state is not None:
+            return int((state.value or {}).get("next_after_id", 0))
+        # One-time fallback for upgrades from SystemEvent-based cursors.
         row = await session.scalar(
             select(SystemEvent)
             .where(
@@ -420,16 +434,15 @@ async def _cursor(database: Database, component: str) -> int:
 
 
 async def _save_cursor(database: Database, component: str, next_after_id: int) -> None:
+    key = f"rotation_cursor:{component}"
+    now = datetime.now(tz=UTC)
     async with database.session() as session:
-        session.add(
-            SystemEvent(
-                level="INFO",
-                component=component,
-                event_type="ROTATION_CURSOR",
-                message="Full-market rotating batch cursor",
-                details={"next_after_id": next_after_id},
-            )
-        )
+        state = await session.get(RuntimeState, key)
+        if state is None:
+            session.add(RuntimeState(key=key, value={"next_after_id": next_after_id}, updated_at=now))
+        else:
+            state.value = {"next_after_id": next_after_id}
+            state.updated_at = now
 
 
 async def retry_telegram_notifications(
@@ -492,7 +505,8 @@ async def run_fast_short_term_lifecycle(
     async def fetch(contract_id: int, symbol: str) -> tuple[int, list[Any]]:
         try:
             bars = await asyncio.wait_for(
-                client.klines(symbol, "1m", limit=80, server_now=now), timeout=8
+                client.klines(symbol, "1m", limit=80, server_now=now, priority=PRIORITY_CRITICAL),
+                timeout=8,
             )
             return contract_id, bars
         except Exception:
@@ -581,7 +595,14 @@ async def run_atl_monitor(
             contracts.extend(wrapped)
         if not contracts and cursor:
             contracts = list((await session.scalars(base_query.limit(batch_size))).all())
-        reports = [await scan_atl_contract(session, client, contract, now=now) for contract in contracts]
+        # Release the read transaction before paginated exchange HTTP inside scan_atl_contract.
+        await session.commit()
+        reports = []
+        for contract in contracts:
+            report = await scan_atl_contract(session, client, contract, now=now)
+            # Commit per contract so bootstrap progress survives restarts and never holds a long tx.
+            await session.commit()
+            reports.append(report)
         event_ids = [event_id for report in reports for event_id in report.get("events", [])]
         notifications = await dispatch_atl_alerts(session, settings, event_ids) if event_ids else []
         next_cursor = contracts[-1].id if contracts else cursor

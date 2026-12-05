@@ -145,7 +145,19 @@ async def analyze_contract_intelligence(
     now: datetime | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
+    from titan.modules.market_data.queries import is_hourly_anchor, latest_states_by_key
+
     now = now or datetime.now(tz=UTC)
+    anchor = not persist or is_hourly_anchor(now)
+    previous_regimes: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    if persist and not anchor:
+        previous_regimes = await latest_states_by_key(
+            session,
+            model=MarketRegime,
+            key_columns=(MarketRegime.contract_id, MarketRegime.timeframe),
+            value_columns=(MarketRegime.regime, MarketRegime.features),
+            contract_ids=[contract.id],
+        )
     frames: dict[str, pd.DataFrame] = {}
     regimes: dict[str, Any] = {}
     quality: dict[str, Any] = {}
@@ -165,6 +177,14 @@ async def analyze_contract_intelligence(
         }
         result = detect_regime(frame, data_quality_score=validation.score)
         regimes[timeframe] = result.as_dict()
+        if persist and not anchor:
+            prior = previous_regimes.get((contract.id, timeframe))
+            if (
+                prior is not None
+                and prior[0] == result.regime
+                and (prior[1] or {}).get("data_quality_status") == validation.status
+            ):
+                continue
         if persist:
             session.add(
                 MarketRegime(

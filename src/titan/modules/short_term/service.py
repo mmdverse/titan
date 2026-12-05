@@ -102,22 +102,9 @@ def signal_dict(row: ShortTermSignal, contract: Contract | None = None) -> dict[
 
 
 async def _latest_tickers(session: AsyncSession) -> dict[int, MarketTicker]:
-    latest = (
-        select(
-            MarketTicker.contract_id.label("contract_id"),
-            func.max(MarketTicker.observed_at).label("observed_at"),
-        )
-        .group_by(MarketTicker.contract_id)
-        .subquery()
-    )
-    rows = await session.scalars(
-        select(MarketTicker).join(
-            latest,
-            (MarketTicker.contract_id == latest.c.contract_id)
-            & (MarketTicker.observed_at == latest.c.observed_at),
-        )
-    )
-    return {row.contract_id: row for row in rows}
+    from titan.modules.market_data.queries import latest_tickers_by_contract
+
+    return await latest_tickers_by_contract(session)
 
 
 async def select_signal_universe(
@@ -569,9 +556,13 @@ async def _advance_checkpointed_lifecycle(
 
 
 async def update_short_term_lifecycle(
-    database: Database, *, now: datetime | None = None, limit: int = 500,
+    database: Database,
+    *,
+    now: datetime | None = None,
+    limit: int = 500,
     live_candles: dict[int, list[Any]] | None = None,
-    only_notified_1m: bool = False, exclude_notified_1m: bool = False,
+    only_notified_1m: bool = False,
+    exclude_notified_1m: bool = False,
 ) -> dict[str, Any]:
     """Update activation and TP/SL outcomes from subsequent real closed candles.
 
