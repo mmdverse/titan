@@ -76,6 +76,7 @@ def _telegram_http_error(response: httpx.Response) -> str:
         ("message is too long", "message_too_long"),
         ("not enough rights", "insufficient_rights"),
         ("bot was blocked", "bot_blocked"),
+        ("too many requests", "rate_limited"),
     )
     reason = next((name for phrase, name in reasons if phrase in description), "unclassified")
     return f"Telegram HTTP {response.status_code}: {reason}"
@@ -163,36 +164,43 @@ async def _deliver(
     if not targets:
         return {"status": "DISABLED", "reason": "No chat ids configured for category"}
     results: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(timeout=settings.toobit_timeout_seconds) as client:
+    # Telegram HTTP must finish well inside PostgreSQL's 15s idle_in_transaction_session_timeout:
+    # callers hold transaction-scoped advisory locks (pg_advisory_xact_lock) across _deliver, so
+    # we must NOT commit mid-flight and must never sleep 30s+ on 429 while holding _send_lock or
+    # an open DB transaction. Longer rate-limit backoffs are deferred to retry_failed_deliveries
+    # (60s outbox tick, attempts < 6).
+    async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
         for chat_id in targets:
-            key = f"{dedupe_key}:{chat_id}"
-            existing = await session.scalar(
-                select(TelegramDelivery).where(TelegramDelivery.dedupe_key == key)
-            )
-            if existing is not None and existing.status == "SENT":
-                results.append({"chat_id": chat_id, "status": "DUPLICATE"})
-                continue
-            delivery = existing or TelegramDelivery(
-                dedupe_key=key,
-                chat_id=str(chat_id),
-                message_type=message_type,
-                payload=payload,
-                status="PENDING",
-                attempts=0,
-            )
-            if existing is None:
-                session.add(delivery)
-            delivery.attempts += 1
-            reply_to_message_id = (reply_to_by_chat or {}).get(chat_id)
-            delivery.payload = {
-                **payload,
-                "_text": text,
-                **({"reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}),
-            }
-            try:
-                body: dict[str, Any] | None = None
-                async with _send_lock:
-                    for attempt in range(6):
+            # Acquire _send_lock before running any SQL in _deliver so lock waiters never start
+            # a new transaction on this session while blocked behind another send.
+            async with _send_lock:
+                key = f"{dedupe_key}:{chat_id}"
+                existing = await session.scalar(
+                    select(TelegramDelivery).where(TelegramDelivery.dedupe_key == key)
+                )
+                if existing is not None and existing.status == "SENT":
+                    results.append({"chat_id": chat_id, "status": "DUPLICATE"})
+                    continue
+                delivery = existing or TelegramDelivery(
+                    dedupe_key=key,
+                    chat_id=str(chat_id),
+                    message_type=message_type,
+                    payload=payload,
+                    status="PENDING",
+                    attempts=0,
+                )
+                if existing is None:
+                    session.add(delivery)
+                delivery.attempts += 1
+                reply_to_message_id = (reply_to_by_chat or {}).get(chat_id)
+                delivery.payload = {
+                    **payload,
+                    "_text": text,
+                    **({"reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}),
+                }
+                try:
+                    body: dict[str, Any] | None = None
+                    for attempt in range(2):
                         wait = 1.1 - (monotonic() - _last_chat_send.get(chat_id, 0.0))
                         if wait > 0:
                             await asyncio.sleep(wait)
@@ -238,13 +246,19 @@ async def _deliver(
                             json=send_payload,
                         )
                         _last_chat_send[chat_id] = monotonic()
-                        if response.status_code == 429 and attempt < 5:
+                        if response.status_code == 429:
                             try:
-                                retry_after = int(response.json().get("parameters", {}).get("retry_after", 2))
+                                retry_after = int(
+                                    response.json().get("parameters", {}).get("retry_after", 30)
+                                )
                             except (ValueError, TypeError):
-                                retry_after = 2
-                            await asyncio.sleep(min(max(retry_after, 1), 30) + 0.2)
-                            continue
+                                retry_after = 30
+                            if attempt == 0 and retry_after <= 2:
+                                await asyncio.sleep(max(retry_after, 1) + 0.2)
+                                continue
+                            # Defer longer flood-waits to the 60s outbox retry tick instead of
+                            # holding an open DB transaction + advisory lock across a 30s sleep.
+                            raise RuntimeError("Telegram HTTP 429: rate_limited")
                         if response.status_code >= 400:
                             raise RuntimeError(_telegram_http_error(response))
                         response.raise_for_status()
@@ -253,22 +267,22 @@ async def _deliver(
                             raise RuntimeError(str(response_body.get("description", "Telegram send failed")))
                         body = response_body
                         break
-                if body is None:
-                    raise RuntimeError("Telegram send retries exhausted")
-                delivery.status = "SENT"
-                delivery.sent_at = datetime.now(tz=UTC)
-                delivery.telegram_message_id = str(body.get("result", {}).get("message_id", ""))
-                delivery.error = None
-                results.append({"chat_id": chat_id, "status": "SENT"})
-            except _ExpiredSignal as exc:
-                delivery.status = "CANCELLED"
-                delivery.error = str(exc)
-                results.append({"chat_id": chat_id, "status": "CANCELLED"})
-            except Exception as exc:
-                error = _safe_error(exc, settings.telegram_bot_token)
-                delivery.status = "FAILED"
-                delivery.error = error
-                results.append({"chat_id": chat_id, "status": "FAILED", "error": error})
+                    if body is None:
+                        raise RuntimeError("Telegram send retries exhausted")
+                    delivery.status = "SENT"
+                    delivery.sent_at = datetime.now(tz=UTC)
+                    delivery.telegram_message_id = str(body.get("result", {}).get("message_id", ""))
+                    delivery.error = None
+                    results.append({"chat_id": chat_id, "status": "SENT"})
+                except _ExpiredSignal as exc:
+                    delivery.status = "CANCELLED"
+                    delivery.error = str(exc)
+                    results.append({"chat_id": chat_id, "status": "CANCELLED"})
+                except Exception as exc:
+                    error = _safe_error(exc, settings.telegram_bot_token)
+                    delivery.status = "FAILED"
+                    delivery.error = error
+                    results.append({"chat_id": chat_id, "status": "FAILED", "error": error})
     await session.flush()
     return {"status": "PROCESSED", "deliveries": results}
 
@@ -893,8 +907,12 @@ async def retry_failed_deliveries(
             )
             contract = await session.get(Contract, outcome_signal.contract_id) if outcome_signal else None
             if (
-                outcome_signal is None or contract is None or status not in valid_statuses
-                or origin is None or not origin.telegram_message_id or reply_to is None
+                outcome_signal is None
+                or contract is None
+                or status not in valid_statuses
+                or origin is None
+                or not origin.telegram_message_id
+                or reply_to is None
                 or str(reply_to) != origin.telegram_message_id
             ):
                 delivery.status = "CANCELLED"

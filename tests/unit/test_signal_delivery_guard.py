@@ -405,10 +405,93 @@ def test_prior_entry_touch_is_not_fill_or_invalidation_but_target_and_stop_are(d
     if direction == "SHORT":
         candidate = replace(candidate, direction="SHORT", stop_loss=110, tp1=95, tp2=92, tp3=88)
     touch = SimpleNamespace(open=100, high=102, low=99, close=101, quality_flags=[])
-    target = SimpleNamespace(open=100, high=106 if direction == "LONG" else 102,
-                             low=99 if direction == "LONG" else 94, close=101, quality_flags=[])
-    stop = SimpleNamespace(open=100, high=102 if direction == "LONG" else 111,
-                           low=89 if direction == "LONG" else 99, close=101, quality_flags=[])
+    target = SimpleNamespace(
+        open=100,
+        high=106 if direction == "LONG" else 102,
+        low=99 if direction == "LONG" else 94,
+        close=101,
+        quality_flags=[],
+    )
+    stop = SimpleNamespace(
+        open=100,
+        high=102 if direction == "LONG" else 111,
+        low=89 if direction == "LONG" else 99,
+        close=101,
+        quality_flags=[],
+    )
     assert _check_range(touch, candidate) == "VALID"
     assert _check_range(target, candidate) == "INVALID"
     assert _check_range(stop, candidate) == "INVALID"
+
+
+async def test_dispatch_selected_releases_db_transaction_before_live_http(database, settings, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from titan.exchange.toobit.rate_limit import PRIORITY_CRITICAL
+    from titan.modules.notifications import telegram
+    from titan.modules.short_term.selection import close_due_windows, dispatch_selected
+
+    now = datetime.now(UTC)
+    start = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+    released: list[AsyncSession] = []
+    http_tx_states: list[tuple[int | None, bool | None]] = []
+    orig_rollback = AsyncSession.rollback
+
+    async def spy_rollback(self):
+        if self.info.get("short_term_market_client") is not None and self.in_transaction():
+            released.append(self)
+        return await orig_rollback(self)
+
+    class GuardClient:
+        async def klines(self, symbol, interval, **kwargs):
+            assert kwargs.get("priority") == PRIORITY_CRITICAL
+            assert len(released) == 1
+            http_tx_states.append((id(released[0]), released[0].in_transaction()))
+            return [
+                SimpleNamespace(
+                    open_time=start + timedelta(minutes=i),
+                    close_time=start + timedelta(minutes=i + 1),
+                    open=Decimal("102"),
+                    high=Decimal("103"),
+                    low=Decimal("102"),
+                    close=Decimal("102"),
+                    is_closed=i == 0,
+                )
+                for i in range(2)
+            ]
+
+    class OkHTTP:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, *, json):
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {"ok": True, "result": {"message_id": 321}},
+            )
+
+    monkeypatch.setattr(AsyncSession, "rollback", spy_rollback)
+    monkeypatch.setattr(telegram.httpx, "AsyncClient", OkHTTP)
+    async with database.session() as session:
+        contract = await _contract(session, symbol="NOTX-LIVE-SWAP-USDT")
+        signal = await _persist_candidate(session, contract, _candidate(start))
+        assert signal is not None
+        signal.context = {**signal.context, "selection_queue_v1": True}
+        await session.flush()
+        window = await enqueue_candidate(session, signal)
+    async with database.session() as session:
+        await close_due_windows(session, now=window + timedelta(minutes=5))
+
+    result = await dispatch_selected(database, settings, client=GuardClient())
+    assert result["examined"] == 1
+    # First klines call runs in the pre-delivery check session with NO open transaction.
+    assert http_tx_states and http_tx_states[0][1] is False

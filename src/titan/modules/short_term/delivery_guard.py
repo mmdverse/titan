@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.db.models import Contract, MarketCandle, MarketTicker, ShortTermSignal
+from titan.exchange.toobit.rate_limit import PRIORITY_CRITICAL
 
 
 def aware(value: datetime) -> datetime:
@@ -81,15 +82,21 @@ async def check_candidate_for_delivery(
         contract = await session.get(Contract, signal.contract_id)
         if contract is None:
             return "DEFER"
+        symbol = contract.symbol
+        if session.info.pop("delivery_guard_release_before_http", False):
+            # Callers without pending writes/advisory locks (dispatch_selected) opt in so
+            # no read transaction stays open across exchange HTTP.
+            await session.rollback()
         try:
             live = await client.klines(
-                contract.symbol,
+                symbol,
                 "1m",
                 start_time=int(live_start.timestamp() * 1000),
                 # Toobit endTime can exclude the still-forming candle. Fetch the
                 # latest bounded page and verify exact timestamps below instead.
                 limit=61,
                 server_now=now,
+                priority=PRIORITY_CRITICAL,
             )
         except Exception:
             return "DEFER"

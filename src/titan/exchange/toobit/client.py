@@ -1,5 +1,8 @@
 import asyncio
 import time
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -68,6 +71,91 @@ def decimal_or_none(value: Any) -> Decimal | None:
     return result if result.is_finite() else None
 
 
+class PriorityHttpLimiter:
+    """Bounded HTTP concurrency with strict priority lanes and a reserved interactive slot.
+
+    A plain FIFO Semaphore lets a 1,500-request candle backfill sit ahead of a pre-delivery
+    guard check for tens of seconds while the caller holds a short DB transaction. Bulk
+    traffic may use at most ``limit - 1`` slots so CRITICAL/NORMAL requests start within
+    one in-flight HTTP round-trip instead of waiting behind the backfill queue.
+    """
+
+    def __init__(self, limit: int) -> None:
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        self.limit = limit
+        self.bulk_limit = max(1, limit - 1) if limit > 1 else 1
+        self._in_flight = 0
+        self._bulk_in_flight = 0
+        self._waiters: dict[int, deque[asyncio.Future[None]]] = {
+            PRIORITY_CRITICAL: deque(),
+            PRIORITY_NORMAL: deque(),
+            PRIORITY_BULK: deque(),
+        }
+
+    @staticmethod
+    def _lane(priority: int) -> int:
+        return min(max(priority, PRIORITY_CRITICAL), PRIORITY_BULK)
+
+    def _can_start(self, lane: int) -> bool:
+        if self._in_flight >= self.limit:
+            return False
+        return not (lane >= PRIORITY_BULK and self._bulk_in_flight >= self.bulk_limit)
+
+    def _grant(self, lane: int) -> None:
+        self._in_flight += 1
+        if lane >= PRIORITY_BULK:
+            self._bulk_in_flight += 1
+
+    def _wake_next(self) -> None:
+        for lane in (PRIORITY_CRITICAL, PRIORITY_NORMAL, PRIORITY_BULK):
+            queue = self._waiters[lane]
+            while queue:
+                waiter = queue[0]
+                if waiter.done():
+                    queue.popleft()
+                    continue
+                if not self._can_start(lane):
+                    break
+                queue.popleft()
+                self._grant(lane)
+                waiter.set_result(None)
+
+    async def acquire(self, priority: int = PRIORITY_NORMAL) -> None:
+        lane = self._lane(priority)
+        queued_ahead = any(self._waiters[p] for p in range(PRIORITY_CRITICAL, lane + 1))
+        if not queued_ahead and self._can_start(lane):
+            self._grant(lane)
+            return
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters[lane].append(waiter)
+        self._wake_next()
+        try:
+            await waiter
+        except BaseException:
+            if waiter.done() and not waiter.cancelled():
+                self.release(lane)
+            else:
+                waiter.cancel()
+            raise
+
+    def release(self, priority: int = PRIORITY_NORMAL) -> None:
+        lane = self._lane(priority)
+        self._in_flight -= 1
+        if lane >= PRIORITY_BULK:
+            self._bulk_in_flight -= 1
+        self._wake_next()
+
+    @asynccontextmanager
+    async def slot(self, priority: int = PRIORITY_NORMAL) -> AsyncIterator[None]:
+        lane = self._lane(priority)
+        await self.acquire(lane)
+        try:
+            yield
+        finally:
+            self.release(lane)
+
+
 class ToobitPublicClient:
     """Toobit public market-data client. There are deliberately no private/order methods."""
 
@@ -86,7 +174,7 @@ class ToobitPublicClient:
             global_per_minute=settings.toobit_requests_per_minute,
             low_priority_per_minute=settings.toobit_low_priority_per_minute,
         )
-        self.semaphore = asyncio.Semaphore(settings.toobit_max_concurrency)
+        self.semaphore = PriorityHttpLimiter(settings.toobit_max_concurrency)
         self.log = get_logger("toobit")
         self.metrics: dict[str, int | float | None] = {
             "requests": 0,
@@ -121,7 +209,7 @@ class ToobitPublicClient:
         for attempt in range(self.settings.toobit_max_retries + 1):
             started = time.perf_counter()
             try:
-                async with self.semaphore:
+                async with self.semaphore.slot(resolved_priority):
                     response = await self.http.get(path, params=clean_params)
                     latency_ms = (time.perf_counter() - started) * 1000
                     self.metrics["requests"] = int(self.metrics["requests"] or 0) + 1

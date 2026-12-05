@@ -254,9 +254,9 @@ async def scan_universe(
     database: Database = Depends(get_database),
     client: ToobitPublicClient = Depends(get_toobit),
 ) -> dict[str, Any]:
+    exchange_info = await client.exchange_info()
+    server_time = await client.server_time()
     async with database.session() as session:
-        exchange_info = await client.exchange_info()
-        server_time = await client.server_time()
         result = await sync_universe(
             session,
             exchange_info,

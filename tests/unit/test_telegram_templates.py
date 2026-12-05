@@ -195,8 +195,11 @@ def test_origin_message_ids_are_mapped_per_chat() -> None:
 def test_uncertain_outcome_is_not_claimed_as_trade_success() -> None:
     for status in ("TP3_HIT", "STOPPED"):
         text = signal_outcome(
-            direction="SHORT", symbol="BTC-SWAP-USDT", event=status,
-            exit_price=100, uncertain_entry=True,
+            direction="SHORT",
+            symbol="BTC-SWAP-USDT",
+            event=status,
+            exit_price=100,
+            uncertain_entry=True,
         )
         assert "نتیجه معامله: <b>نامشخص</b>" in text
         assert "این پیام فقط برخورد قیمت" in text
@@ -230,10 +233,70 @@ async def test_delivery_records_safe_telegram_response_class(settings, database)
                 )
             )
             result = await _deliver(
-                session, configured, dedupe_key="debug-failure", message_type="SHORT_TERM_OUTCOME",
-                text="test", payload={}, chat_ids=[12345], reply_to_by_chat={12345: 812},
+                session,
+                configured,
+                dedupe_key="debug-failure",
+                message_type="SHORT_TERM_OUTCOME",
+                text="test",
+                payload={},
+                chat_ids=[12345],
+                reply_to_by_chat={12345: 812},
             )
         row = await session.scalar(select(TelegramDelivery))
         assert result["deliveries"][0]["status"] == "FAILED"
         assert row is not None and row.error == "Telegram HTTP 400: reply_not_found"
         assert "test-token" not in row.error
+
+
+async def test_telegram_429_long_backoff_defers_to_outbox_without_sleeping_in_tx(settings, database) -> None:
+    from time import monotonic
+
+    from titan.modules.notifications import telegram
+    from titan.modules.notifications.telegram import retry_failed_deliveries
+
+    configured = settings.model_copy(
+        update={"telegram_enabled": True, "telegram_bot_token": "test-token", "telegram_chat_ids": [12345]}
+    )
+    telegram._last_chat_send.clear()
+    async with database.session() as session:
+        async with respx.mock:
+            route = respx.post("https://api.telegram.org/bottest-token/sendMessage").mock(
+                return_value=Response(
+                    429,
+                    json={
+                        "description": "Too Many Requests: retry after 30",
+                        "parameters": {"retry_after": 30},
+                    },
+                )
+            )
+            started = monotonic()
+            result = await _deliver(
+                session,
+                configured,
+                dedupe_key="rl-429",
+                message_type="TEST",
+                text="test",
+                payload={},
+                chat_ids=[12345],
+            )
+            elapsed = monotonic() - started
+        assert elapsed < 2.0
+        assert route.call_count == 1
+        assert result["deliveries"][0] == {
+            "chat_id": 12345,
+            "status": "FAILED",
+            "error": "Telegram HTTP 429: rate_limited",
+        }
+        row = await session.scalar(select(TelegramDelivery))
+        assert row is not None and row.status == "FAILED" and row.attempts == 1
+
+    telegram._last_chat_send.clear()
+    async with database.session() as session:
+        async with respx.mock:
+            respx.post("https://api.telegram.org/bottest-token/sendMessage").mock(
+                return_value=Response(200, json={"ok": True, "result": {"message_id": 99}})
+            )
+            retried = await retry_failed_deliveries(session, configured)
+        assert retried == {"attempted": 1, "sent": 1}
+        row = await session.scalar(select(TelegramDelivery))
+        assert row is not None and row.status == "SENT" and row.attempts == 2

@@ -219,6 +219,32 @@ async def dispatch_selected(database, settings, *, limit: int = 6, client=None):
         )
     results = []
     for signal_id in ids:
+        # Phase 1: claim under row locks, then COMMIT before any exchange HTTP so
+        # bulk market-data backfills can never keep this transaction idle >15s.
+        async with database.session() as session:
+            candidate = await session.scalar(
+                select(ShortTermSelectionCandidate)
+                .where(
+                    ShortTermSelectionCandidate.signal_id == signal_id,
+                    ShortTermSelectionCandidate.state == "SELECTED",
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if candidate is None:
+                continue
+            snapshot = await session.scalar(
+                select(ShortTermSignal)
+                .where(ShortTermSignal.id == signal_id)
+                .with_for_update(skip_locked=True)
+            )
+            if snapshot is None:
+                continue
+        async with database.session() as check_session:
+            if client is not None:
+                check_session.info["short_term_market_client"] = client
+                check_session.info["delivery_guard_release_before_http"] = True
+            check = await check_candidate_for_delivery(check_session, snapshot)
+        # Phase 2: re-acquire row locks and re-verify nothing transitioned during HTTP.
         async with database.session() as session:
             if client is not None:
                 session.info["short_term_market_client"] = client
@@ -237,9 +263,12 @@ async def dispatch_selected(database, settings, *, limit: int = 6, client=None):
                 .where(ShortTermSignal.id == signal_id)
                 .with_for_update(skip_locked=True)
             )
-            if signal is None:
+            if (
+                signal is None
+                or signal.status != "NEW"
+                or (signal.context or {}).get("selection_queue_v1") is None
+            ):
                 continue
-            check = await check_candidate_for_delivery(session, signal)
             if check == "DEFER":
                 candidate.next_attempt_at = datetime.now(UTC) + timedelta(seconds=90)
                 results.append("DEFERRED_DATA")

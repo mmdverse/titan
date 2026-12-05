@@ -116,3 +116,49 @@ async def test_token_bucket_rejects_weight_above_capacity() -> None:
     bucket = AsyncTokenBucket(10, 60)
     with pytest.raises(ValueError):
         await bucket.acquire(11)
+
+
+@pytest.mark.asyncio
+async def test_priority_http_limiter_reserves_interactive_slot_and_preempts_bulk_queue() -> None:
+    from titan.exchange.toobit.client import PriorityHttpLimiter
+
+    limiter = PriorityHttpLimiter(3)
+    gate = asyncio.Event()
+    bulk_started = 0
+    order: list[str] = []
+
+    async def worker(name: str, priority: int, *, count_bulk: bool = False) -> None:
+        nonlocal bulk_started
+        async with limiter.slot(priority):
+            if count_bulk:
+                bulk_started += 1
+            order.append(name)
+            await gate.wait()
+
+    bulk_tasks = [asyncio.create_task(worker(f"bulk-{i}", PRIORITY_BULK, count_bulk=True)) for i in range(6)]
+    await asyncio.sleep(0.02)
+    # With limit=3, bulk may hold at most 2 slots; 1 slot stays reserved for interactive work.
+    assert bulk_started == 2
+    assert limiter._in_flight == 2
+
+    normal_task = asyncio.create_task(worker("normal", PRIORITY_NORMAL))
+    await asyncio.sleep(0.02)
+    assert order == ["bulk-0", "bulk-1", "normal"]
+    assert limiter._in_flight == 3
+
+    # Now all 3 slots are busy: CRITICAL must beat both NORMAL and the 4 queued BULK waiters.
+    normal2_task = asyncio.create_task(worker("normal2", PRIORITY_NORMAL))
+    critical_task = asyncio.create_task(worker("critical", PRIORITY_CRITICAL))
+    await asyncio.sleep(0.02)
+    assert not critical_task.done() and not normal2_task.done()
+
+    # Cancelling a queued bulk waiter must neither grant nor leak a slot.
+    bulk_tasks[-1].cancel()
+    await asyncio.gather(bulk_tasks[-1], return_exceptions=True)
+    assert limiter._in_flight == 3
+
+    gate.set()
+    await asyncio.gather(critical_task, normal_task, normal2_task, *bulk_tasks[:-1])
+    assert order[3:] == ["critical", "normal2", "bulk-2", "bulk-3", "bulk-4"]
+    assert limiter._in_flight == 0
+    assert limiter._bulk_in_flight == 0
