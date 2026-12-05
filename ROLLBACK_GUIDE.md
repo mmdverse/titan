@@ -149,6 +149,8 @@ cd /opt/titan && docker compose up -d --no-deps worker
 (توجه: بازگشت به HTTP برای `3m/5m` در لین `PRIORITY_BULK` انجام می‌شود؛ روی ۱ vCPU بار SMD بیشتر می‌شود.)
 
 ج) **بازگشت فوری ایمیج به `83edabe7fc9f` (پیش از دروازهٔ تعاملی و فازبندی Cron):**
+
+*(نسخهٔ جاری Production: `cbaa9c8d79ab`. ایمیجهای میانی سالم و نگه‌داشته‌شده روی VPS: `8228be140935`، `4de720597c08`، `afade98308dc`، `83edabe7fc9f`، و بکاپ کامل پیش از دروازه: `/opt/titan-backups/pre_igate_20261205T084658Z.dump`.)*
 Migration `d9e1f2a3b4c5` کاملاً Expand-only است (فقط ۲ جدول جدید `short_term_signal_subscriptions` و `short_term_subscription_events` می‌سازد) و ایمیج `83edabe7fc9f` بدون Downgrade روی اسکیمای جدید بالا می‌آید. **هشدار:** ایمیج قدیمی وضعیت `ENTERED` در `short_term_signal_subscriptions` را پایش نمی‌کند؛ بنابراین پیش از بازگشت ایمیج، ابتدا بند (الف) را اجرا کنید و صبر کنید `SELECT count(*) FROM short_term_signal_subscriptions WHERE decision='ENTERED' AND monitor_status IN ('ENTERED','TP1_HIT','TP2_HIT')` صفر شود (یا پایش آن موقعیت‌ها را به مالک اعلام و منتقل کنید).
 ```bash
 cd /opt/titan

@@ -44,6 +44,17 @@
 
 ---
 
+### [2026-12-05 08:44–11:05 UTC] دروازهٔ تعاملی سیگنال + فازبندی SMD + سه موج بهینه‌سازی بر اساس Soak زنده
+- **`08:46:58Z` بکاپ کامل:** `/opt/titan-backups/pre_igate_20261205T084658Z.dump` (290MB، ۴۹ جدول، `.list` و `.sha256` تأییدشده: `OK`) + `env.pre_igate_20261205T084658Z` + `docker-compose.pre_igate_20261205T084658Z.yml`. اسنپ‌شات پیش از توقف: `st_ACTIVE=5, st_NEW=4, st_TP1_HIT=2, st_TP2_HIT=1`, `pending_lifecycle_outbox=0`. *(تلاش اول `08:44:52Z` پیش از هر تغییر به‌دلیل نبود `pg_restore` روی هاست متوقف شد؛ با `docker exec -i titan-postgres-1 pg_restore --list` اصلاح شد.)*
+- **`08:50:16Z` (`afade98308dc`):** دروازهٔ تعاملی (`d9e1f2a3b4c5`) + فازبندی Cron (`:02` SMD) + مشتق‌سازی محلی `3m/5m` (`http_saved=513/1026`). توقف ورکر ~۱۵s؛ هر ۱۷ Job با تریگر Cron تأیید شد؛ `TITAN_TRADING_ENABLED=false`.
+- **یافته‌های Soak زنده و اصلاحات FF متوالی:**
+  1. **`09:29:23Z` (`4de720597c08`, توقف ۲.۸s):** `pg_stat_statements` نشان داد کوئری ۲٬۰۰۰ ردیفی `_recent_window_tuples` با ۱۲۱.۶ میلیون ردیف (۶۷۸.۸s PG) رتبهٔ ۱ است → خلاصهٔ SQL تک‌ردیفی `_stored_window_summary_pg` (بیت‌اکزکت)؛ ایزوله‌سازی خطای commit در `sync_one` (رفع `PendingRollbackError` که کل ۵۱۳ نماد را FAIL می‌کرد)؛ حذف آپدیت‌های زیر ۱ امتیاز `Contract.data_quality_score` (۲۵٬۸۳۶ → ۱٬۳۲۹ UPDATE در ۱۳ دقیقه)؛ عدم Dirty کردن فیلدهای ثابت `Contract` در `scoring`.
+  2. **`10:05:54Z` (`8228be140935`, توقف ۳.۱s):** Soak نشان داد پس از QueuePool Timeout در `09:22:09Z` روی کانتینر قبلی، ردیف `job_locks` پاک نشده و SMD تا `09:47Z` (۲۵ دقیقه) `SKIPPED` مانده بود → لنگر قفل PG با `pg_try_advisory_lock` سطح‌سشن روی یک اتصال اختصاصی `titan-job-locks` (آزادسازی فوری توسط PG هنگام Crash/SIGKILL + commit پس از هر فراخوانی برای مصونیت از `idle_in_transaction=15s`؛ پاک‌سازی دستی ردیف مُردهٔ تأییدشده `bf7d46d2` در `09:47Z`)؛ محافظت از ثبت وضعیت Job و `release` در برابر خطای Pool؛ کاهش TTL پشتیبان SMD از ۱۸۰۰s به ۱۸۰s.
+  3. **`10:48:42Z` (`cbaa9c8d79ab`, توقف ۴.۰s — نسخهٔ جاری):** Soak نشان داد قفل سشن PG روی یک Manager مشترک Re-entrant است و `_bootstrap`+Cron در `10:06:02Z` دو SMD هم‌زمان اجرا کرده بودند → گارد `_held_pg`؛ کوئری `WITH recent AS` به‌دلیل Heap fetch هر ۲٬۰۰۰ ردیف میانگین ۲۰.۱۳ms طول می‌کشید → مسیر سریع `_clean_tail_window_summary_pg` با **Index Only Scan** (بازبینی کامل ساعتی/ناهماهنگی/جهش حجم)؛ حذف Hydration میلیون‌ها شیء ORM در `recent_candles`؛ سمافور بیرونی SMD از ۲۴ به ۱۲.
+- **وضعیت اعلان (`11:05Z`):** `notification_settings.TRADE_SIGNALS.enabled=false` است (`updated_at=2026-12-05 08:05:53Z` — خاموش‌شده از سمت ربات تلگرام، پیش از استقرار). سیگنال‌های تعاملی ساخته می‌شوند اما در فاز ارسال `DISABLED` می‌شوند و بدون هیچ سیگنال یتیمِ گیرکرده بسته می‌شوند (`11:04Z`: 982 CLOSED, 25 INVALIDATED, فقط 3 NEW تازه <۱۵ دقیقه). بدون تأیید مالک روشن نشده است. تمام کانتینرها/شبکه‌ها/ایمیج‌های تست یک‌بارمصرف حذف شدند؛ دیسک ۱۸GB آزاد (۵۳٪).
+
+---
+
 ## الگوی ثبت برای استقرارهای بعدی (از DB-1 به بعد برای هر استقرار تکمیل می‌شود)
 - تاریخ/ساعت شروع و پایان (UTC و تهران):
 - Commit مبدأ و مقصد + SHA ایمیج قبلی و جدید (`titan-worker:<git-sha>`):
