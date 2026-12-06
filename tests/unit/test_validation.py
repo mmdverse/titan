@@ -61,3 +61,19 @@ def test_promotion_requires_oos_robustness_paper_and_manual_approval() -> None:
         manual_production_approval=True,
     )
     assert stage == "PRODUCTION"
+
+
+def test_promotion_accepts_zero_drawdown_but_rejects_missing_and_nonfinite() -> None:
+    valid = {"trades": 20, "net_pnl": 100, "profit_factor": 1.5, "max_drawdown_percent": 0.0}
+    assert promotion_decision(validation=valid, out_of_sample=None, robustness=None)[0] == "CANDIDATE"
+    assert (
+        promotion_decision(validation=valid, out_of_sample=valid, robustness={"pass": True})[0]
+        == "PAPER_TRADING"
+    )
+    for bad in (None, float("nan"), float("inf"), -1):
+        metrics = {**valid, "max_drawdown_percent": bad}
+        assert promotion_decision(validation=metrics, out_of_sample=None, robustness=None)[0] == "TESTING"
+        assert (
+            promotion_decision(validation=valid, out_of_sample=metrics, robustness={"pass": True})[0]
+            == "CANDIDATE"
+        )

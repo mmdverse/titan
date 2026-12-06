@@ -81,3 +81,12 @@
   - جدول‌های جدید: `short_term_signal_subscriptions` (PK ترکیبی `(signal_id, chat_id)` + ایندکس جزئی `AWAITING`) و `short_term_subscription_events` (`UNIQUE(signal_id, chat_id, event_type)`). Retention: حذف رویدادها و اشتراک‌های پایان‌یافته پس از ۱۴ روز با پشتیبانی PK ترکیبی؛ پنجرهٔ حفاظت کندل شامل `data_timestamp - 2d` سیگنال‌های دارای اشتراک `AWAITING`/فعال.
 - **فازبندی قطعی روی ساعت دیواری UTC (CronTrigger):** `shared-market-data` در `:02` هر دقیقه (بلافاصله پس از بسته‌شدن `1m`)؛ تکمیل `1m` برای همهٔ ۵۱۳ نماد پیش از سایر TFها؛ مشتق‌سازی محلی بیت‌اکزکت `3m`/`5m` از `1m` بسته‌شده (`market_data_derive_from_1m=True`؛ صرفه‌جویی ۵۱۳ درخواست HTTP در هر چرخهٔ چند TF با fallback خودکار به HTTP در صورت gap)؛ پراکندگی `short-term-signals` (`*/2:26`)، `asset-scoring` (`*/5:48`)، `core-intelligence` (`3-59/5:40`; ابتدا `1-59/5:16` بود و پس از Soak با تصمیم مالک بازفازبندی شد) و سایر Jobها در ثانیه‌های غیرمتداخل. در صورت تغییر دورهٔ پیش‌فرض در env، تریگر به Interval برمی‌گردد.
 - **وضعیت آزمون پیش از استقرار:** روی PG17 + Redis 7 یک‌بارمصرف (Python 3.12): **226 passed, 0 failed, 0 skipped**؛ `DRIFT_COUNT=0`؛ Downgrade/Upgrade `d9e1f2a3b4c5 ↔ c8f1a2b3d4e5` موفق؛ `ruff` و `mypy` (۸۲ فایل) تمیز. `TITAN_TRADING_ENABLED=false` و تغییر Break-even مربوط به `PaperTrade` (فاز ۴) همچنان اعمال‌نشده است.
+
+## ۲۰۲۶-۱۲-۰۶ — شروع بازطراحی استراتژی در محیط محلی (در جریان، بدون Deploy)
+
+- نسخهٔ مبنا `e555eec`، پشتیبان Git قابل‌تأیید `/home/user/titan-pre-strategy-upgrade.bundle`؛ سرور و دیتابیس تولید بازدید یا تغییر نشدند.
+- باگ drawdown صفر و lookahead حجم در مدل نقدشوندگی/impact بک‌تست اصلاح شد؛ مدل و fingerprint نسخه‌گذاری شدند. این کار سایر نواقص execution/funding/liquidation را حل نمی‌کند.
+- BEST طبق تصمیم مالک به حداکثر سه نامزد در مجموع دو جهت تغییر یافت؛ سقف لغزان محافظه‌کارانه سه تلاش برای همهٔ جهت‌هاست. PostgreSQL concurrency در این محیط به دلیل نبود سرویس یک‌بارمصرف هنوز اجرا نشده است.
+- نسخهٔ آزمایشیِ جدا از عملیاتی برای Context، H2/L2 و breakout اضافه شد. هیچ موردی promote یا به Telegram/Paper متصل نشده است. سایر خانواده‌ها و bottom محلی/ساختاری پیاده نشده‌اند.
+- بک‌تست نمونهٔ بسیار محدود و اکتشافی روی کندل‌های عمومی Toobit انجام شد؛ [BACKTEST_RESULTS.md](BACKTEST_RESULTS.md). شواهد برای ارزیابی آماری یا promotion کافی نیست.
+- Full suite نهایی محلی: 229 passed، 11 skipped (PG/Redis)، بدون هشدار؛ `ruff check src tests` و `mypy src` موفق، Alembic head `d9e1f2a3b4c5`. هیچ Push یا Deploy انجام نشده است.

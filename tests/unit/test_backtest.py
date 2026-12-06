@@ -201,3 +201,31 @@ def test_quantity_rounds_down_to_exchange_step_size() -> None:
     assert len(report.trades) == 1
     assert report.trades[0].quantity == pytest.approx(0.09)
     assert report.assumptions["liquidity"]["quantity_step_size"] == 0.03
+
+
+def test_entry_and_exit_costs_do_not_use_volume_of_execution_bar() -> None:
+    bars = [(100, 101, 99, 100)] * 6 + [(100, 102, 99.5, 101)] + [(100, 101, 99, 100)] * 3
+    original = frame_with_bars(bars).assign(quote_volume=100_000.0)
+    changed = original.copy()
+    # This entire bar's volume is unknown when the position enters and exits in it.
+    changed.iloc[6, changed.columns.get_loc("quote_volume")] = 1.0
+    changed.iloc[6, changed.columns.get_loc("volume")] = 1.0
+    kwargs = dict(direction="LONG", timeframe="1h", config=config(max_slippage_bps=75))
+    first = run_backtest(original, OneShotStrategy(), **kwargs)
+    second = run_backtest(changed, OneShotStrategy(), **kwargs)
+    assert first.trades[0].quantity == second.trades[0].quantity
+    assert first.trades[0].entry_price == second.trades[0].entry_price
+    assert first.trades[0].exit_price == second.trades[0].exit_price
+    assert first.trades[0].net_pnl == second.trades[0].net_pnl
+    assert first.data_fingerprint != second.data_fingerprint
+    assert first.assumptions["execution_model_version"] == "lagged-liquidity-v1"
+
+
+def test_missing_prior_liquidity_rejects_entry() -> None:
+    bars = [(100, 101, 99, 100)] * 10
+    frame = frame_with_bars(bars)
+    frame.iloc[5, frame.columns.get_loc("quote_volume")] = 0
+    frame.iloc[5, frame.columns.get_loc("volume")] = 0
+    report = run_backtest(frame, OneShotStrategy(), direction="LONG", timeframe="1h", config=config())
+    assert not report.trades
+    assert any("prior liquidity unavailable" in warning for warning in report.warnings)

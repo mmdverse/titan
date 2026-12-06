@@ -48,7 +48,7 @@ async def test_queue_closure_and_rolling_slots_survive_competing_postgres_worker
                 candidate = SetupCandidate(
                     timeframe="1m",
                     setup="BREAKOUT",
-                    direction="LONG",
+                    direction="LONG" if i % 2 == 0 else "SHORT",
                     score=80 + i,
                     signal_time=now,
                     expires_at=now + timedelta(hours=1),

@@ -1,4 +1,5 @@
 import itertools
+import math
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
@@ -382,6 +383,11 @@ def robustness_check(
     }
 
 
+def _valid_drawdown(metrics: dict[str, Any]) -> bool:
+    value = metrics.get("max_drawdown_percent")
+    return isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value <= 30
+
+
 def promotion_decision(
     *,
     validation: dict[str, Any] | None,
@@ -396,7 +402,7 @@ def promotion_decision(
     if (
         (validation.get("net_pnl") or 0) <= 0
         or (validation.get("profit_factor") or 0) < 1.05
-        or (validation.get("max_drawdown_percent") or 100) > 30
+        or not _valid_drawdown(validation)
     ):
         return "TESTING", "Validation profitability, profit factor, or drawdown threshold failed"
     if out_of_sample is None:
@@ -405,7 +411,7 @@ def promotion_decision(
         out_of_sample.get("trades", 0) < 5
         or (out_of_sample.get("net_pnl") or 0) <= 0
         or (out_of_sample.get("profit_factor") or 0) < 1.05
-        or (out_of_sample.get("max_drawdown_percent") or 100) > 30
+        or not _valid_drawdown(out_of_sample)
     ):
         return "CANDIDATE", "OOS profitability, sample size, profit factor, or drawdown threshold failed"
     if not robustness or not robustness.get("pass"):

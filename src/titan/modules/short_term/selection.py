@@ -1,4 +1,4 @@
-"""Deterministic ranking for five-minute directional signal windows.
+"""Deterministic ranking for five-minute combined-direction signal windows.
 
 The caller must persist candidates and serialize closing each window. Ranking alone
 is not a dispatch or a durable queue.
@@ -33,7 +33,7 @@ def window_end(observed_at: datetime) -> datetime:
 
 
 def rank_window(candidates: list[RankedCandidate]) -> list[RankedCandidate]:
-    """Top three per direction, one per contract/direction, deterministic ties.
+    """Top three overall, one per contract/direction, deterministic ties.
 
     Score is primary; data-quality score breaks ties. Unknown quality sorts below
     known quality. All candidates must belong to the same discovery window.
@@ -58,13 +58,13 @@ def rank_window(candidates: list[RankedCandidate]) -> list[RankedCandidate]:
         ),
     )
     selected: list[RankedCandidate] = []
-    counts = {"LONG": 0, "SHORT": 0}
     seen: set[tuple[int, str]] = set()
     for item in ordered:
         key = (item.contract_id, item.direction)
-        if counts[item.direction] >= 3 or key in seen:
+        if len(selected) >= 3:
+            break
+        if key in seen:
             continue
-        counts[item.direction] += 1
         seen.add(key)
         selected.append(item)
     return selected
@@ -309,7 +309,7 @@ async def dispatch_selected(database, settings, *, limit: int = 6, client=None):
 async def reserve_direction_slot(
     session, candidate, signal, *, now: datetime | None = None, wait: bool = True
 ) -> bool:
-    """Reserve a rolling five-minute slot, serialized with sends and retries.
+    """Reserve a combined-direction rolling five-minute slot, serialized across sends and retries.
 
     Reservation is conservative: an attempt consumes a slot even if Telegram
     rejects it. The caller must hold this transaction through its send attempt.
@@ -319,7 +319,7 @@ async def reserve_direction_slot(
     from titan.db.models import ShortTermSelectionCandidate, ShortTermSignal
 
     if session.get_bind().dialect.name == "postgresql":
-        lock_id = 18 if signal.direction == "LONG" else 19
+        lock_id = 20  # shared by both directions; old direction locks are not sufficient
         if wait:
             await session.execute(text("SELECT pg_advisory_xact_lock(1848752104, :id)"), {"id": lock_id})
         else:
@@ -335,7 +335,6 @@ async def reserve_direction_slot(
         select(func.count(ShortTermSelectionCandidate.signal_id))
         .join(ShortTermSignal, ShortTermSignal.id == ShortTermSelectionCandidate.signal_id)
         .where(
-            ShortTermSignal.direction == signal.direction,
             ShortTermSelectionCandidate.signal_id != candidate.signal_id,
             ShortTermSelectionCandidate.dispatch_at > now - timedelta(minutes=5),
         )

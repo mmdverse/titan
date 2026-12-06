@@ -143,16 +143,32 @@ class BacktestReport:
         return result
 
 
+# Fingerprints must not reuse reports created by the former lookahead execution model.
+EXECUTION_MODEL_VERSION = "lagged-liquidity-v1"
+
+
+def _known_quote_volume(bar: pd.Series) -> float | None:
+    """Quote liquidity observable at the close of a completed, preceding bar."""
+    quote = bar.get("quote_volume")
+    if quote is not None and np.isfinite(quote) and quote > 0:
+        return float(quote)
+    volume, close = bar.get("volume"), bar.get("close")
+    if volume is None or close is None or not np.isfinite(volume) or not np.isfinite(close):
+        return None
+    estimated = float(volume) * float(close)
+    return estimated if estimated > 0 else None
+
+
 def _slippage_rate(
     price: float,
     quantity: float,
-    bar: pd.Series,
+    known_quote_volume: float | None,
     config: BacktestConfig,
 ) -> float:
-    quote_volume = bar.get("quote_volume")
-    if quote_volume is None or not np.isfinite(quote_volume) or quote_volume <= 0:
-        quote_volume = float(bar["volume"]) * price
-    participation = (quantity * price) / max(float(quote_volume), 1.0)
+    # No observed past liquidity: exit with the configured worst-case slippage.
+    if known_quote_volume is None:
+        return config.max_slippage_bps / 10_000
+    participation = (quantity * price) / max(known_quote_volume, 1.0)
     impact_bps = min(config.max_slippage_bps, config.base_slippage_bps + participation * 10_000 * 0.1)
     return max(0.0, impact_bps) / 10_000
 
@@ -250,6 +266,7 @@ def _fingerprint(
             {
                 "strategy": strategy.metadata.name,
                 "version": strategy.metadata.version,
+                "execution_model": EXECUTION_MODEL_VERSION,
                 "parameters": strategy.parameters,
                 "direction": direction,
                 "timeframe": timeframe,
@@ -315,7 +332,8 @@ class BacktestEngine:
         ) -> None:
             nonlocal balance
             exit_side = "SELL" if current.direction == "LONG" else "BUY"
-            slippage_rate = _slippage_rate(raw_price, quantity, bar, config)
+            known_volume = _known_quote_volume(frame.iloc[bar_index - 1]) if bar_index > 0 else None
+            slippage_rate = _slippage_rate(raw_price, quantity, known_volume, config)
             fill = _fill_price(raw_price, exit_side, slippage_rate)
             gross = (
                 (fill - current.entry_price) * quantity
@@ -387,11 +405,16 @@ class BacktestEngine:
                     quantity = risk_amount / pending.stop_distance
                     max_notional = balance * config.max_leverage * config.max_position_fraction
                     quantity = min(quantity, max_notional / entry_reference)
-                    bar_quote_volume = bar.get("quote_volume")
-                    if bar_quote_volume is None or not np.isfinite(bar_quote_volume) or bar_quote_volume <= 0:
-                        bar_quote_volume = float(bar["volume"]) * entry_reference
-                    max_liquid_notional = float(bar_quote_volume) * config.max_bar_volume_participation
-                    quantity = min(quantity, max_liquid_notional / entry_reference)
+                    # The entry bar has not finished at its open. Its full volume is future data.
+                    known_volume = _known_quote_volume(frame.iloc[index - 1]) if index > 0 else None
+                    if known_volume is None:
+                        warnings.append(
+                            f"Trade at {timestamp.isoformat()} rejected: prior liquidity unavailable"
+                        )
+                        quantity = 0.0
+                    else:
+                        max_liquid_notional = known_volume * config.max_bar_volume_participation
+                        quantity = min(quantity, max_liquid_notional / entry_reference)
                     if config.quantity_step_size > 0:
                         step = Decimal(str(config.quantity_step_size))
                         quantity = float(
@@ -411,7 +434,7 @@ class BacktestEngine:
                         quantity = 0.0
                     if quantity > 0:
                         entry_side = "BUY" if direction == "LONG" else "SELL"
-                        slippage_rate = _slippage_rate(entry_reference, quantity, bar, config)
+                        slippage_rate = _slippage_rate(entry_reference, quantity, known_volume, config)
                         entry_price = _fill_price(entry_reference, entry_side, slippage_rate)
                         stop_price = (
                             entry_price - pending.stop_distance
@@ -613,9 +636,11 @@ class BacktestEngine:
             "entry": "next_bar_open_after_signal_close",
             "intrabar_ambiguity": "STOP_FIRST",
             "fees": "configurable_taker_fee_on_entry_and_exit",
-            "slippage": "base_bps_plus_participation_impact",
+            "slippage": "base_bps_plus_participation_impact_using_previous_completed_bar",
+            "execution_model_version": EXECUTION_MODEL_VERSION,
             "liquidity": {
                 "max_bar_quote_volume_participation": config.max_bar_volume_participation,
+                "volume_source": "previous_completed_bar_quote_volume_or_base_volume_times_close",
                 "min_order_notional": config.min_order_notional,
                 "quantity_step_size": config.quantity_step_size,
                 "minimum_quantity": config.minimum_quantity,
