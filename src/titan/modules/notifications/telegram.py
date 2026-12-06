@@ -112,15 +112,11 @@ async def delete_telegram_message(settings: Settings, chat_id: int | str, messag
     if response.status_code == 429:
         return "RETRY"
     description = _telegram_api_description(response)
-    if response.status_code == 400 and (
-        "message to delete not found" in description
-        or "message can't be deleted" in description
-        or "message identifier is not specified" in description
-    ):
+    if response.status_code == 400 and "message to delete not found" in description:
         return "NOT_FOUND"
-    if response.status_code in {403, 404}:
-        return "NOT_FOUND"
-    return "RETRY" if response.status_code >= 500 else "NOT_FOUND"
+    # Permission failures and malformed requests do not mean the message disappeared.
+    # Retain the durable deletion request instead of silently treating them as success.
+    return "RETRY"
 
 
 async def edit_telegram_message(

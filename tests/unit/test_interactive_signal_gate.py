@@ -797,3 +797,108 @@ async def test_postgres_interactive_migration_indexes_and_concurrent_click_idemp
                     {"ws": wstart},
                 )
         await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_timeout_deletion_retries_after_failure_and_survives_restart(database, settings, monkeypatch):
+    from titan.modules.short_term import interactive
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    configured = _tg_settings(settings, [94002])
+    sid, _ = await _seed_offered_signal(database, now, [94002], symbol="TIMEOUT-RETRY-SWAP-USDT")
+    calls = []
+
+    async def fake_delete(_settings, chat, message):
+        calls.append((chat, message))
+        return "RETRY" if len(calls) == 1 else "DELETED"
+
+    monkeypatch.setattr(interactive, "delete_telegram_message", fake_delete)
+    first = await sweep_expired_decisions(database, configured, now=now + timedelta(minutes=15))
+    assert first["expired"] == 1 and first["retry"] == 1 and first["telegram_deleted"] == 0
+    async with database.session() as session:
+        sub = await session.get(ShortTermSignalSubscription, (sid, "94002"))
+        assert sub is not None and sub.decision == "EXPIRED_TIMEOUT"
+        assert sub.context["timeout_delete_pending"] is True
+    # A new invocation models restart: pending state lives in PostgreSQL, not process memory.
+    second = await sweep_expired_decisions(database, configured, now=now + timedelta(minutes=16))
+    assert second["telegram_deleted"] == 1 and len(calls) == 2
+    async with database.session() as session:
+        sub = await session.get(ShortTermSignalSubscription, (sid, "94002"))
+        assert sub is not None and sub.context["timeout_delete_pending"] is False
+        assert sub.context["timeout_delete_result"] == "DELETED"
+    third = await sweep_expired_decisions(database, configured, now=now + timedelta(minutes=17))
+    assert third["examined"] == 0 and len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_timeout_does_not_delete_an_entered_subscription(database, settings, monkeypatch):
+    from titan.modules.short_term import interactive
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    configured = _tg_settings(settings, [94003])
+    sid, _ = await _seed_offered_signal(database, now, [94003], symbol="TIMEOUT-ENTERED-SWAP-USDT")
+    async with database.session() as session:
+        sub = await session.get(ShortTermSignalSubscription, (sid, "94003"))
+        assert sub is not None
+        sub.decision = "ENTERED"
+        sub.monitor_status = "ENTERED"
+
+    async def forbidden_delete(*_args):
+        raise AssertionError("entered signal must not be deleted")
+
+    monkeypatch.setattr(interactive, "delete_telegram_message", forbidden_delete)
+    result = await sweep_expired_decisions(database, configured, now=now + timedelta(minutes=16))
+    assert result["examined"] == 0
+
+
+@pytest.mark.asyncio
+async def test_delete_forbidden_is_not_misreported_as_message_absent(settings):
+    configured = _tg_settings(settings, [94004])
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.telegram.org/botigate-secret-token/deleteMessage").mock(
+            return_value=Response(
+                400, json={"ok": False, "description": "Bad Request: message can't be deleted"}
+            )
+        )
+        assert await telegram.delete_telegram_message(configured, 94004, 1) == "RETRY"
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.telegram.org/botigate-secret-token/deleteMessage").mock(
+            return_value=Response(
+                400, json={"ok": False, "description": "Bad Request: message to delete not found"}
+            )
+        )
+        assert await telegram.delete_telegram_message(configured, 94004, 1) == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_timeout_retry_persists_in_disposable_postgres(monkeypatch):
+    from titan.modules.short_term import interactive
+
+    url = os.getenv("TITAN_TEST_PG_URL")
+    if not url:
+        pytest.skip("disposable PostgreSQL URL not configured")
+    settings = Settings(environment="test", database_url=url)
+    configured = _tg_settings(settings, [94005])
+    db = Database(settings)
+    now = datetime.now(UTC).replace(microsecond=0)
+    tag = uuid4().hex[:10]
+    try:
+        sid, _ = await _seed_offered_signal(db, now, [94005], symbol=f"RETRY-{tag}-SWAP-USDT")
+        outcomes = iter(("RETRY", "DELETED"))
+
+        async def fake_delete(*_args):
+            return next(outcomes)
+
+        monkeypatch.setattr(interactive, "delete_telegram_message", fake_delete)
+        first = await sweep_expired_decisions(db, configured, now=now + timedelta(minutes=15))
+        assert first["expired"] == 1 and first["retry"] == 1
+        async with db.session() as session:
+            sub = await session.get(ShortTermSignalSubscription, (sid, "94005"))
+            assert sub is not None and sub.context["timeout_delete_pending"] is True
+        second = await sweep_expired_decisions(db, configured, now=now + timedelta(minutes=16))
+        assert second["telegram_deleted"] == 1
+        async with db.session() as session:
+            sub = await session.get(ShortTermSignalSubscription, (sid, "94005"))
+            assert sub is not None and sub.context["timeout_delete_pending"] is False
+    finally:
+        await db.dispose()

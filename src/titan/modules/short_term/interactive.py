@@ -470,18 +470,16 @@ async def sweep_expired_decisions(
     async with database.session() as session:
         rows = (
             await session.execute(
-                select(
-                    ShortTermSignalSubscription.signal_id,
-                    ShortTermSignalSubscription.chat_id,
-                    TelegramDelivery.telegram_message_id,
-                )
-                .outerjoin(
-                    TelegramDelivery,
-                    TelegramDelivery.id == ShortTermSignalSubscription.origin_delivery_id,
-                )
+                select(ShortTermSignalSubscription.signal_id, ShortTermSignalSubscription.chat_id)
                 .where(
-                    ShortTermSignalSubscription.decision == "AWAITING",
-                    ShortTermSignalSubscription.decision_deadline <= now,
+                    or_(
+                        (ShortTermSignalSubscription.decision == "AWAITING")
+                        & (ShortTermSignalSubscription.decision_deadline <= now),
+                        (ShortTermSignalSubscription.decision == "EXPIRED_TIMEOUT")
+                        & ShortTermSignalSubscription.context["timeout_delete_pending"]
+                        .as_boolean()
+                        .is_(True),
+                    )
                 )
                 .order_by(ShortTermSignalSubscription.decision_deadline)
                 .limit(limit)
@@ -489,11 +487,39 @@ async def sweep_expired_decisions(
         ).all()
     deleted = retry = finalized = 0
     affected: set[str] = set()
-    for signal_id, chat_id, message_id in rows:
-        outcome = "NOT_FOUND"
-        if message_id:
-            outcome = await delete_telegram_message(settings, chat_id, message_id)
-        if outcome == "RETRY":
+    for signal_id, chat_id in rows:
+        # Claim the expiry before HTTP. A concurrent entry and expiry must serialize;
+        # otherwise a message for a successfully entered position could be deleted.
+        async with database.session() as session:
+            sub = await session.scalar(
+                select(ShortTermSignalSubscription)
+                .where(
+                    ShortTermSignalSubscription.signal_id == signal_id,
+                    ShortTermSignalSubscription.chat_id == chat_id,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if sub is None:
+                continue
+            if sub.decision == "AWAITING" and aware(sub.decision_deadline) <= now:
+                sub.decision = "EXPIRED_TIMEOUT"
+                sub.decision_at = now
+                sub.updated_at = now
+                sub.context = {**(sub.context or {}), "timeout_delete_pending": True}
+                finalized += 1
+                affected.add(signal_id)
+                await _close_signal_if_unattended(session, signal_id, now)
+            elif sub.decision != "EXPIRED_TIMEOUT" or not (sub.context or {}).get("timeout_delete_pending"):
+                continue
+            delivery = (
+                await session.get(TelegramDelivery, sub.origin_delivery_id)
+                if sub.origin_delivery_id
+                else None
+            )
+            message_id = delivery.telegram_message_id if delivery is not None else None
+        # The durable flag survives crashes, outages, disabled Telegram and restarts.
+        outcome = await delete_telegram_message(settings, chat_id, message_id) if message_id else "RETRY"
+        if outcome not in {"DELETED", "NOT_FOUND"}:
             retry += 1
             continue
         if outcome == "DELETED":
@@ -507,13 +533,12 @@ async def sweep_expired_decisions(
                 )
                 .with_for_update()
             )
-            if sub is not None and sub.decision == "AWAITING" and aware(sub.decision_deadline) <= now:
-                sub.decision = "EXPIRED_TIMEOUT"
-                sub.decision_at = now
-                sub.updated_at = now
-                finalized += 1
-                affected.add(signal_id)
-                await _close_signal_if_unattended(session, signal_id, now)
+            if sub is not None and sub.decision == "EXPIRED_TIMEOUT":
+                sub.context = {
+                    **(sub.context or {}),
+                    "timeout_delete_pending": False,
+                    "timeout_delete_result": outcome,
+                }
 
     # Close undeliverable orphan offers (category disabled / score filtered / anti-spam
     # suppressed on every chat) that have no AWAITING or active ENTERED subscription;
@@ -758,14 +783,30 @@ async def resolve_user_decision(
                 _short_term_text(signal, contract.symbol, contract.tick_size) if contract is not None else ""
             )
             return _already_decided_result(signal, contract, sub, base)
-        if now > aware(sub.decision_deadline) or now >= aware(signal.expires_at):
+        if now >= aware(sub.decision_deadline) or now >= aware(signal.expires_at):
+            sub = await session.scalar(
+                select(ShortTermSignalSubscription)
+                .where(
+                    ShortTermSignalSubscription.signal_id == signal_id,
+                    ShortTermSignalSubscription.chat_id == chat_key,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if sub is None:
+                return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگر در دسترس نیست."}
+            if sub.decision != "AWAITING":
+                contract = await session.get(Contract, signal.contract_id)
+                base = _short_term_text(signal, contract.symbol, contract.tick_size) if contract else ""
+                return _already_decided_result(signal, contract, sub, base)
             sub.decision = "EXPIRED_TIMEOUT"
             sub.decision_at = now
             sub.updated_at = now
+            sub.context = {**(sub.context or {}), "timeout_delete_pending": True}
             await _close_signal_if_unattended(session, signal_id, now)
             return {
                 "outcome": "EXPIRED_TIMEOUT",
-                "toast": "⏰ مهلت ۱۵ دقیقه‌ای تعیین تکلیف به پایان رسید؛ پیام حذف شد.",
+                "toast": "⏰ مهلت ۱۵ دقیقه‌ای تعیین تکلیف به پایان رسید.",
                 "delete": True,
             }
         contract = await session.get(Contract, signal.contract_id)
