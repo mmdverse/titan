@@ -17,22 +17,9 @@
 - Validation results and promoted assignments are persisted separately.
 - The live strategy-signal engine reads active assignments only.
 
-## Floor evaluation
+## Historical floor research
 
-`floor-evaluate` uses truncated-prefix replay:
-
-1. Select a historical prefix.
-2. Run the same floor detector used in production.
-3. Record the stages visible at that prefix.
-4. Use subsequent bars only to measure touch, reversal, break, return, MFE, and MAE.
-
-Limitations:
-
-- Historical cross-timeframe cluster membership is not reconstructed.
-- MFE/MAE ordering within a candle is unknowable from OHLC.
-- Scores are not calibrated probabilities.
-- Results depend on the sampled symbol, timeframe, horizon, and market regime.
-- A high touch rate does not imply a profitable reversal strategy.
+The former structural floor evaluator and `floor-evaluate` command were retired. Earlier replay reports are historical and do not describe the ATL engine. ATL coverage and completeness must be assessed separately; see [engines](engines.md).
 
 ## Short-term lifecycle
 
@@ -68,5 +55,5 @@ Every research report should state:
 - Fees, slippage, and execution assumptions.
 - Train/validation/OOS boundaries.
 - Sample sizes and failure cases.
-- Whether clustering/cross-timeframe context was reconstructed.
+- Whether relevant historical cross-timeframe context was reconstructed.
 - Limitations and whether results are in-sample or out-of-sample.

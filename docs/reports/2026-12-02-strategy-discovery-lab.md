@@ -1,5 +1,7 @@
 # TITAN Strategy Discovery Lab — نتیجهٔ تحقیق و غربال اولیه
 
+> **Historical report:** Findings and implementation status refer to the date and revision described below; current behavior may differ. See [current handbook](../PROJECT_HANDBOOK_FA.md).
+
 **تاریخ گزارش:** ۲ دسامبر ۲۰۲۶
 **وضعیت:** آزمایش واقعی روی OHLCV و funding تاریخی Toobit انجام شد؛ **هیچ استراتژی‌ای به تأیید نهایی نرسید**. هیچ موتور معاملاتی، سیگنال جدید یا اعلان تولیدی فعال نشده است.
 

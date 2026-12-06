@@ -17,7 +17,7 @@ misinterpretation of analytical output as financial advice.
 ## Authentication and authorization
 
 - All operational API routes require `X-API-Key` or bearer credentials.
-- Only `/api/v1/health` is public.
+- `/api/v1/health` is public; the HTML pages `/` and `/dashboard` are also served without API authentication. Do not expose the web service without explicit approval and appropriate network protection.
 - Use a unique high-entropy admin key per environment.
 - Rotate keys after staff changes, suspected exposure, or accidental logging.
 - Restrict network access even with authentication enabled.
@@ -45,7 +45,7 @@ misinterpretation of analytical output as financial advice.
 
 - Closed-candle validation blocks malformed or stale inputs.
 - Shared acquisition avoids inconsistent private copies across engines.
-- Causal replay prevents future bars from changing historical detections.
+- Causal research should be tested against look-ahead and future-bar leakage.
 - Database uniqueness constraints protect candle and alert identities.
 - Per-contract savepoints isolate failures without inventing missing data.
 
@@ -59,8 +59,8 @@ misinterpretation of analytical output as financial advice.
 
 ## Financial-safety disclosures
 
-- Floor scores and short-term scores are uncalibrated.
-- A floor can break; a confirmed stage is not a guarantee.
+- Short-term scores are uncalibrated.
+- An ATL observation or breach is not a guaranteed reversal.
 - Alerts can be delayed, missing, duplicated across state changes, or affected by
   exchange/data outages.
 - OHLC data cannot reveal intrabar event ordering.

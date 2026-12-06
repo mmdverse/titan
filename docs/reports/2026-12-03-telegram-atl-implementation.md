@@ -1,5 +1,7 @@
 # TITAN Telegram and historical ATL implementation
 
+> **Historical report:** Findings and implementation status refer to the date and revision described below; current behavior may differ. See [current handbook](../PROJECT_HANDBOOK_FA.md).
+
 ## What changed in the local build
 
 - Central Telegram templates now produce Persian long/short signals with entry range, only-present TP1–TP3 levels, SL, ratio, model score, issue time, and expiry. Signal/origin fields are read from persisted database values; prices use the actual contract tick size where available.

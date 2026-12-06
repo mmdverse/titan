@@ -1,112 +1,34 @@
-# Data Model
+# Data model and retention
 
-TITAN uses SQLAlchemy 2 async models and Alembic migrations. SQLite is suitable
-for local work; PostgreSQL is the production target.
+Reviewed against `192dbd9`. SQLAlchemy models are in `src/titan/db/models.py`, migrations in `migrations/versions/`, retention in `src/titan/workers/retention.py`. PostgreSQL is the production database; SQLite is for isolated development/tests.
 
-## Market and universe
+## Data groups
 
-| Table | Contents |
+- Market/universe: `contracts`, `market_candles` (unique contract/timeframe/open time), tickers, orderbooks, funding, open interest and quality reports.
+- Sync/operations: `candle_sync_state`, `timeframe_sync_state`, `runtime_state`, `job_runs`, `job_locks`, system and API events.
+- ATL: `atl_contract_states`, `atl_historical_candles`, `atl_alerts`; fingerprint separates contract generations.
+- Scenarios: `short_term_signals`, lifecycle events, settings, selection windows/candidates, per-chat `short_term_signal_subscriptions` and `short_term_subscription_events` outbox.
+- Research/paper: strategy definitions, backtests/trades, validation, assignments, signals/events/performance, paper accounts/trades and risk snapshots.
+- Market monitoring and Telegram: anomalies, overview/conditions, `notification_settings`, `telegram_deliveries`.
+- `floor_*` tables are legacy of the retired structural floor engine, not evidence of an active floor scanner. Do not drop them without explicit authorization.
+
+## Implemented retention defaults
+
+Worker schedules retention every 6 hours. It deletes in committed batches, with per-table policies and protections; TTLs are in code, not assumed to be environment settings. Deletion of historical data is an intentional current policy; this is not an archive of all raw history.
+
+| Dataset | Default policy |
 |---|---|
-| `exchanges` | Exchange identity and public endpoints |
-| `contracts` | Symbol, contract type, tick/step/min size, asset class, crypto flag, tier, metadata |
-| `market_candles` | Shared OHLCV candles by contract/timeframe/open time |
-| `market_tickers` | Point-in-time 24h ticker, spread, funding, volume, staleness |
-| `orderbook_snapshots` | Best bid/ask and book observations |
-| `funding_history` | Historical funding rates |
-| `open_interest_history` | Open-interest observations |
-| `data_quality_reports` | Validation status, scores, gaps, and issues |
+| `market_candles` | 1m: 3d; 3m: 7d; 5m: 10d; 15m: 25d; 30m: 50d; 1h: 60d; 4h: 270d **minimum** plus newest 2,200 closed bars per contract/timeframe. A row is pruned only beyond both boundaries, subject to active-signal/paper protections. |
+| 1d/1w market candles, ATL historical candles, funding history | Not pruned by this retention routine. |
+| Tickers / orderbooks / OI | 24h / 3d / 7d respectively. |
+| Quality reports / asset scores and rankings / regimes | 7d / 14d / 14d. |
+| Asset rotation / job runs / API health | 90d / 7d / 7d. |
+| System events | 14d; ERROR/CRITICAL events protected to 30d by conditions. |
+| Market overview / conditions / anomalies / portfolio risk | 7d / 14d / 14d / 30d. |
+| Telegram deliveries and interactive subscription records | Terminal delivery records are subject to 30d policy and conditions; completed interactive subscriptions/events to 14d policy and conditions. Inspect source for statuses and references protected. |
 
-Important invariants:
+The oldest relevant active paper trade, signal or awaiting/entered subscription extends candle protection back by two days. Exact predicates, batching and exceptions are authoritative in `retention.py`; retention is not equivalent to indefinite preservation or verified archive/restore. Check storage capacity, recovery and research lookbacks before policy changes.
 
-- Candle uniqueness is per contract, timeframe, and open time.
-- `market_candles` is the shared source for all engines.
-- `contracts.is_crypto` and metadata classification drive monitoring eligibility.
-- Non-crypto/RWA contracts are retained for audit but excluded from crypto engines.
+## Migrations
 
-## Asset intelligence and research
-
-| Table | Contents |
-|---|---|
-| `asset_scores` | Liquidity/quality/risk component scores |
-| `asset_rankings` | Ranked universe snapshots |
-| `asset_rotation_history` | Core/Watchlist changes |
-| `market_regimes` | Multi-timeframe regime observations |
-| `strategy_definitions` | Registered strategy metadata/status |
-| `backtest_runs` | Backtest configuration and aggregate results |
-| `backtest_trades` | Simulated historical trades |
-| `validation_results` | Train/validation/OOS evidence |
-| `strategy_assignments` | Promoted symbol/timeframe/strategy assignments |
-
-## Strategy signals and paper
-
-| Table | Contents |
-|---|---|
-| `signals` | Validated strategy signals |
-| `signal_events` | Signal lifecycle events |
-| `signal_performance` | Outcome measurements |
-| `paper_accounts` | Simulated balances |
-| `paper_trades` | Simulated orders/positions/trades |
-| `portfolio_risk_snapshots` | Exposure and risk state |
-
-## Independent engines
-
-| Table | Contents |
-|---|---|
-| `short_term_signals` | Short-term scenarios, levels, scores, status, dedupe key |
-| `short_term_settings` | Enabled flag, thresholds, timeframes, cooldown, liquidity filters |
-| `floor_levels` | Causal floor identity, zone, score components, touches, validity |
-| `floor_alerts` | Current alert state, stage, score, price, expiry, notification time |
-| `floor_alert_events` | Created/updated/stage-change/broken/expired history |
-| `floor_settings` | Active profile, score/distance/confirmation filters |
-| `floor_evaluation_runs` | Causal replay metrics and limitations |
-| `market_anomalies` | Per-contract abnormal observations |
-| `market_overview_snapshots` | Breadth and volume snapshots |
-| `market_conditions` | Market-wide condition observations |
-
-## Operations and delivery
-
-| Table | Contents |
-|---|---|
-| `system_events` | Operational events and rotation cursors |
-| `api_health_logs` | API health observations |
-| `job_runs` | Job status, duration, resource use, errors |
-| `job_locks` | Cross-process job exclusion |
-| `notification_settings` | Category enablement, filters, destinations |
-| `telegram_deliveries` | Delivery dedupe, attempts, status, errors |
-
-## Lifecycle vocabularies
-
-### Short-term signals
-
-`NEW`, `ACTIVE`, `TP1_HIT`, `TP2_HIT`, `TP3_HIT`, `STOPPED`, `EXPIRED`,
-`INVALIDATED`, `CLOSED`.
-
-### Floor alerts
-
-Stages: `APPROACHING`, `TOUCHED`, `PROBABLE_FLOOR`, `CONFIRMED_REVERSAL`, `BROKEN`.
-
-Statuses: `NEW`, `UPDATED`, `CONFIRMED`, `BROKEN`, `EXPIRED`, `CLOSED`.
-
-## Retention
-
-Current workspace policy (see `src/titan/workers/jobs.py`):
-
-- **Candles are not automatically deleted.** Historical candles support ATL, research, and reconstruction; archive/prune only after a durable archive and restore path are verified.
-- Tickers older than 14 days are pruned.
-- Order-book snapshots older than 3 days are pruned.
-
-The candle-preservation change has a regression test in `tests/unit/test_retention.py`. If changing any TTL, verify data criticality and recovery first. PostgreSQL backups remain an operator responsibility.
-
-## Migration chain
-
-```text
-b084507cd456  initial TITAN schema
-  -> c5990975b931  strategy assignments
-  -> d7e8f9a0b1c2  independent floor engine, monitoring, asset classification
-  -> 919792e09556  short-term signals and market overview
-  -> e0f6a1b2c3d4  historical ATL engine
-  -> f4a2c7d91e30  drop duplicate candle lookup index (workspace only; not deployed)
-```
-
-Always run `alembic upgrade head` during deployment and verify with
-`alembic current`.
+Linear chain: `b084507cd456 → c5990975b931 → d7e8f9a0b1c2 → 919792e09556 → e0f6a1b2c3d4 → f4a2c7d91e30 → a62d1c34e921 → 5b37d9ac8421 → c8f1a2b3d4e5 → d9e1f2a3b4c5` (head). Repository head is not proof of the version deployed. Check `alembic current` against the actual target; migrations change schema and require backup, testing, rollback planning and explicit deployment approval.

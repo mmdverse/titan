@@ -1,5 +1,7 @@
 # ROLLBACK_GUIDE — راهنمای اجرایی بازگشت امن (Rollback) TITAN
 
+> **Historical / point-in-time:** This document includes dated observations and plans, not verified current production state or current code behavior. For current code documentation see [project handbook](docs/PROJECT_HANDBOOK_FA.md).
+
 > هدف: بازگرداندن سرویس سالم با **صفر از دست رفتن دادهٔ کندل، سیگنال، چرخهٔ عمر و Outbox** و بدون ایجاد «دو Writer هم‌زمان».
 > هشدار امنیتی: در هیچ دستوری رمز/توکن مستقیم نوشته نمی‌شود؛ اتصال‌ها از متغیرهای محیطی امن خارج از Git تأمین می‌شوند.
 

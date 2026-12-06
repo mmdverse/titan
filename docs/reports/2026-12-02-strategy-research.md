@@ -1,5 +1,7 @@
 # Strategy research, backtesting, and paper-trading report — 2026-12-02
 
+> **Historical report:** Findings and implementation status refer to the date and revision described below; current behavior may differ. See [current handbook](../PROJECT_HANDBOOK_FA.md).
+
 ## Scope
 
 This phase adds the strategy research layer on top of the real Toobit candle store:

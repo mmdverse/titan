@@ -1,5 +1,7 @@
 # TITAN — ممیزی منابع سرور و کارایی دیتابیس
 
+> **Historical report:** Findings and implementation status refer to the date and revision described below; current behavior may differ. See [current handbook](../PROJECT_HANDBOOK_FA.md).
+
 **تاریخ:** ۳ دسامبر ۲۰۲۶
 **دامنهٔ قابل‌دسترسی:** کد workspace در `/home/user/titan` و دیتابیس محلی SQLite آن.
 **Production:** ممیزی و تغییر از راه SSH انجام نشد؛ احراز هویت غیرتعاملی برای `root@45.146.241.205` با `Permission denied (publickey,password)` رد شد. بنابراین وضعیت فعلی CPU/RAM/دیسک/I/O/شبکه، PostgreSQL، تعداد اتصال‌ها، workerها، نمادهای فعال و latency تولیدی **نامعلوم** است. هیچ restart، deploy، migration یا تغییر production انجام نشده است.

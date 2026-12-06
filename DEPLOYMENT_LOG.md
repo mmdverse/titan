@@ -1,5 +1,7 @@
 # DEPLOYMENT_LOG — گزارش استقرار و عملیات روی Production
 
+> **Historical / point-in-time:** This document includes dated observations and plans, not verified current production state or current code behavior. For current code documentation see [project handbook](docs/PROJECT_HANDBOOK_FA.md).
+
 > هیچ رمز، توکن، کلید یا مقدار محرمانه‌ای در این فایل ثبت نمی‌شود. هر ردیف باید بازتاب عملیات واقعی باشد.
 
 ## وضعیت فعلی Production (مبنای اندازه‌گیری: 2026-12-05 ~04:15 UTC)

@@ -29,7 +29,7 @@ TITAN_TELEGRAM_CHAT_IDS=[123456789,-1001234567890]
 |---|---|---|
 | `TITAN_DATABASE_URL` | `sqlite+aiosqlite:///./data/titan.db` | Async SQLAlchemy URL |
 | `TITAN_DATABASE_ECHO` | `false` | SQL logging; keep off in production |
-| `TITAN_REDIS_URL` | empty | Redis URL for deployment integration |
+| `TITAN_REDIS_URL` | empty | Redis URL for shared Toobit rate limiting |
 
 Production validation rejects SQLite and the default admin key.
 
@@ -40,7 +40,7 @@ Production validation rejects SQLite and the default admin key.
 | `TITAN_TOOBIT_REST_URL` | `https://api.toobit.com` | Public REST base URL |
 | `TITAN_TOOBIT_WS_URL` | `wss://stream.toobit.com/quote/ws/v1` | Public WebSocket URL |
 | `TITAN_TOOBIT_TIMEOUT_SECONDS` | `15` | Request timeout, 0–120 |
-| `TITAN_TOOBIT_MAX_CONCURRENCY` | `5` | Concurrent public requests, 1–50 |
+| `TITAN_TOOBIT_MAX_CONCURRENCY` | `12` | Concurrent public requests, 1–50 |
 | `TITAN_TOOBIT_REQUESTS_PER_MINUTE` | `2400` | Client rate budget, 60–3000 |
 | `TITAN_TOOBIT_MAX_RETRIES` | `3` | Retry count, 0–8 |
 
@@ -54,25 +54,24 @@ Production validation rejects SQLite and the default admin key.
 | `TITAN_MAX_CORE_ASSETS` | `50` | Deep-research Core limit |
 | `TITAN_MAX_WATCHLIST_ASSETS` | `30` | Watchlist limit |
 
-These limits apply to deep research and are **not** floor-monitoring limits.
+These limits apply to deep research and do not cap ATL monitoring.
 
 ## Shared data and independent engines
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `TITAN_MARKET_DATA_SYNC_INTERVAL_SECONDS` | `60` | Shared candle acquisition cadence |
-| `TITAN_FLOOR_SCAN_INTERVAL_SECONDS` | `60` | Floor batch cadence |
-| `TITAN_FLOOR_SCAN_BATCH_SIZE` | `100` | Contracts per floor batch, 1–514 |
+| `TITAN_FLOOR_SCAN_INTERVAL_SECONDS` | `60` | Legacy setting; no active floor scheduler |
+| `TITAN_FLOOR_SCAN_BATCH_SIZE` | `100` | Legacy setting; no active floor scheduler |
 | `TITAN_FLOOR_HISTORY_BARS` | `600` | Shared history target, 100–5000 |
-| `TITAN_FLOOR_EVALUATION_INTERVAL_SECONDS` | `21600` | Historical replay cadence |
+| `TITAN_FLOOR_EVALUATION_INTERVAL_SECONDS` | `21600` | Legacy setting; no active floor evaluator |
 | `TITAN_MARKET_ANOMALY_INTERVAL_SECONDS` | `60` | Anomaly cadence |
 | `TITAN_MARKET_OVERVIEW_INTERVAL_SECONDS` | `300` | Breadth/condition cadence |
 | `TITAN_SHORT_TERM_SCAN_INTERVAL_SECONDS` | `120` | Short-term scan cadence |
 | `TITAN_SHORT_TERM_MAX_CONTRACTS` | `100` | Short-term universe bound, 1–514 |
 | `TITAN_SHORT_TERM_HISTORY_BARS` | `400` | Short-term history, 220–1500 |
 
-`FLOOR_SCAN_BATCH_SIZE` is per batch. Rotation continues through the entire
-eligible universe and is not capped at 514 total contracts.
+ATL rotates through the full eligible universe in worker batches of 15; the legacy floor settings do not schedule a floor engine.
 
 ## Telegram
 
@@ -83,7 +82,13 @@ eligible universe and is not capped at 514 total contracts.
 | `TITAN_TELEGRAM_CHAT_IDS` | `[]` | Default destination chat IDs |
 
 Category-level settings are stored in `notification_settings` and can be changed
-through the API. Categories: `TRADE_SIGNALS`, `FLOOR_ALERTS`, `MARKET_ANOMALIES`.
+through the API. Categories used include `TRADE_SIGNALS`, `ATL_ALERTS`, and `MARKET_ANOMALIES`; legacy `FLOOR_ALERTS` does not restore the retired engine.
+
+## Pool, rate limiting and interactive gate
+
+Defaults in `core/config.py`: Worker DB pool 6 + 4 overflow, Telegram DB pool 2 + 1 overflow, pool timeout 30s, recycle 1800s; Toobit low-priority budget 900/min, OI batch 171 and staleness 900s. `TITAN_MARKET_DATA_DERIVE_FROM_1M=true`; interactive gate defaults enabled, decision timeout 15 minutes and entry tolerance 50 bps. These are code defaults, not assertions about production overrides. See `Settings` for validation bounds and the complete list.
+
+`TITAN_TELEGRAM_POLLING_ENABLED=true` controls polling when the master Telegram flag is enabled; `TITAN_TELEGRAM_ADMIN_CHAT_IDS` controls admin chats.
 
 ## Risk and paper trading
 

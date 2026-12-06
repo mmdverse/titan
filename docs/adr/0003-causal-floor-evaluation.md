@@ -1,6 +1,6 @@
 # ADR 0003: Causal floor detection and replay
 
-- Status: Accepted
+- Status: Historical/superseded for the retired structural floor engine (`b998be7`); its detector and replay commands are no longer present. This is not a description of the current ATL engine.
 - Date: 2026-12-02
 
 ## Context

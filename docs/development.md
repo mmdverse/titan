@@ -11,7 +11,7 @@ src/titan/
   exchange/toobit/ Public REST client and schemas
   modules/
     assets/        Asset scoring
-    floors/        Floor engine, service, config, evaluation
+    atl/           Historical ATL bootstrap and monitoring
     intelligence/  Indicators, MTF context, regimes
     market_data/   Collection, validation, derivatives, WebSocket
     monitoring/    Anomalies and market overview
@@ -31,6 +31,8 @@ tests/             Unit and integration tests
 docs/              Technical documentation
 ```
 
+The structural floor engine was retired; legacy floor tables and historical reports remain.
+
 ## Local workflow
 
 ```bash
@@ -47,7 +49,7 @@ Use `make test`, `make lint`, `make format`, `make typecheck`, `make migrate`,
 
 ## Testing strategy
 
-- **Unit tests:** indicators, validation, universe classification, floors,
+- **Unit tests:** indicators, validation, universe classification, ATL,
   short-term setups, lifecycle, monitoring, risk, and backtesting.
 - **Integration tests:** API routes, strategy engine, paper trading, and mocked
   Toobit client behavior.

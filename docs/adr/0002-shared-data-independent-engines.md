@@ -1,6 +1,6 @@
 # ADR 0002: Shared market data with independent engines
 
-- Status: Accepted
+- Status: Historical; shared data decision remains relevant, but structural floor discovery was retired in `b998be7` and replaced in current monitoring scope by independent historical ATL. See [current architecture](../architecture.md).
 - Date: 2026-12-02
 
 ## Context

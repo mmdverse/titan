@@ -1,124 +1,19 @@
 # Deployment
 
+This is a procedure, not authorization. Push and production deployment require separate explicit owner approvals. Do not enable notifications, expose API, change production configuration or restart services without authorization.
+
 ## Reference topology
 
-```text
-Internet/clients
-      |
-   TLS reverse proxy (nginx, Caddy, cloud LB)
-      |
-  TITAN API  ---- PostgreSQL 17
-      |             |
-      +---------- Redis 7
-                    |
-               TITAN worker
-```
+Compose starts PostgreSQL 17, Redis 7 and the worker; API is in the optional `web` profile and binds the host's loopback port. The worker runs scheduled jobs and, if configured, a Telegram long-polling thread. Redis is configured without AOF/RDB persistence and uses `allkeys-lru`; it stores ephemeral limiter state. Worker healthcheck tests event-loop heartbeat, not end-to-end data freshness or notification delivery. PostgreSQL has persistent storage and a healthcheck. See `docker-compose.yml` for actual settings.
 
-The API and worker are separate processes. Only the API should be exposed, and
-only through a TLS-terminating proxy.
+Image uses Python 3.12 and a non-root user. Dependencies use version ranges, not a fully pinned lockfile; a fresh build can resolve differently. Production settings require PostgreSQL and a non-default admin key even when API is not exposed. Never place credentials in Git or logs. `.env.example` contains examples only.
 
-## Docker Compose quick deployment
+## Controlled change
 
-```bash
-cp .env.example .env
-# Edit .env:
-#   TITAN_ENVIRONMENT=production
-#   TITAN_ADMIN_API_KEY=<long random secret>
-#   POSTGRES_PASSWORD=<long random secret>
-#   TITAN_TELEGRAM_* if required
+1. Confirm authorization, target host identity using a separately verified SSH host key, actual deployed code/image, configuration and migration state; never disable host-key validation.
+2. Capture a current, verified backup and identify an isolated restore target. Record active state and a rollback plan, including schema compatibility and potential data loss; do not assume a code-only rollback handles migrations.
+3. Test changes and migrations on an isolated representative environment. Build an identifiable image and preserve the previous rollback image.
+4. Apply the approved migration and deployment using a planned maintenance window. Do not expose API or alter notification categories as an incidental action.
+5. Check worker health, job results, ingestion freshness, ATL coverage, delivery/outbox, database, resource pressure and logs. A container marked healthy alone is insufficient. Report findings and any rollback explicitly.
 
-docker compose up --build -d
-docker compose ps
-docker compose logs -f api worker
-```
-
-Compose supplies:
-
-- PostgreSQL 17 with a persistent volume and health check.
-- Redis 7 with append-only persistence.
-- API with a container health check.
-- Worker using the same image and database.
-
-The image runs as UID 10001 and does not include tests, docs, `.env`, or local
-market data because of `.dockerignore`.
-
-## Production environment requirements
-
-When `TITAN_ENVIRONMENT=production`:
-
-- `TITAN_DATABASE_URL` must start with `postgresql+`.
-- `TITAN_ADMIN_API_KEY` must not be empty or the development placeholder.
-- OpenAPI `/docs` is disabled by the application.
-- Logs are emitted as JSON.
-
-Also configure:
-
-- `TITAN_CORS_ORIGINS` with exact HTTPS origins.
-- A strong `POSTGRES_PASSWORD` used by both Compose and the database URL.
-- Telegram credentials only if delivery is required.
-- Host firewall rules that expose only the reverse proxy.
-
-## Database migration
-
-Run migrations as a controlled deployment step before starting new application
-code:
-
-```bash
-# Local/venv
-alembic upgrade head
-
-# Container example
-docker compose run --rm api python -m alembic upgrade head
-```
-
-Back up PostgreSQL before migrating. Do not use `create_all` as a production
-substitute for Alembic.
-
-## Reverse proxy requirements
-
-- TLS 1.2+ and automatic certificate renewal.
-- Request body limits appropriate for small JSON payloads.
-- Proxy read timeout long enough for manual scan endpoints, or disable those
-  endpoints at the edge and rely on the worker.
-- Security headers and access logs with secrets/query tokens redacted.
-- IP allowlists or VPN/SSO for administrative access where possible.
-- Redis/edge rate limiting for multi-process deployments.
-
-## Scaling notes
-
-- The API can scale horizontally if it shares PostgreSQL and uses external rate limiting.
-- The worker uses database locks; extra workers provide failover, not duplicate execution.
-- Keep `toobit_max_concurrency` and request budgets within exchange limits.
-- Full-market 1-minute acquisition is the dominant load. Scale database I/O and
-  network capacity before increasing universe/batch sizes.
-- Prefer bounded batches and rotation over one very large request.
-
-## Health and observability
-
-- Public liveness/readiness: `GET /api/v1/health`.
-- Authenticated status: `GET /api/v1/system/status`.
-- Job history: `GET /api/v1/system/jobs`.
-- Container health check uses the public health endpoint.
-- Alert on repeated failed jobs, stale candles/tickers, disk pressure, and
-  notification failures.
-
-## Upgrade procedure
-
-1. Read `CHANGELOG.md` and migration notes.
-2. Back up PostgreSQL and verify the backup is restorable.
-3. Pull/build the new image.
-4. Run `alembic upgrade head`.
-5. Restart API and worker.
-6. Verify health, job runs, data freshness, and a bounded manual scan.
-7. Roll back application code only with a database-compatible plan; do not
-   blindly downgrade migrations containing new data.
-
-## Production smoke test
-
-```bash
-curl -fsS https://titan.example.com/api/v1/health
-curl -fsS -H "X-API-Key: $TITAN_ADMIN_API_KEY" \
-  https://titan.example.com/api/v1/market/monitor/summary
-curl -fsS -H "X-API-Key: $TITAN_ADMIN_API_KEY" \
-  https://titan.example.com/api/v1/system/jobs?limit=10
-```
+Historical production evidence is in [DEPLOYMENT_LOG.md](../DEPLOYMENT_LOG.md); it is not a live status. See [ROLLBACK_GUIDE.md](../ROLLBACK_GUIDE.md) before recovery. Retention is active in code and may delete older data on schedule; see [data-model.md](data-model.md).

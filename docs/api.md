@@ -4,7 +4,7 @@ Base URL: `http://localhost:8000/api/v1`
 
 ## Authentication
 
-Only `/health` is public. Operational endpoints require one of:
+The `/api/v1/health` route is public. Operational API endpoints require one of:
 
 ```http
 X-API-Key: <TITAN_ADMIN_API_KEY>
@@ -19,6 +19,8 @@ Authorization: Bearer <TITAN_ADMIN_API_KEY>
 Responses include `X-Request-ID` and `X-Process-Time-Ms`. The development
 rate limiter allows 120 requests/minute/IP; production multi-process deployments
 should enforce limits at Redis or the edge.
+
+The HTML pages `/` and `/dashboard` are also served without API authentication; do not expose the API/web profile without explicit approval and appropriate protections.
 
 ## Common conventions
 
@@ -40,15 +42,15 @@ should enforce limits at Redis or the edge.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/universe` | Discovered contracts and classification |
-| GET | `/top50` | Deep-research top assets |
-| GET | `/watchlist` | Deep-research watchlist |
-| GET | `/assets` | Asset intelligence list |
-| GET | `/assets/{symbol}` | Asset detail |
-| GET | `/candles/{symbol}` | Stored candles |
-| POST | `/universe/scan` | Discover universe and capture snapshot |
-| POST | `/candles/sync` | Synchronize requested candles |
-| GET | `/intelligence/{symbol}` | Multi-timeframe intelligence |
+| GET | `/market/universe` | Discovered contracts and classification |
+| GET | `/market/top50` | Deep-research top assets |
+| GET | `/market/watchlist` | Deep-research watchlist |
+| GET | `/market/assets` | Asset intelligence list |
+| GET | `/market/assets/{symbol}` | Asset detail |
+| GET | `/market/candles/{symbol}` | Stored candles |
+| POST | `/market/universe/scan` | Discover universe and capture snapshot |
+| POST | `/market/candles/sync` | Synchronize requested candles |
+| GET | `/market/intelligence/{symbol}` | Multi-timeframe intelligence |
 
 ## Short-term engine
 
@@ -70,30 +72,18 @@ curl -X PUT -H "X-API-Key: $TITAN_ADMIN_API_KEY" \
   http://localhost:8000/api/v1/short-term/settings
 ```
 
-## Floor engine
+## Shared monitoring and notification settings
+
+The former `/floors/*` routes are retired. These routes remain:
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/floors/presets` | SENSITIVE, BALANCED, STRICT presets |
-| GET | `/floors/settings` | Active floor profile and filters |
-| PUT | `/floors/settings` | Update custom floor settings |
-| POST | `/floors/settings/preset/{name}` | Apply a preset |
-| GET | `/floors/levels` | Active floor levels and score components |
-| GET | `/floors/alerts` | Alerts with stage/status/timeframe filters |
-| GET | `/floors/alerts/{alert_id}` | Alert detail |
-| POST | `/floors/alerts/{alert_id}/close` | Close an alert manually |
-| POST | `/floors/scan` | Scan a rotating batch; optional timeframes and batch size |
-| POST | `/market/shared-sync` | Acquire shared candles for all engines |
-| GET | `/floors/evaluations` | Historical evaluation runs |
-| POST | `/floors/evaluate/{symbol}` | Evaluate one symbol causally |
-| GET | `/market/monitor` | Combined market-monitor view |
-| GET | `/market/monitor/summary` | Full-market coverage summary |
+| POST | `/market/shared-sync` | Acquire shared market data |
+| GET | `/market/monitor` | Combined monitoring view |
+| GET | `/market/monitor/summary` | Monitoring summary |
 | GET | `/market/anomalies` | Per-contract anomalies |
-| GET | `/notifications/settings` | Category notification settings |
-| PUT | `/notifications/settings/{category}` | Update category delivery/filter settings |
-
-Alert stages: `APPROACHING`, `TOUCHED`, `PROBABLE_FLOOR`,
-`CONFIRMED_REVERSAL`, `BROKEN`.
+| GET | `/notifications/settings` | Category settings |
+| PUT | `/notifications/settings/{category}` | Change category settings |
 
 ## Market monitoring
 

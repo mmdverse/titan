@@ -1,5 +1,7 @@
 # IMPLEMENTATION_PROGRESS — وضعیت پیشرفت پیاده‌سازی TITAN
 
+> **Historical / point-in-time:** This document includes dated observations and plans, not verified current production state or current code behavior. For current code documentation see [project handbook](docs/PROJECT_HANDBOOK_FA.md).
+
 > این سند فقط وضعیت واقعی و اثبات‌شده را ثبت می‌کند. هر مرحله تا زمانی که تست‌های مربوطه در محیط هدف اجرا و نتیجه‌اش ثبت نشده باشد، «کامل» محسوب نمی‌شود.
 > آخرین به‌روزرسانی: 2026-12-05 ~04:20 UTC (۰۷:۵۰ به وقت تهران)
 

@@ -1,5 +1,7 @@
 # طراحی مهندسی‌شدهٔ راهکار دیتابیس و منابع TITAN (حل مسئلهٔ ۵)
 
+> **Historical / point-in-time:** This document includes dated observations and plans, not verified current production state or current code behavior. For current code documentation see [project handbook](PROJECT_HANDBOOK_FA.md).
+
 - **نسخهٔ مبنای کد و تولید:** `464300ced9641e2e792d94aa08c294753f95b9bd` (`main`)
 - **تاریخ:** ۵ دسامبر ۲۰۲۶
 - **وضعیت این سند:** طراحی مهندسی مبتنی بر اندازه‌گیری مستقیم Production (فقط‌خواندنی). **هنوز هیچ Migration، تغییر تنظیم PostgreSQL، Restart، حذف فایل یا تغییر فلگی روی سرور انجام نشده است.**
