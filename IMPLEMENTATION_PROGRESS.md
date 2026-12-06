@@ -97,3 +97,11 @@
 - روی schema تازه migrate شده تا `d9e1f2a3b4c5`: کل مجموعه **240 passed, 0 failed, 0 skipped**؛ Python محلی 3.13. Ruff و Mypy موفق. آزمون رقابت جهت‌های مختلف در PostgreSQL اجرا شد. پیش از اجرای نهایی، یک آزمون به علت محدودیت ۳ ثانیه‌ای اتصال تونلی شکست خورد؛ timeout آزمون به ۲۰ ثانیه افزایش یافت، بدون تغییر assertion. اجرای دیگری بر اثر دادهٔ مانده در DB آزمایشی بازاستفاده‌شده ناموفق شد؛ اجرای نهایی پس از بازسازی کامل schema موقت انجام شد.
 - کانتینرهای موقت و تونل پس از آزمون حذف/متوقف شدند. مشاهدهٔ مقطعی پس از آزمون: worker، PostgreSQL و Redis عملیاتی healthy بودند؛ تضمین سلامت آتی نیست.
 - آزمایش تاریخی معتبر و promotion استراتژی‌ها هنوز انجام نشده است؛ این نتیجه صرفاً صحت تست‌های نرم‌افزاری را در شرایط فوق نشان می‌دهد.
+
+### استقرار کنترل‌شدهٔ همان نسخه — ۲۰۲۶-۱۲-۰۶
+
+- به درخواست مالک پس از تست‌ها worker به `titan-worker:strategy-fc00c9c` تغییر کرد؛ نسخهٔ source در `fc00c9c` است و image مبتنی بر `titan-worker:00248a633725` است. مخزن `/opt/titan` عمداً روی `192dbd9` باقی است؛ بنابراین برای build مجدد نباید آن را به‌جای source ایمیج فعلی فرض کرد. سورس build در `/opt/titan-verify/strategy-fc00c9c` نگهداری شده است.
+- پیش از cutover، بکاپ کامل فشردهٔ `/opt/titan-backups/pre_strategy_20261206T163448Z.dump` (~478MB) با دسترسی محدود و sha256 ساخته و catalog آن با `pg_restore -l` خوانده شد؛ **restore کامل آزمایش نشده است**. بکاپ env قبل از تغییر tag در مسیر محافظت‌شدهٔ `/opt/titan-backups/env.pre_strategy_fc00c9c` است؛ محتوا محرمانه است.
+- worker قبلی قبل از ساخت نمونهٔ جدید متوقف شد تا دو نسخه با advisory lock متفاوت هم‌زمان اجرا نشوند. PostgreSQL و Redis ری‌استارت نشدند؛ migration وجود نداشت. tag جدید در env امن سرور ثبت شد. rollback اجرایی: جایگزینی worker با image `titan-worker:00248a633725` و بازگردانی tag به همان مقدار؛ داده‌های تولید نباید برای rollback کد بی‌دلیل restore شوند.
+- حدود یک دقیقه پس از استقرار: worker، PG و Redis healthy؛ worker صفر restart؛ `short-term-selection` دو موفق، `atl-monitor` یک موفق و سایر jobهای نشان‌داده‌شده موفق یا در حال اجرا بودند؛ یک نوبت `shared-market-data` به علت هم‌پوشانی SKIPPED شد. این فقط بررسی اولیه است نه soak بلندمدت یا تضمین ارسال صحیح تلگرام.
+- هیچ strategy prototype فعال یا promote نشده است؛ اعتبارسنجی تاریخی مستقل Context/H2-L2/Breakout و مدل execution همچنان ناقص است.
