@@ -83,3 +83,8 @@
 - source commit منتشرشده: `67d3dd16a93b7dc056b601276977d461fb0786c2`؛ ایمیج `titan-worker:67d3dd1`، بر پایهٔ `titan-worker:strategy-fc00c9c`، با label شناسهٔ source. هش تک‌تک ۸۴ فایل Python داخل worker با آرشیو همان commit تطبیق یافت و اختلاف صفر بود؛ این تطبیق دربارهٔ سورس است، نه تکرار bit-for-bit کل ایمیج.
 - PostgreSQL/Redis راه‌اندازی مجدد یا migrate نشدند؛ worker قبلی قبل از اجرای worker جدید متوقف شد. tag در env امن تغییر کرد؛ هیچ بکاپ تازه‌ای برای این تغییر معمولی ساخته نشد. برای rollback ایمیج `strategy-fc00c9c` و tag قبلی را استفاده کنید.
 - در بررسی اولیه worker با صفر restart و PostgreSQL/Redis healthy؛ در حدود یک دقیقه پس از شروع، shared-market-data، short-term-selection، ATL و lifecycle موفق دیده شدند. لغو چند job مربوط به محدودهٔ زمانی شامل توقف نسخهٔ قبلی بود؛ یک اجرای shared-market-data نیز skipped دیده شد. حدود ۵۱۳ state برای 1m در بازهٔ پنج دقیقهٔ بررسی تازه بودند. این داده‌ها proof برای تأخیر تلگرام، TP/SL، WS، soak یا تأیید استراتژی نیستند.
+
+## ۲۰۲۶-۱۲-۰۶ ۱۷:۵۷ UTC — حذف پیام منقضی
+- worker به `titan-worker:78a9fa8`، سورس `78a9fa810c889ba1d684afd49492cf6e8c64944d`، تغییر کرد؛ PostgreSQL و Redis ری‌استارت نشدند و migration یا بکاپ جدید لازم نبود. rollback image `titan-worker:67d3dd1` حفظ شده است. همهٔ ۸۴ فایل Python ایمیج با سورس همان commit مقایسه شدند؛ اختلاف صفر.
+- پس از استقرار worker و PostgreSQL/Redis healthy و worker بدون restart بود. ساعت ۱۸:۰۱:۱۲ UTC، sweep عملیاتی برای دو اشتراک منقضی، `telegram_deleted=2` و `retry=0` ثبت کرد و نتیجهٔ هر دو `DELETED` بود. این پاسخ موفق Telegram است؛ رویه بدون ارسال پیام آزمایشی به کاربر بررسی شد.
+- رفع خطای طبقه‌بندی حذف و ماندگاری retry؛ نه اثبات تشخیص علت همهٔ پیام‌های گزارش‌شده، و نه حذف خودکار پیام‌هایی که قبل از نصب نسخهٔ جدید منقضی شده‌اند و وضعیت pending ندارند.
