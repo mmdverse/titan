@@ -184,3 +184,6 @@ docker compose up -d --no-deps worker
 
 ### وضعیت strategy-fc00c9c
 نسخهٔ عملیاتی `strategy-fc00c9c` با base `00248a633725` است؛ سورس checkout `/opt/titan` نسخهٔ ایمیج نیست. برای rollback تغییر کد بدون migration، worker فعلی را متوقف کرده و ایمیج قبلی `titan-worker:00248a633725` را در Compose اجرا کنید، سپس tag مؤثر در env امن را به همان نسخه بازگردانید. پس از آن health، jobها و صف را بررسی کنید؛ restore دیتابیس معمولاً برای rollback کد لازم نیست. هنگام تعویض قفل BEST، دو نسخهٔ قدیم و جدید هم‌زمان فعال نباشند. بکاپ کامل قبلی فقط catalog-check شده و restore آن اثبات نشده است.
+
+### بازگشت از `67d3dd1`
+ایمیج قبلی `titan-worker:strategy-fc00c9c` حفظ شده است؛ ابتدا worker جدید متوقف شود، سپس worker با tag قبلی و بدون restart دیتابیس/Redis جایگزین و tag پایدار env اصلاح شود. پس از راه‌اندازی، health، jobها و تازگی بازار بررسی شود. تغییر جدید migration نداشت و در حالت معمول restore دیتابیس لازم نیست.

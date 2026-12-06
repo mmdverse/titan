@@ -78,3 +78,8 @@
 
 ## ۲۰۲۶-۱۲-۰۶ — بررسی مرحلهٔ بعد
 در زمان بررسی، ایمیج فعال `titan-worker:strategy-fc00c9c`، سورس ساخت `fc00c9c`، checkout سرور `192dbd9` و GitHub main `e555eec` بود. تغییر `3c1ebbc` در بک‌تست در این مرحله به Production مستقر نشده است. سرویس‌ها در snapshot healthy بودند. هیچ backup یا حذف داده/ایمیج جدید انجام نشد.
+
+## ۲۰۲۶-۱۲-۰۶ ۱۷:۱۰ UTC — استقرار guardrails تحقیق
+- source commit منتشرشده: `67d3dd16a93b7dc056b601276977d461fb0786c2`؛ ایمیج `titan-worker:67d3dd1`، بر پایهٔ `titan-worker:strategy-fc00c9c`، با label شناسهٔ source. هش تک‌تک ۸۴ فایل Python داخل worker با آرشیو همان commit تطبیق یافت و اختلاف صفر بود؛ این تطبیق دربارهٔ سورس است، نه تکرار bit-for-bit کل ایمیج.
+- PostgreSQL/Redis راه‌اندازی مجدد یا migrate نشدند؛ worker قبلی قبل از اجرای worker جدید متوقف شد. tag در env امن تغییر کرد؛ هیچ بکاپ تازه‌ای برای این تغییر معمولی ساخته نشد. برای rollback ایمیج `strategy-fc00c9c` و tag قبلی را استفاده کنید.
+- در بررسی اولیه worker با صفر restart و PostgreSQL/Redis healthy؛ در حدود یک دقیقه پس از شروع، shared-market-data، short-term-selection، ATL و lifecycle موفق دیده شدند. لغو چند job مربوط به محدودهٔ زمانی شامل توقف نسخهٔ قبلی بود؛ یک اجرای shared-market-data نیز skipped دیده شد. حدود ۵۱۳ state برای 1m در بازهٔ پنج دقیقهٔ بررسی تازه بودند. این داده‌ها proof برای تأخیر تلگرام، TP/SL، WS، soak یا تأیید استراتژی نیستند.
