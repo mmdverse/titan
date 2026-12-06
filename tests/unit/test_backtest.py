@@ -218,7 +218,7 @@ def test_entry_and_exit_costs_do_not_use_volume_of_execution_bar() -> None:
     assert first.trades[0].exit_price == second.trades[0].exit_price
     assert first.trades[0].net_pnl == second.trades[0].net_pnl
     assert first.data_fingerprint != second.data_fingerprint
-    assert first.assumptions["execution_model_version"] == "lagged-liquidity-v1"
+    assert first.assumptions["execution_model_version"] == "causal-guardrails-v2"
 
 
 def test_missing_prior_liquidity_rejects_entry() -> None:
@@ -229,3 +229,56 @@ def test_missing_prior_liquidity_rejects_entry() -> None:
     report = run_backtest(frame, OneShotStrategy(), direction="LONG", timeframe="1h", config=config())
     assert not report.trades
     assert any("prior liquidity unavailable" in warning for warning in report.warnings)
+
+
+def test_final_equity_includes_forced_exit_cost() -> None:
+    frame = frame_with_bars([(100, 100.5, 99.5, 100)] * 12)
+    report = run_backtest(
+        frame,
+        OneShotStrategy(parameters={"stop": 5, "target": 20}),
+        direction="LONG",
+        timeframe="1h",
+        config=config(taker_fee_rate=0.001),
+    )
+    assert report.trades[0].exit_reason == "END_OF_DATA"
+    assert report.equity_curve[-1]["equity"] == pytest.approx(report.metrics["ending_balance"])
+    assert not report.equity_curve[-1]["position_open"]
+    assert report.metrics["max_drawdown_percent"] > 0
+
+
+def test_rejects_missing_unordered_incomplete_and_bad_candles() -> None:
+    frame = frame_with_bars([(100, 101, 99, 100)] * 12)
+    kwargs = dict(direction="LONG", timeframe="1h", config=config())
+    for bad in (frame.drop(frame.index[3]), frame.iloc[::-1]):
+        with pytest.raises(ValueError):
+            run_backtest(bad, OneShotStrategy(), **kwargs)
+    incomplete = frame.assign(is_closed=True)
+    incomplete.loc[incomplete.index[-1], "is_closed"] = False
+    with pytest.raises(ValueError, match="unclosed"):
+        run_backtest(incomplete, OneShotStrategy(), **kwargs)
+    invalid = frame.copy()
+    invalid.loc[invalid.index[3], "high"] = 98
+    with pytest.raises(ValueError, match="inconsistent"):
+        run_backtest(invalid, OneShotStrategy(), **kwargs)
+
+
+def test_context_is_in_fingerprint_and_runs_are_deterministic() -> None:
+    frame = frame_with_bars([(100, 101, 99, 100)] * 12)
+    kwargs = dict(direction="LONG", timeframe="1h", config=config())
+    first = run_backtest(frame, OneShotStrategy(), context_by_index={5: {"trend": 1}}, **kwargs)
+    same = run_backtest(frame, OneShotStrategy(), context_by_index={5: {"trend": 1}}, **kwargs)
+    other = run_backtest(frame, OneShotStrategy(), context_by_index={5: {"trend": -1}}, **kwargs)
+    assert first.data_fingerprint == same.data_fingerprint
+    assert first.as_dict(include_equity_curve=True) == same.as_dict(include_equity_curve=True)
+    assert first.data_fingerprint != other.data_fingerprint
+
+
+def test_generate_cannot_read_future_rows_directly() -> None:
+    class PrefixOnlyStrategy(OneShotStrategy):
+        def generate(self, frame, index, direction, context=None):
+            assert len(frame) == index + 1
+            return super().generate(frame, index, direction, context)
+
+    frame = frame_with_bars([(100, 101, 99, 100)] * 12)
+    report = run_backtest(frame, PrefixOnlyStrategy(), direction="LONG", timeframe="1h", config=config())
+    assert len(report.trades) == 1

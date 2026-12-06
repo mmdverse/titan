@@ -144,7 +144,7 @@ class BacktestReport:
 
 
 # Fingerprints must not reuse reports created by the former lookahead execution model.
-EXECUTION_MODEL_VERSION = "lagged-liquidity-v1"
+EXECUTION_MODEL_VERSION = "causal-guardrails-v2"
 
 
 def _known_quote_volume(bar: pd.Series) -> float | None:
@@ -258,6 +258,7 @@ def _fingerprint(
     timeframe: str,
     config: BacktestConfig,
     funding_events: list[tuple[datetime, float]],
+    context_by_index: dict[int, dict[str, Any]] | None = None,
 ) -> str:
     digest = hashlib.sha256()
     digest.update(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
@@ -272,6 +273,7 @@ def _fingerprint(
                 "timeframe": timeframe,
                 "config": asdict(config),
                 "funding_events": [(value[0].isoformat(), value[1]) for value in funding_events],
+                "context_by_index": context_by_index or {},
             },
             sort_keys=True,
             default=str,
@@ -301,6 +303,43 @@ class BacktestEngine:
             raise ValueError("insufficient bars for configured warmup")
         if not frame.index.is_monotonic_increasing or not frame.index.is_unique:
             raise ValueError("backtest frame must have a unique increasing time index")
+        if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None:
+            raise ValueError("backtest requires a timezone-aware DatetimeIndex")
+        intervals = {
+            "1m": 1,
+            "3m": 3,
+            "5m": 5,
+            "15m": 15,
+            "30m": 30,
+            "1h": 60,
+            "2h": 120,
+            "4h": 240,
+            "6h": 360,
+            "12h": 720,
+            "1d": 1440,
+        }
+        if timeframe not in intervals:
+            raise ValueError("unsupported backtest timeframe")
+        expected = timedelta(minutes=intervals[timeframe])
+        if any(delta != expected for delta in frame.index.to_series().diff().iloc[1:]):
+            raise ValueError("missing or irregular candles in backtest frame")
+        if "is_closed" in frame and not frame["is_closed"].eq(True).all():  # noqa: E712
+            raise ValueError("backtest frame contains unclosed candles")
+        required = ["open", "high", "low", "close", "volume"]
+        if not set(required).issubset(frame.columns):
+            raise ValueError("missing required OHLCV columns")
+        values = frame[required].apply(pd.to_numeric, errors="coerce")
+        if (
+            not np.isfinite(values.to_numpy()).all()
+            or (values[["open", "high", "low", "close"]] <= 0).any().any()
+            or (values["volume"] < 0).any()
+        ):
+            raise ValueError("invalid OHLCV values")
+        if (
+            (values["high"] < values[["open", "close", "low"]].max(axis=1))
+            | (values["low"] > values[["open", "close", "high"]].min(axis=1))
+        ).any():
+            raise ValueError("inconsistent OHLC candle")
         funding_events = sorted(funding_events or [], key=lambda item: item[0])
         if self.config.funding_mode == "ACTUAL_REQUIRED":
             in_range = [event for event in funding_events if frame.index[0] <= event[0] <= frame.index[-1]]
@@ -318,7 +357,10 @@ class BacktestEngine:
         pending: SignalIntent | None = None
         trades: list[TradeResult] = []
         equity_curve: list[dict[str, Any]] = []
-        warnings: list[str] = []
+        warnings: list[str] = [
+            "Research only: funding coverage, intrabar event ordering, mark-price liquidation, "
+            "spread, latency, partial fills and feature causality are not fully verified."
+        ]
         funding_cursor = 0
 
         def close_quantity(
@@ -608,7 +650,7 @@ class BacktestEngine:
                 and index < len(frame) - 1
             ):
                 context = context_by_index.get(index) if context_by_index else None
-                pending = strategy.generate(prepared, index, direction, context)
+                pending = strategy.generate(prepared.iloc[: index + 1], index, direction, context)
 
         if position is not None:
             last_bar = frame.iloc[-1]
@@ -623,6 +665,8 @@ class BacktestEngine:
                 len(frame) - 1,
             )
             position = None
+            # The final mark-to-market row predates the forced closing fee and impact.
+            equity_curve[-1].update(equity=balance, balance=balance, position_open=False)
 
         metrics = _metrics(
             starting_balance=config.starting_balance,
@@ -657,7 +701,9 @@ class BacktestEngine:
             timeframe=timeframe,
             data_start=frame.index[0].to_pydatetime(),
             data_end=frame.index[-1].to_pydatetime(),
-            data_fingerprint=_fingerprint(frame, strategy, direction, timeframe, config, funding_events),
+            data_fingerprint=_fingerprint(
+                frame, strategy, direction, timeframe, config, funding_events, context_by_index
+            ),
             funding_source=funding_source,
             funding_event_count=funding_event_count,
             assumptions=assumptions,
