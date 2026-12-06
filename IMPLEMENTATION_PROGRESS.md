@@ -105,3 +105,12 @@
 - worker قبلی قبل از ساخت نمونهٔ جدید متوقف شد تا دو نسخه با advisory lock متفاوت هم‌زمان اجرا نشوند. PostgreSQL و Redis ری‌استارت نشدند؛ migration وجود نداشت. tag جدید در env امن سرور ثبت شد. rollback اجرایی: جایگزینی worker با image `titan-worker:00248a633725` و بازگردانی tag به همان مقدار؛ داده‌های تولید نباید برای rollback کد بی‌دلیل restore شوند.
 - حدود یک دقیقه پس از استقرار: worker، PG و Redis healthy؛ worker صفر restart؛ `short-term-selection` دو موفق، `atl-monitor` یک موفق و سایر jobهای نشان‌داده‌شده موفق یا در حال اجرا بودند؛ یک نوبت `shared-market-data` به علت هم‌پوشانی SKIPPED شد. این فقط بررسی اولیه است نه soak بلندمدت یا تضمین ارسال صحیح تلگرام.
 - هیچ strategy prototype فعال یا promote نشده است؛ اعتبارسنجی تاریخی مستقل Context/H2-L2/Breakout و مدل execution همچنان ناقص است.
+
+## ۲۰۲۶-۱۲-۰۶ — مرحلهٔ A و آغاز B / بررسی تأخیر
+
+- GitHub در بررسی مستقیم: `main=e555eec` و شاخهٔ تحقیق در زمان بررسی `471b8a7`. Production: worker ایمیج `strategy-fc00c9c`، سورس build `fc00c9c`، سورس `/opt/titan` برابر `192dbd9`. این‌ها یک commit واحد نیستند. PostgreSQL و Redis و worker healthy؛ بدون Restart جدید، مهاجرت یا بکاپ جدید در این مرحله.
+- منابع نمونه‌ای: ۱ vCPU، RAM ۱.۹GiB با ۷۸۸MiB available، دیسک ۵۸٪، DB ۲۷۶۶MB، Redis حدود ۱.۲۷MiB، ۱۴ اتصال PG و صفر انتظار قفل در لحظهٔ مشاهده. ۵۱۳ قرارداد فعال crypto perpetual. این snapshot ظرفیت تضمینی نیست.
+- ساعتی پیش از بررسی: `short-term-signals` ۲۹ موفق، میانگین ۴۸.۹s و بیشینه ۱۳۱s؛ `shared-market-data` ۴۶ موفق و ۲ skipped، میانگین موفق‌ها ۴۸.۷s و بیشینه ۱۵۵.۷s. snapshot سرور زمان‌مند است.
+- commit کد `3c1ebbc`: کنترل ترتیب، گپ، OHLCV و پرچم کندل بسته در صورت وجود؛ محدودکردن ردیف‌های قابل‌مشاهدهٔ generate؛ درج context در fingerprint؛ ثبت equity نهایی بعد از بستن اجباری. تست هدفمند ۱۹ موفق، کل local ۲۳۳ موفق / ۱۱ skipped به علت نبود PG/Redis موقت. Ruff/Mypy موفق. تغییرات تحقیقاتی در این مرحله به Production deploy نشده‌اند.
+- خطر باقی‌مانده: `prepare` همچنان کل frame را می‌بیند؛ عدم lookahead در ویژگی‌ها اثبات نشده. نواقص funding، liquidation، spread، latency، partial fill و ترتیب رویدادها هنوز مانع اعتبار یا promotion هستند. تکمیل مدل نیازمند دادهٔ timestamped دقیق و آزمون مستقل است.
+- ارسال بلادرنگ هنوز اصلاح نشده و SLO هنوز اثبات نشده. `discovered_at → dispatch_at` برای ۸ نامزد پس از استقرار قبلی p50=205.2s، p95=321.9s، p99=329.5s؛ این فاصله پایان ارسال/Telegram ACK نیست، نمونه بسیار کوچک است. کل ۲۴ ساعت ۱۲۷۴ نمونه، p50=207.1s و p95=371.3s، شامل نسخه‌های مختلف.

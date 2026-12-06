@@ -24,3 +24,6 @@
 ## موانع گیت معتبر
 
 Funding نسبت به ترتیب خروج داخل کندل، liquidation واقعی، مفروضات هزینه و latency/volume بعدی، مقایسهٔ همهٔ ۲۰ استراتژی، baseline کوتاه‌مدت، H2/L2، context، 1m/3m، چند نماد و رژیم، validation، OOS ناب، walk-forward، robustness، برآورد آماری و کنترل چندآزمایشی هنوز انجام نشده‌اند. گیت و قرارداد داده در [STRATEGY_AUDIT.md](STRATEGY_AUDIT.md) آمده است.
+
+## وضعیت مدل `causal-guardrails-v2` — ۲۰۲۶-۱۲-۰۶
+`3c1ebbc` فقط اعتبارسنجی ورودی و حسابداری خروج نهایی را بهبود می‌دهد، نه مدل execution کامل. funding داخل کندل با close تخمینی و پیش از برخوردهای درون‌کندلی پردازش می‌شود؛ کامل‌بودن پوشش actual funding اثبات نمی‌شود. ترتیب TP/SL محافظه‌کارانه است، اما ترتیب funding/exit و چند هدف، قیمت mark، spread، تأخیر، عدم‌پرشدن و partial fill واقعی مدل نشده‌اند. کل feature preparation هنوز از لحاظ causality آزموده نشده. مدل **برای promotion معتبر نیست** و نتایج گذشته نباید با این نسخه یکسان فرض شوند.

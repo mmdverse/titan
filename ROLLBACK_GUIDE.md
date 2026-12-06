@@ -181,3 +181,6 @@ docker compose up -d --no-deps worker
 5. مانیتورینگ: تعداد سیگنال‌های `NEW/ACTIVE/TP1_HIT/TP2_HIT` و معاملات `OPEN` پیش و پس از Rollback برابر و قابل‌ردیابی باشد؛ هیچ موقعیتی از رجیستری جا نیفتد.
 6. Outbox: سن قدیمی‌ترین Intent `PENDING/LEASED` کاهش یابد و صفر ارسال تکراری رخ دهد.
 7. منابع: CPU، RAM، Swap-out و فضای آزاد دیسک در محدودهٔ امن؛ ثبت نتیجه در `DEPLOYMENT_LOG.md` و `TEST_RESULTS.md`.
+
+### وضعیت strategy-fc00c9c
+نسخهٔ عملیاتی `strategy-fc00c9c` با base `00248a633725` است؛ سورس checkout `/opt/titan` نسخهٔ ایمیج نیست. برای rollback تغییر کد بدون migration، worker فعلی را متوقف کرده و ایمیج قبلی `titan-worker:00248a633725` را در Compose اجرا کنید، سپس tag مؤثر در env امن را به همان نسخه بازگردانید. پس از آن health، jobها و صف را بررسی کنید؛ restore دیتابیس معمولاً برای rollback کد لازم نیست. هنگام تعویض قفل BEST، دو نسخهٔ قدیم و جدید هم‌زمان فعال نباشند. بکاپ کامل قبلی فقط catalog-check شده و restore آن اثبات نشده است.
