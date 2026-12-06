@@ -44,23 +44,23 @@ def test_price_format_does_not_strip_integer_placeholders() -> None:
 def test_signal_templates_include_only_real_fields_and_available_targets() -> None:
     long = _signal()
     short = _signal(direction="SHORT", targets=[93800, None, None], score=None, expires_at=None)
-    assert "🟢 موقعیت لانگ" in long
+    assert "🟢 لانگ بگیر" in long
     assert "ارز: <b>BTC/USDT</b>" in long
     assert "تایم‌فریم: ۵ دقیقه" in long
-    assert "محدوده ورود: <b>95,000 – 95,100</b>" in long
-    assert "هدف سود ۱ (TP1)" in long and "هدف سود ۳ (TP3)" in long
-    assert "نسبت سود به ضرر: <b>۱:2.5</b>" in long
-    assert "اعتبار سیگنال: <b>8.5 از ۱۰</b>" in long
-    assert "زمان صدور:" in long and "اعتبار زمانی سیگنال تا:" in long
+    assert "محدوده ورودت: <b>95,000 – 95,100</b>" in long
+    assert "تارگت ۱ (TP1)" in long and "تارگت ۳ (TP3)" in long
+    assert "نسبت سود به ضرر (R:R): <b>۱:2.5</b>" in long
+    assert "امتیاز سیگنال: <b>8.5 از ۱۰</b>" in long
+    assert "زمان صدور:" in long and "مهلت ورود تا:" in long
     assert "به‌وقت تهران" in long
-    assert "🔴 موقعیت شورت" in short
-    assert "هدف سود ۱ (TP1)" in short
-    assert "هدف سود ۲ (TP2)" not in short
-    assert "اعتبار سیگنال" not in short and "اعتبار زمانی سیگنال تا" not in short
+    assert "🔴 شورت بگیر" in short
+    assert "تارگت ۱ (TP1)" in short
+    assert "تارگت ۲ (TP2)" not in short
+    assert "امتیاز سیگنال" not in short and "مهلت ورود تا" not in short
     precise = _signal(
         entry_low="1.234", entry_high="1.234", targets=["1.567", None, None], stop="1.111", tick_size="0.001"
     )
-    assert "محدوده ورود: <b>1.234</b>" in precise
+    assert "محدوده ورودت: <b>1.234</b>" in precise
     assert "TP1): <b>1.567</b>" in precise
 
 
@@ -88,11 +88,11 @@ def test_floor_message_templates_are_persian_by_stage() -> None:
         floor_type="POTENTIAL_REVERSAL",
         reasons=["Liquidity sweep below the prior 20-bar low", "Bullish rejection close with rising RSI"],
     )
-    assert "🔻 هشدار نزدیک‌شدن به کف قیمت" in near
+    assert "🔻 قیمت داره به کف نزدیک می‌شه" in near
     assert "تایم‌فریم: ۱۵ دقیقه" in near
-    assert "وضعیت: نزدیک‌شدن به سطح" in near
-    assert "🟡 احتمال تشکیل کف قیمت" in probable
-    assert "دلایل شناسایی" in probable
+    assert "وضعیت: قیمت به سطح نزدیکه" in near
+    assert "🟡 شاید قیمت داره کف می‌سازه" in probable
+    assert "چرا این سطح رو دیدم" in probable
     assert "جمع‌آوری نقدینگی" in probable
 
 
@@ -108,7 +108,7 @@ def test_atl_template_distinguishes_partial_history_and_uses_contract_tick_preci
         timeframe="1m",
         tick_size="0.001",
     )
-    assert "ثبت پایین‌ترین قیمت جدید در داده‌های موجود" in message
+    assert "پایین‌ترین قیمت جدید توی داده‌های موجود ثبت شد" in message
     assert "کف تاریخی قبلی: <b>0.125</b>" in message
     assert "کف تاریخی جدید: <b>0.123</b>" in message
     assert "پایین‌ترین قیمت در داده‌های موجود از" in message
@@ -122,12 +122,12 @@ def test_signal_outcome_templates_cover_tp_stop_expiry_and_invalidation() -> Non
     stop = signal_outcome(direction="LONG", symbol="BTC-SWAP-USDT", event="STOPPED", exit_price=94500)
     expired = signal_outcome(direction="SHORT", symbol="ETH-SWAP-USDT", event="EXPIRED", exit_price=None)
     invalid = signal_outcome(direction="SHORT", symbol="ETH-SWAP-USDT", event="INVALIDATED", exit_price=None)
-    assert "حد سود اول فعال شد" in tp1 and "قیمت تحقق: <b>96,200</b>" in tp1
-    assert "حد سود دوم فعال شد" in tp2 and "شورت" in tp2
-    assert "حد سود سوم فعال شد" in tp3
-    assert "حد ضرر فعال شد" in stop
-    assert "منقضی شد" in expired
-    assert "باطل شد" in invalid
+    assert "تارگت اول خورد" in tp1 and "قیمت برخورد: <b>96,200</b>" in tp1
+    assert "تارگت دوم خورد" in tp2 and "شورت" in tp2
+    assert "تارگت سوم خورد" in tp3
+    assert "حد بگایی (SL) خورد" in stop
+    assert "مهلت سیگنال تموم شد" in expired
+    assert "سیگنال دیگه معتبر نیست" in invalid
     final_loss = signal_outcome(
         direction="LONG",
         symbol="BTC-SWAP-USDT",
@@ -137,7 +137,7 @@ def test_signal_outcome_templates_cover_tp_stop_expiry_and_invalidation() -> Non
         final=True,
         tick_size="0.1",
     )
-    assert "سود/زیان نهایی: <b>-12.5 USDT</b>" in final_loss
+    assert "سود/ضرر نهایی: <b>-12.5 USDT</b>" in final_loss
     assert "نتیجه معامله: <b>زیان</b>" in final_loss
 
 
@@ -300,3 +300,25 @@ async def test_telegram_429_long_backoff_defers_to_outbox_without_sleeping_in_tx
         assert retried == {"attempted": 1, "sent": 1}
         row = await session.scalar(select(TelegramDelivery))
         assert row is not None and row.status == "SENT" and row.attempts == 2
+
+
+def test_signal_friendly_tone_keeps_essential_trade_details() -> None:
+    text = _signal(direction="SHORT")
+    assert "🔴 شورت بگیر" in text
+    assert "محدوده ورودت" in text and "حد بگایی (SL): <b>94,700</b>" in text
+    for value in ("TP1", "TP2", "TP3", "95,000", "95,100", "۱:2.5", "به‌وقت تهران"):
+        assert value in text
+
+
+def test_atl_near_warning_never_promises_buy_or_complete_history() -> None:
+    text = atl_message(
+        event_type="ATL_NEAR",
+        symbol="BTC-SWAP-USDT",
+        current_price=101,
+        previous_atl=100,
+        new_atl=100,
+        history_first_at=None,
+        history_complete=False,
+        timeframe="1m",
+    )
+    assert "داده‌های موجود" in text and "سیگنال خرید نیست" in text

@@ -490,7 +490,7 @@ async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: 
     if float(row.score) < float(category.min_score):
         return {"status": "FILTERED", "reason": "score"}
     text = market_message(
-        "⚠️ ناهنجاری بازار",
+        "⚠️ یه اتفاق غیرعادی توی بازار",
         [
             f"ارز: {contract.symbol}",
             f"نوع: {technical_name_fa(row.anomaly_type)}",
@@ -528,8 +528,8 @@ def _short_term_text(signal: ShortTermSignal, symbol: str, tick_size: Any = None
         tick_size=tick_size,
         score_scale=100.0,
     ) + (
-        "\n\n⏳ مهلت بالا فقط برای ورود است؛ پس از ورود، اهداف و حد ضرر جداگانه پیگیری می‌شوند."
-        " زمان صدور، زمان بسته‌شدن کندل مبنای سیگنال است."
+        "\n\n⏳ مهلت بالا فقط برا وروده؛ بعد از ورود، تارگت‌ها و حد بگایی جداگونه پیگیری می‌شن."
+        " زمان صدور، زمان بسته‌شدن کندل مبنای سیگناله."
         if (signal.context or {}).get("entry_policy") == "INVALIDATION_OR_24H_V1"
         else ""
     )
@@ -548,7 +548,7 @@ async def notify_market_condition(
     if float(row.score) < float(category.min_score):
         return {"status": "FILTERED", "reason": "score"}
     text = market_message(
-        "📊 وضعیت کلی بازار",
+        "📊 اوضاع بازار",
         [
             f"شرط بازار: {technical_name_fa(row.condition_type)}",
             f"شدت: {technical_name_fa(row.severity)}",
@@ -664,10 +664,10 @@ async def _send_opposite_warning(
     direction = "لانگ" if signal.direction == "LONG" else "شورت"
     original = "لانگ" if previous.direction == "LONG" else "شورت"
     text = (
-        "<b>⚠️ هشدار تغییر شرایط</b>\n\n"
-        f"در {symbol_fa(symbol)} نشانهٔ {direction} در تایم‌فریم {timeframe_fa(signal.timeframe)} "
-        f"بر خلاف سیگنال {original} قبلی دیده شد.\n"
-        "این پیام سیگنال ورود جدید نیست؛ سیگنال قبلی همچنان جداگانه پیگیری می‌شود."
+        "<b>⚠️ حواست به تغییر شرایط باشه</b>\n\n"
+        f"برای {symbol_fa(symbol)} نشونه {direction} توی تایم‌فریم {timeframe_fa(signal.timeframe)} "
+        f"برخلاف سیگنال {original} قبلی دیده شد.\n"
+        "این سیگنال ورود جدید نیست؛ سیگنال قبلی جداگونه پیگیری می‌شه."
     )
     return await _deliver(
         session,

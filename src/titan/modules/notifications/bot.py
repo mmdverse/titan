@@ -50,15 +50,15 @@ from titan.workers.jobs import (
 from titan.workers.locks import JobLockManager, run_tracked_job
 
 TELEGRAM_COMMANDS = [
-    {"command": "status", "description": "وضعیت کلی سیستم"},
-    {"command": "market", "description": "نمای بازار و شرایط فعال"},
+    {"command": "status", "description": "اوضاع ربات"},
+    {"command": "market", "description": "اوضاع بازار"},
     {"command": "short", "description": "سیگنال‌های کوتاه‌مدت فعال"},
-    {"command": "signals", "description": "سیگنال‌های استراتژی معتبر"},
-    {"command": "settings", "description": "تنظیمات موتورها و اعلان‌ها"},
+    {"command": "signals", "description": "سیگنال‌های استراتژی"},
+    {"command": "settings", "description": "تنظیمات و اعلان‌ها"},
     {"command": "scan", "description": "اسکن دستی: short، market یا all"},
-    {"command": "short_toggle", "description": "روشن/خاموش کردن موتور کوتاه‌مدت"},
-    {"command": "notify", "description": "تنظیم اعلان: market/trade on/off"},
-    {"command": "id", "description": "نمایش Chat ID"},
+    {"command": "short_toggle", "description": "روشن/خاموش کردن سیگنال کوتاه‌مدت"},
+    {"command": "notify", "description": "اعلان: market/trade on/off"},
+    {"command": "id", "description": "دیدن Chat ID"},
     {"command": "help", "description": "راهنما"},
 ]
 
@@ -71,24 +71,24 @@ ADMIN_COMMANDS = {
     "notify",
 }
 
-HELP_TEXT = """TITAN — دستیار تلگرامی
+HELP_TEXT = """سلام رفیق! من تایتانم 🤖
 
-گزارش‌ها:
-/status — وضعیت سیستم
-/market — نمای بازار و شرایط فعال
+بیا یه نگاهی بندازیم:
+/status — اوضاع ربات
+/market — اوضاع بازار
 /short — سیگنال‌های کوتاه‌مدت
-/signals — سیگنال‌های استراتژی معتبر
-/settings — تنظیمات فعلی
+/signals — سیگنال‌های استراتژی
+/settings — تنظیمات
 
-مدیریت (فقط ادمین):
+کارای ادمین:
 /scan short|market|all
 /short_toggle on|off
 /notify market|trade on|off
 
-/id — نمایش Chat ID
-/help — این راهنما
+/id — دیدن Chat ID
+/help — همین راهنما
 
-هشدارها تحلیلی‌اند، نه سیگنال خرید/فروش قطعی."""
+یادت باشه: هشدارها تحلیلن، نه دستور قطعی خرید یا فروش."""
 
 
 def split_message(text: str, limit: int = 4000) -> list[str]:
@@ -310,8 +310,8 @@ class TelegramCommandBot:
         return {
             "inline_keyboard": [
                 [
-                    {"text": "📊 وضعیت سیستم", "callback_data": "cb:status"},
-                    {"text": "🌍 نمای بازار", "callback_data": "cb:market"},
+                    {"text": "📊 اوضاع ربات", "callback_data": "cb:status"},
+                    {"text": "🌍 اوضاع بازار", "callback_data": "cb:market"},
                 ],
                 [
                     {"text": "⚡ سیگنال کوتاه‌مدت", "callback_data": "cb:short"},
@@ -321,13 +321,13 @@ class TelegramCommandBot:
                     {"text": "🔍 اسکن دستی", "callback_data": "cb:scan_menu"},
                 ],
                 [
-                    {"text": "⚙️ تنظیمات و اعلان‌ها", "callback_data": "cb:settings"},
+                    {"text": "⚙️ تنظیمات", "callback_data": "cb:settings"},
                 ],
             ]
         }
 
     def _back_menu_markup(self) -> dict[str, Any]:
-        return {"inline_keyboard": [[{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}]]}
+        return {"inline_keyboard": [[{"text": "🔙 منوی اصلی", "callback_data": "cb:menu"}]]}
 
     def _scan_menu_markup(self) -> dict[str, Any]:
         return {
@@ -339,7 +339,7 @@ class TelegramCommandBot:
                     {"text": "🌍 اسکن بازار", "callback_data": "cb:scan:market"},
                     {"text": "🔄 اسکن همه", "callback_data": "cb:scan:all"},
                 ],
-                [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}],
+                [{"text": "🔙 منوی اصلی", "callback_data": "cb:menu"}],
             ]
         }
 
@@ -358,10 +358,10 @@ class TelegramCommandBot:
         short_on = bool(short.get("enabled", False))
 
         text = (
-            "⚙️ تنظیمات سیستم و اعلان‌ها\n\n"
+            "⚙️ تنظیمات ربات و اعلان‌ها\n\n"
             f"🔔 هشدارهای کف تاریخی (ATL): {icon(atl_on)}\n"
-            f"🎯 سیگنال‌های معاملاتی: {icon(trade_on)}\n"
-            f"⚠️ ناهنجاری‌های بازار: {icon(anom_on)}\n\n"
+            f"🎯 سیگنال‌ها: {icon(trade_on)}\n"
+            f"⚠️ اتفاقای غیرعادی بازار: {icon(anom_on)}\n\n"
             f"⚡ موتور کوتاه‌مدت: {icon(short_on)}"
         )
         markup = {
@@ -369,21 +369,21 @@ class TelegramCommandBot:
                 [{"text": f"🔔 هشدار ATL: {icon(atl_on)}", "callback_data": "cb:notify:ATL_ALERTS"}],
                 [
                     {
-                        "text": f"🎯 سیگنال معاملاتی: {icon(trade_on)}",
+                        "text": f"🎯 سیگنال‌ها: {icon(trade_on)}",
                         "callback_data": "cb:notify:TRADE_SIGNALS",
                     }
                 ],
                 [
                     {
-                        "text": f"⚠️ ناهنجاری بازار: {icon(anom_on)}",
+                        "text": f"⚠️ هشدار بازار: {icon(anom_on)}",
                         "callback_data": "cb:notify:MARKET_ANOMALIES",
                     }
                 ],
                 [
                     {"text": f"⚡ موتور کوتاه‌مدت: {icon(short_on)}", "callback_data": "cb:toggle:short"},
                 ],
-                [{"text": "➕ افزودن کاربر (Chat ID)", "callback_data": "cb:add_chat"}],
-                [{"text": "🔙 بازگشت به منوی اصلی", "callback_data": "cb:menu"}],
+                [{"text": "➕ افزودن کاربر", "callback_data": "cb:add_chat"}],
+                [{"text": "🔙 منوی اصلی", "callback_data": "cb:menu"}],
             ]
         }
         return text, markup
@@ -400,7 +400,7 @@ class TelegramCommandBot:
         message_id = int(message_id)
 
         if chat_id not in self.allowed_chats:
-            await self.answer_callback_query(cq_id, "دسترسی مجاز نیست.")
+            await self.answer_callback_query(cq_id, "به این بخش دسترسی نداری.")
             return
 
         signal_cb = parse_signal_callback(data)
@@ -415,7 +415,7 @@ class TelegramCommandBot:
             "cb:scan:floor",
             "cb:notify:FLOOR_ALERTS",
         } or data.startswith("cb:preset:"):
-            await self.answer_callback_query(cq_id, "موتور کف بازار حذف شده است.")
+            await self.answer_callback_query(cq_id, "موتور قدیمی کف بازار حذف شده.")
             return
 
         if data == "cb:menu":
@@ -423,7 +423,7 @@ class TelegramCommandBot:
             await self.edit_message_text(
                 chat_id,
                 message_id,
-                "🤖 منوی اصلی TITAN\nلطفاً گزینه مورد نظر را انتخاب کنید:",
+                "🤖 سلام رفیق! منوی تایتان اینجاست.\nچی می‌خوای ببینی؟",
                 reply_markup=self._main_menu_markup(),
             )
             return
@@ -445,7 +445,7 @@ class TelegramCommandBot:
 
         if data == "cb:settings":
             if chat_id not in self.admin_chats:
-                await self.answer_callback_query(cq_id, "این بخش فقط برای ادمین است.")
+                await self.answer_callback_query(cq_id, "این بخش فقط برای ادمینه.")
                 return
             await self.answer_callback_query(cq_id)
             text, markup = await self._settings_view()
@@ -455,12 +455,12 @@ class TelegramCommandBot:
         if data == "cb:scan_menu":
             await self.answer_callback_query(cq_id)
             await self.edit_message_text(
-                chat_id, message_id, "🔍 انتخاب نوع اسکن دستی:", reply_markup=self._scan_menu_markup()
+                chat_id, message_id, "🔍 کدوم اسکن رو می‌خوای؟", reply_markup=self._scan_menu_markup()
             )
             return
 
         if chat_id not in self.admin_chats:
-            await self.answer_callback_query(cq_id, "این بخش فقط برای ادمین است.")
+            await self.answer_callback_query(cq_id, "این بخش فقط برای ادمینه.")
             return
 
         if data.startswith("cb:notify:"):
@@ -470,7 +470,7 @@ class TelegramCommandBot:
                 setting_row = current.get(category)
                 if setting_row is not None:
                     setting_row.enabled = not bool(setting_row.enabled)
-            await self.answer_callback_query(cq_id, "به‌روزرسانی شد.")
+            await self.answer_callback_query(cq_id, "به‌روز شد.")
             text, markup = await self._settings_view()
             await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
             return
@@ -480,7 +480,7 @@ class TelegramCommandBot:
                 short_row = await get_short_term_settings(session)
                 if short_row is not None:
                     short_row.enabled = not short_row.enabled
-            await self.answer_callback_query(cq_id, "تغییر وضعیت انجام شد.")
+            await self.answer_callback_query(cq_id, "وضعیت عوض شد.")
             text, markup = await self._settings_view()
             await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
             return
@@ -491,7 +491,7 @@ class TelegramCommandBot:
             await self.edit_message_text(
                 chat_id,
                 message_id,
-                "👤 لطفاً Chat ID عددی کاربر مورد نظر را ارسال کنید:\n(برای لغو، /menu را بزنید)",
+                "👤 Chat ID عددی کاربر رو بفرست:\n(برای لغو، /menu رو بزن)",
                 reply_markup=self._back_menu_markup(),
             )
             return
@@ -499,13 +499,13 @@ class TelegramCommandBot:
         if data.startswith("cb:scan:"):
             target = data.split(":", 2)[2]
             if target not in {"short", "market", "all"}:
-                await self.answer_callback_query(cq_id, "اسکن نامعتبر است.")
+                await self.answer_callback_query(cq_id, "این اسکن رو نمی‌شناسم.")
                 return
             await self.answer_callback_query(cq_id, f"اسکن {target} شروع شد.")
             await self.edit_message_text(
                 chat_id,
                 message_id,
-                f"⏳ اسکن {target} شروع شد؛ نتیجه پس از اتمام ارسال می‌شود.",
+                f"⏳ اسکن {target} شروع شد؛ تموم شه نتیجه رو می‌فرستم.",
                 reply_markup=self._back_menu_markup(),
             )
             self._start_task(self._scan_and_report(chat_id, target))
@@ -529,7 +529,7 @@ class TelegramCommandBot:
                 action=action,
                 error=type(exc).__name__,
             )
-            await self.answer_callback_query(cq_id, "خطای موقت در پردازش؛ لطفاً چند ثانیه بعد دوباره بزنید.")
+            await self.answer_callback_query(cq_id, "یه خطای موقت پیش اومد؛ چند ثانیه دیگه دوباره بزن.")
             return
         await self.answer_callback_query(
             cq_id,
@@ -559,7 +559,7 @@ class TelegramCommandBot:
             except ValueError:
                 await self.send_message(
                     chat_id,
-                    "❌ Chat ID نامعتبر است. لطفاً فقط عدد وارد کنید.",
+                    "❌ Chat ID درست نیست؛ فقط عدد بفرست.",
                     reply_markup=self._back_menu_markup(),
                 )
                 return
@@ -572,7 +572,7 @@ class TelegramCommandBot:
                         row.chat_ids = [*existing, new_chat_id]
             await self.send_message(
                 chat_id,
-                f"✅ کاربر `{new_chat_id}` اضافه شد و از این پس پیام‌ها و سیگنال‌ها را دریافت می‌کند.",
+                f"✅ کاربر `{new_chat_id}` اضافه شد؛ از این به بعد پیام‌ها و سیگنال‌ها رو می‌گیره.",
                 reply_markup=self._back_menu_markup(),
             )
             return
@@ -585,17 +585,18 @@ class TelegramCommandBot:
         if chat_id not in self.allowed_chats:
             await self.send_message(
                 chat_id,
-                f"این گفت‌وگو مجاز نیست. Chat ID: `{chat_id}`\n"
-                "آن را در TITAN_TELEGRAM_CHAT_IDS یا TITAN_TELEGRAM_ADMIN_CHAT_IDS قرار دهید.",
+                f"این چت دسترسی نداره. Chat ID: `{chat_id}`\n"
+                "از ادمین بخواه این شناسه رو در TITAN_TELEGRAM_CHAT_IDS "
+                "یا TITAN_TELEGRAM_ADMIN_CHAT_IDS بذاره.",
             )
             return
         if command in ADMIN_COMMANDS and chat_id not in self.admin_chats:
-            await self.send_message(chat_id, "این دستور فقط برای ادمین است.")
+            await self.send_message(chat_id, "این دستور فقط برای ادمینه.")
             return
         if command in {"start", "help", "menu"}:
             await self.send_message(
                 chat_id,
-                "🤖 منوی اصلی TITAN\nلطفاً گزینه مورد نظر را انتخاب کنید:",
+                "🤖 سلام رفیق! منوی تایتان اینجاست.\nچی می‌خوای ببینی؟",
                 reply_markup=self._main_menu_markup(),
             )
             return
@@ -624,12 +625,12 @@ class TelegramCommandBot:
         if command == "scan":
             target = args.strip().lower() or "all"
             if target not in {"short", "market", "all"}:
-                await self.send_message(chat_id, "مقدار معتبر: short، market یا all")
+                await self.send_message(chat_id, "یکی از اینا رو بزن: short، market یا all")
                 return
-            await self.send_message(chat_id, f"اسکن {target} شروع شد؛ نتیجه همین‌جا ارسال می‌شود.")
+            await self.send_message(chat_id, f"اسکن {target} شروع شد؛ نتیجه رو همین‌جا می‌فرستم.")
             self._start_task(self._scan_and_report(chat_id, target))
             return
-        await self.send_message(chat_id, "دستور نامعتبر است. /help")
+        await self.send_message(chat_id, "این دستور رو نمی‌شناسم؛ /help رو بزن.")
 
     def _start_task(self, coroutine: Any) -> None:
         task = asyncio.create_task(coroutine)
@@ -654,11 +655,11 @@ class TelegramCommandBot:
         if last_job is not None:
             job_text = f"{last_job.job_name}: {last_job.status}"
         return (
-            "وضعیت TITAN\n"
+            "اوضاع تایتان\n"
             f"قراردادهای کریپتو: {contracts or 0}\n"
             f"سیگنال‌های فعال کوتاه‌مدت: {shorts or 0}\n"
-            f"ناهنجاری‌های ثبت‌شده: {anomalies or 0}\n"
-            f"آخرین job: {job_text}"
+            f"اتفاقای غیرعادی ثبت‌شده: {anomalies or 0}\n"
+            f"آخرین کار: {job_text}"
         )
 
     async def _market_text(self, _: str = "") -> str:
@@ -670,18 +671,18 @@ class TelegramCommandBot:
                 )
             ).all()
         if overview is None:
-            return "هنوز snapshot بازار ثبت نشده است."
+            return "هنوز نمایی از بازار ثبت نشده."
         lines = [
-            "نمای بازار",
+            "اوضاع بازار",
             f"زمان: {overview.observed_at.isoformat()}",
             f"قراردادها: {overview.contracts_observed} | صعودی: {overview.advancers} | "
             f"نزولی: {overview.decliners} | بدون تغییر: {overview.unchanged}",
             f"میانه تغییر: {overview.median_change_percent}%",
             f"BTC: {overview.btc_change_percent}% | ETH: {overview.eth_change_percent}%",
-            f"Tickerهای stale: {overview.stale_tickers}",
+            f"تیکرهای قدیمی: {overview.stale_tickers}",
         ]
         if conditions:
-            lines.append("شرایط اخیر:")
+            lines.append("اتفاقای اخیر:")
             lines.extend(f"- {row.condition_type} | {row.severity} | {row.score}" for row in conditions)
         return "\n".join(lines)
 
@@ -750,23 +751,23 @@ class TelegramCommandBot:
             ).all()
         if not rows and not entered_rows and not awaiting_rows:
             return (
-                "در حال حاضر معاملهٔ در حال پایش یا سیگنالِ منتظر تصمیم برای شما وجود ندارد."
+                "فعلاً نه معامله‌ای داری که پایش بشه، نه سیگنالی منتظر تصمیمته."
                 if chat_id is not None
-                else "سیگنال فعال کوتاه‌مدت وجود ندارد."
+                else "فعلاً سیگنال کوتاه‌مدت فعالی نیست."
             )
 
         lines: list[str] = []
         if entered_rows:
-            lines.append("✅ معاملات در حال پایش شما\n")
+            lines.append("✅ معامله‌هایی که دارم برات پایش می‌کنم\n")
             for signal, contract, sub in entered_rows:
                 dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
                 lines.append(
                     f"{dir_fa} | {contract.symbol} [{signal.timeframe}]\n"
-                    f"💵 ورود واقعی شما: {fmt_num(sub.entry_price)} | وضعیت: {sub.monitor_status}\n"
-                    f"🛑 حد ضرر: {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
+                    f"💵 ورود ثبت‌شده‌ات: {fmt_num(sub.entry_price)} | وضعیت: {sub.monitor_status}\n"
+                    f"🛑 حد بگایی (SL): {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
                 )
         if awaiting_rows:
-            lines.append("⏳ منتظر تصمیم شما (حذف خودکار پس از مهلت)\n")
+            lines.append("⏳ منتظر تصمیم تو (بعد از مهلت خودکار پاک می‌شن)\n")
             for signal, contract, sub in awaiting_rows:
                 deadline = sub.decision_deadline
                 if deadline.tzinfo is None:
@@ -774,19 +775,19 @@ class TelegramCommandBot:
                 left = max(0, int((deadline - now).total_seconds() // 60) + 1)
                 dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
                 lines.append(
-                    f"{dir_fa} | {contract.symbol} [{signal.timeframe}] — {left} دقیقه باقی‌مانده\n"
-                    f"🎯 ورود: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
+                    f"{dir_fa} | {contract.symbol} [{signal.timeframe}] — {left} دقیقه مونده\n"
+                    f"🎯 محدوده ورودت: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
                 )
         if rows:
-            lines.append("⚡ سیگنال‌های کوتاه‌مدت فعال\n" if chat_id is None else "📌 سایر سیگنال‌های فعال\n")
+            lines.append("⚡ سیگنال‌های کوتاه‌مدت فعال\n" if chat_id is None else "📌 بقیه سیگنال‌های فعال\n")
             for signal, contract in rows:
                 dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
                 sig_time = signal.signal_time.astimezone(tehran_tz).strftime("%Y-%m-%d %H:%M")
                 lines.append(
                     f"{dir_fa} | {contract.symbol} [{signal.timeframe}]\n"
                     f"📊 امتیاز: {float(signal.score):.1f} | وضعیت: {signal.status}\n"
-                    f"🎯 ورود: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
-                    f"🛑 حد ضرر: {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
+                    f"🎯 محدوده ورودت: {fmt_num(signal.entry_low)} تا {fmt_num(signal.entry_high)}\n"
+                    f"🛑 حد بگایی (SL): {fmt_num(signal.stop_loss)} | ✅ تارگت ۱: {fmt_num(signal.tp1)}\n"
                     f"🕒 زمان (تهران): {sig_time}\n"
                 )
         return "\n".join(lines)
@@ -803,8 +804,8 @@ class TelegramCommandBot:
                 )
             ).all()
         if not rows:
-            return "سیگنال فعالِ استراتژی معتبر وجود ندارد."
-        lines = ["سیگنال‌های استراتژی معتبر"]
+            return "فعلاً سیگنال فعال استراتژی نیست."
+        lines = ["سیگنال‌های استراتژی"]
         for signal, contract in rows:
             lines.append(
                 f"{contract.symbol} [{signal.timeframe}] {signal.direction} "
@@ -815,7 +816,7 @@ class TelegramCommandBot:
     async def _short_toggle(self, value: str) -> str:
         enabled = _parse_on_off(value)
         if enabled is None:
-            return "نمونه: /short_toggle on یا /short_toggle off"
+            return "مثلاً بزن: /short_toggle on یا /short_toggle off"
         async with self.database.session() as session:
             row = await get_short_term_settings(session)
             assert row is not None
@@ -825,10 +826,10 @@ class TelegramCommandBot:
     async def _notify(self, args: str) -> str:
         parts = args.lower().split()
         if len(parts) != 2 or parts[0] not in {"market", "trade"}:
-            return "نمونه: /notify trade on"
+            return "مثلاً بزن: /notify trade on"
         enabled = _parse_on_off(parts[1])
         if enabled is None:
-            return "مقدار باید on یا off باشد."
+            return "باید on یا off رو بزنی."
         category = {"market": "MARKET_ANOMALIES", "trade": "TRADE_SIGNALS"}[parts[0]]
         async with self.database.session() as session:
             rows = await get_notification_settings(session, self.settings)
@@ -848,14 +849,14 @@ class TelegramCommandBot:
                     ttl_seconds=300,
                 )
                 if result.get("status") != "SUCCESS":
-                    text = "اسکن کوتاه‌مدت انجام نشد؛ اجرای دیگری در حال انجام است."
+                    text = "اسکن شروع نشد؛ یه اسکن دیگه هنوز داره اجرا می‌شه."
                 else:
                     details = result.get("result") or {}
                     if details.get("status") == "DISABLED":
-                        await self.send_message(chat_id, "اسکن کوتاه‌مدت انجام نشد؛ موتور کوتاه‌مدت خاموش است.")
+                        await self.send_message(chat_id, "اسکن انجام نشد؛ موتور کوتاه‌مدت خاموشه.")
                         return
                     text = (
-                        "اسکن کوتاه‌مدت تمام شد\n"
+                        "اسکن کوتاه‌مدت تموم شد\n"
                         f"قراردادها: {details.get('contracts_scanned', 0)}؛ "
                         f"سیگنال‌ها: {details.get('signals_created', 0)}"
                     )
@@ -880,7 +881,7 @@ class TelegramCommandBot:
                     if anomalies.get("status") == "SUCCESS"
                     else "انجام نشد"
                 )
-                text = f"پایش بازار\nنمای بازار: {overview_text}؛ ناهنجاری‌ها: {anomaly_text}"
+                text = f"پایش بازار\nاوضاع بازار: {overview_text}؛ ناهنجاری‌ها: {anomaly_text}"
             else:
                 short = await run_tracked_job(
                     self.database,
@@ -916,12 +917,12 @@ class TelegramCommandBot:
                 )
                 text = (
                     f"نتیجه اسکن\nسیگنال‌های کوتاه‌مدت: {short_text}؛ "
-                    f"نمای بازار: {market_text}؛ ناهنجاری‌ها: {anomaly_text}"
+                    f"اوضاع بازار: {market_text}؛ ناهنجاری‌ها: {anomaly_text}"
                 )
             await self.send_message(chat_id, text)
         except Exception as exc:
             self.log.error("telegram_scan_failed", target=target, error=type(exc).__name__)
-            await self.send_message(chat_id, f"اسکن {target} ناموفق بود: {type(exc).__name__}")
+            await self.send_message(chat_id, f"اسکن {target} به مشکل خورد: {type(exc).__name__}")
 
 
 def _parse_on_off(value: str) -> bool | None:

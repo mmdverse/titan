@@ -116,7 +116,7 @@ def signal_message(
     score_scale: float = 100.0,
 ) -> str:
     long = direction.upper() in {"LONG", "BUY"}
-    title = "🟢 موقعیت لانگ" if long else "🔴 موقعیت شورت"
+    title = "🟢 لانگ بگیر" if long else "🔴 شورت بگیر"
     if entry_low == entry_high:
         entry_text = price_with_tick(entry_low, tick_size)
     else:
@@ -126,29 +126,29 @@ def signal_message(
         "",
         f"ارز: <b>{symbol_fa(symbol)}</b>",
         f"تایم‌فریم: {timeframe_fa(timeframe)}",
-        f"محدوده ورود: <b>{entry_text}</b>",
+        f"محدوده ورودت: <b>{entry_text}</b>",
     ]
     ordinals = ("۱", "۲", "۳")
     lines.extend(
-        f"هدف سود {ordinals[index]} (TP{index + 1}): <b>{price_with_tick(target, tick_size)}</b>"
+        f"تارگت {ordinals[index]} (TP{index + 1}): <b>{price_with_tick(target, tick_size)}</b>"
         for index, target in enumerate(targets[:3])
         if target is not None
     )
     if stop is not None:
-        lines.append(f"حد ضرر (SL): <b>{price_with_tick(stop, tick_size)}</b>")
+        lines.append(f"حد بگایی (SL): <b>{price_with_tick(stop, tick_size)}</b>")
     if risk_reward is not None:
         try:
             rr = Decimal(str(risk_reward))
             if rr.is_finite() and rr > 0:
-                lines.append(f"نسبت سود به ضرر: <b>۱:{price(rr)}</b>")
+                lines.append(f"نسبت سود به ضرر (R:R): <b>۱:{price(rr)}</b>")
         except (InvalidOperation, ValueError):
             pass
     if score is not None:
-        lines.append(f"اعتبار سیگنال: <b>{score_out_of_ten(score, source_scale=score_scale)} از ۱۰</b>")
+        lines.append(f"امتیاز سیگنال: <b>{score_out_of_ten(score, source_scale=score_scale)} از ۱۰</b>")
     if issued_at is not None:
         lines.append(f"زمان صدور: {timestamp_fa(issued_at)}")
     if expires_at is not None:
-        lines.append(f"اعتبار زمانی سیگنال تا: {timestamp_fa(expires_at)}")
+        lines.append(f"مهلت ورود تا: {timestamp_fa(expires_at)}")
     return "\n".join(lines)
 
 
@@ -169,36 +169,36 @@ def signal_outcome(
     if normalized.startswith("TP") or normalized in {"TAKE_PROFIT", "WIN"}:
         target = next((digit for digit in "123" if f"TP{digit}" in normalized), "")
         ordinal = {"1": "اول", "2": "دوم", "3": "سوم"}.get(target)
-        title = f"✅ حد سود {ordinal} فعال شد" if ordinal else "✅ حد سود فعال شد"
+        title = f"✅ تارگت {ordinal} خورد" if ordinal else "✅ تارگت خورد"
         result = "موفق"
     elif normalized in {"STOP_LOSS", "STOPPED", "LOSS"}:
-        title, result = "❌ حد ضرر فعال شد", "ناموفق"
+        title, result = "❌ حد بگایی (SL) خورد", "ناموفق"
     elif normalized in {"EXPIRED"}:
-        title, result = "⌛ سیگنال منقضی شد", "بدون نتیجه"
+        title, result = "⌛ مهلت سیگنال تموم شد", "بدون نتیجه"
     elif normalized in {"INVALIDATED", "CANCELLED", "REJECTED"}:
-        title, result = "⚠️ سیگنال باطل شد", "بدون نتیجه"
+        title, result = "⚠️ سیگنال دیگه معتبر نیست", "بدون نتیجه"
     elif normalized == "ACTIVE":
-        title, result = "🔔 محدوده ورود فعال شد", "در حال پیگیری"
+        title, result = "🔔 قیمت به محدوده ورود رسید", "در حال پیگیری"
     else:
-        title, result = "🔔 به‌روزرسانی سیگنال", "در حال پیگیری"
+        title, result = "🔔 خبر تازه از سیگنال", "در حال پیگیری"
     suffix = f"\nتایم‌فریم: {timeframe_fa(timeframe)}" if timeframe else ""
-    price_label = "قیمت تحقق" if normalized.startswith("TP") else "قیمت خروج"
+    price_label = "قیمت برخورد" if normalized.startswith("TP") else "قیمت خروج"
     lines = [f"<b>{title}</b>", "", f"سیگنال: {direction_fa} <b>{symbol_fa(symbol)}</b>{suffix}"]
     if exit_price is not None:
         lines.append(f"{price_label}: <b>{price_with_tick(exit_price, tick_size)}</b>")
     if realized_pnl is not None:
         pnl_value = Decimal(str(realized_pnl))
-        pnl_label = "سود/زیان نهایی" if final else "سود/زیان تحقق‌یافته در این مرحله"
+        pnl_label = "سود/ضرر نهایی" if final else "سود/ضرر ثبت‌شده توی این مرحله"
         lines.append(f"{pnl_label}: <b>{price(pnl_value)} USDT</b>")
         if final:
             result = "سود" if pnl_value > 0 else "زیان" if pnl_value < 0 else "سربه‌سر"
     if uncertain_entry:
         if normalized.startswith("TP"):
-            lines[0] = "<b>🔔 قیمت به محدودهٔ هدف رسید</b>"
+            lines[0] = "<b>🔔 قیمت به محدوده تارگت رسید</b>"
         elif normalized in {"STOP_LOSS", "STOPPED", "LOSS"}:
-            lines[0] = "<b>🔔 قیمت به محدودهٔ حد ضرر رسید</b>"
+            lines[0] = "<b>🔔 قیمت به محدوده حد بگایی (SL) رسید</b>"
         lines.append("نتیجه معامله: <b>نامشخص</b>")
-        lines.append("⚠️ ترتیب یا زمان ورود از دادهٔ کندلی مشخص نیست؛ این پیام فقط برخورد قیمت را گزارش می‌کند.")
+        lines.append("⚠️ ترتیب یا زمان ورود از کندل معلوم نیست؛ این پیام فقط برخورد قیمت رو نشون می‌ده.")
     else:
         lines.append(f"نتیجه معامله: <b>{result}</b>")
     return "\n".join(lines)
@@ -209,32 +209,32 @@ def _reason_fa(reason: str) -> str:
 
     text = reason
     replacements = (
-        (r"Swing low confirmed by three right-hand closed candles", "کف نوسانی با تأیید سه کندل بسته‌شده"),
-        (r"Higher-low market structure", "ساختار کف بالاتر"),
+        (r"Swing low confirmed by three right-hand closed candles", "کف نوسانی با سه کندل بسته‌شده تأیید شد"),
+        (r"Higher-low market structure", "ساختار کف بالاتره"),
         (r"Latest confirmed structural low", "آخرین کف ساختاری تأییدشده"),
         (r"Previous confirmed swing low used as structure reference", "مقایسه با کف نوسانی قبلی"),
-        (r"Lowest low of the prior (\d+) closed candles", r"کمترین قیمت در \1 کندل بسته‌شدهٔ قبلی"),
-        (r"Horizontal range boundary with (\d+) lower-zone tests", r"مرز افقی محدوده با \1 آزمون حمایتی"),
+        (r"Lowest low of the prior (\d+) closed candles", r"کمترین قیمت توی \1 کندل بسته‌شده قبلی"),
+        (r"Horizontal range boundary with (\d+) lower-zone tests", r"مرز محدوده با \1 بار تست حمایت"),
         (r"Range width ([0-9.]+)%", r"عرض محدوده \1٪"),
         (
             r"New 20-bar low with a close in the upper half of the candle",
-            "ثبت کف ۲۰ کندلی و بسته‌شدن در نیمهٔ بالایی کندل",
+            "کف ۲۰ کندلی ثبت شد و کندل توی نیمه بالایی بسته شد",
         ),
-        (r"Liquidity sweep below the prior 20-bar low", "جمع‌آوری نقدینگی زیر کف ۲۰ کندلی قبلی"),
-        (r"Bullish rejection close with rising RSI", "کندل برگشتی صعودی همراه با افزایش شاخص قدرت نسبی"),
-        (r"Price touched the zone; close location ([0-9.]+)", r"قیمت محدوده را لمس کرد؛ محل بسته‌شدن کندل \1"),
+        (r"Liquidity sweep below the prior 20-bar low", "جمع‌آوری نقدینگی زیر کف ۲۰ کندل قبلی"),
+        (r"Bullish rejection close with rising RSI", "کندل برگشتی صعودی با RSI رو به بالا"),
+        (r"Price touched the zone; close location ([0-9.]+)", r"قیمت به محدوده خورد؛ جای بسته‌شدن کندل \1"),
         (
             r"RSI rising: (True|False); rejection candle: (True|False)",
-            r"شاخص قدرت نسبی رو به افزایش: \1؛ کندل برگشتی: \2",
+            r"RSI رو به بالا: \1؛ کندل برگشتی: \2",
         ),
-        (r"Close is ([0-9.]+)% above the floor zone", r"بسته‌شدن قیمت \1٪ بالاتر از محدوده کف"),
-        (r"Closed below the floor and its volatility buffer", "قیمت زیر سطح کف و حاشیهٔ نوسان بسته شد"),
+        (r"Close is ([0-9.]+)% above the floor zone", r"قیمت \1٪ بالاتر از محدوده کف بسته شد"),
+        (r"Closed below the floor and its volatility buffer", "قیمت زیر کف و حاشیه نوسان بسته شد"),
         (r"Floor break is not a buy signal", "شکست کف سیگنال خرید نیست"),
     )
     for pattern, replacement in replacements:
         text = re.sub(pattern, replacement, text)
     if text == reason:
-        return "تأیید بر اساس رفتار قیمت و دادهٔ کندل‌های بسته‌شده"
+        return "تأیید با رفتار قیمت و کندل‌های بسته‌شده"
     return text.replace("True", "بله").replace("False", "خیر")
 
 
@@ -253,11 +253,11 @@ def floor_message(
     confirming_timeframes: list[str] | None = None,
 ) -> str:
     stages = {
-        "APPROACHING": ("🔻 هشدار نزدیک‌شدن به کف قیمت", "نزدیک‌شدن به سطح"),
-        "TOUCHED": ("🟠 سطح کف لمس شد", "سطح لمس شده؛ برگشت تأیید نشده است"),
-        "PROBABLE_FLOOR": ("🟡 احتمال تشکیل کف قیمت", "هنوز برگشت قیمت تأیید نشده است"),
-        "CONFIRMED_REVERSAL": ("🟢 برگشت از کف تأیید شد", "برگشت بر اساس کندل بسته‌شده تأیید شده است"),
-        "BROKEN": ("⚠️ سطح کف شکسته شد", "این سطح دیگر حمایت محسوب نمی‌شود"),
+        "APPROACHING": ("🔻 قیمت داره به کف نزدیک می‌شه", "قیمت به سطح نزدیکه"),
+        "TOUCHED": ("🟠 سطح کف لمس شد", "قیمت به سطح خورده؛ برگشت هنوز تأیید نشده"),
+        "PROBABLE_FLOOR": ("🟡 شاید قیمت داره کف می‌سازه", "برگشت قیمت هنوز تأیید نشده"),
+        "CONFIRMED_REVERSAL": ("🟢 برگشت از کف تأیید شد", "برگشت با کندل بسته‌شده تأیید شده"),
+        "BROKEN": ("⚠️ کف شکست", "این سطح دیگه حمایت نیست"),
     }
     title, status = stages.get(stage, ("🔻 هشدار سطح قیمت", "در حال بررسی"))
     floor_zone = price(floor_low) if floor_low == floor_high else f"{price(floor_low)} تا {price(floor_high)}"
@@ -283,7 +283,7 @@ def floor_message(
         f"نوع کف: {type_fa}",
     ]
     if stage in {"PROBABLE_FLOOR", "CONFIRMED_REVERSAL"} and reasons:
-        lines.extend(["", "دلایل شناسایی:"])
+        lines.extend(["", "چرا این سطح رو دیدم:"])
         lines.extend(f"• {escape(_reason_fa(str(reason)))}" for reason in reasons[:3])
     lines.extend(["", f"وضعیت: {status}"])
     return "\n".join(lines)
@@ -291,7 +291,7 @@ def floor_message(
 
 def technical_name_fa(value: str) -> str:
     names = {
-        "STALE_MARKET_DATA": "دادهٔ بازار کهنه است",
+        "STALE_MARKET_DATA": "داده بازار قدیمیه",
         "ABNORMAL_24H_MOVE": "تغییر غیرعادی قیمت در ۲۴ ساعت",
         "ABNORMAL_SPREAD": "اختلاف غیرعادی قیمت خرید و فروش",
         "ABNORMAL_FUNDING": "نرخ تأمین مالی غیرعادی",
@@ -299,7 +299,7 @@ def technical_name_fa(value: str) -> str:
         "ABNORMAL_PRICE_MOVE": "حرکت غیرعادی قیمت",
         "ABNORMAL_VOLUME": "حجم معاملات غیرعادی",
         "MARKET_HIGH_VOLATILITY": "نوسان بالای بازار",
-        "MARKET_DATA_STALE": "داده‌های بازار به‌روز نیستند",
+        "MARKET_DATA_STALE": "داده‌های بازار به‌روز نیستن",
         "INFO": "اطلاعات",
         "WARNING": "هشدار",
         "CRITICAL": "بحرانی",
@@ -335,7 +335,9 @@ def atl_message(
         floor_label = "پایین‌ترین قیمت در داده‌های موجود"
     if event_type == "ATL_NEAR":
         title = (
-            "🔻 هشدار نزدیک‌شدن به کف تاریخی" if history_complete else "🔻 نزدیک‌شدن به پایین‌ترین قیمت موجود"
+            "🔻 قیمت داره به کف تاریخی نزدیک می‌شه"
+            if history_complete
+            else "🔻 قیمت به پایین‌ترین سطح داده‌های موجود نزدیک می‌شه"
         )
         distance = None
         try:
@@ -357,11 +359,15 @@ def atl_message(
             [
                 f"تاریخچه: {history_label}",
                 f"تایم‌فریم تشخیص: {timeframe_fa(timeframe)}",
-                "وضعیت: نزدیک‌شدن به ATL؛ این هشدار سیگنال خرید نیست.",
+                "حواست باشه: قیمت به ATL نزدیکه؛ این هشدار سیگنال خرید نیست.",
             ]
         )
     elif event_type == "ATL_POTENTIAL_BREAK":
-        title = "🟡 احتمال شکست کف تاریخی" if history_complete else "🟡 نفوذ زیر پایین‌ترین قیمت موجود"
+        title = (
+            "🟡 شاید کف تاریخی شکسته باشه"
+            if history_complete
+            else "🟡 قیمت زیر پایین‌ترین سطح داده‌های موجود رفته"
+        )
         lines = [
             f"<b>{title}</b>",
             "",
@@ -375,7 +381,7 @@ def atl_message(
             [
                 f"تاریخچه: {history_label}",
                 f"تایم‌فریم تشخیص: {timeframe_fa(timeframe)}",
-                "وضعیت: قیمت به زیر سطح نفوذ کرده، اما شکست با کندل بسته‌شده تأیید نشده است.",
+                "قیمت زیر سطح رفته، ولی شکست هنوز با کندل بسته‌شده تأیید نشده.",
             ]
         )
     else:
@@ -387,9 +393,9 @@ def atl_message(
         except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
             pass
         title = (
-            "🚨 ثبت کف تاریخی جدید (ATL)"
+            "🚨 کف تاریخی جدید (ATL) ثبت شد"
             if history_complete
-            else "🚨 ثبت پایین‌ترین قیمت جدید در داده‌های موجود"
+            else "🚨 پایین‌ترین قیمت جدید توی داده‌های موجود ثبت شد"
         )
         lines = [
             f"<b>{title}</b>",
@@ -405,7 +411,7 @@ def atl_message(
             [
                 f"تاریخچه: {history_label}",
                 f"تایم‌فریم تشخیص: {timeframe_fa(timeframe)}",
-                "وضعیت: کف جدید ثبت شد؛ به‌تنهایی به‌معنای برگشت صعودی نیست.",
+                "کف جدید ثبت شد؛ این به‌تنهایی نشونه برگشت صعودی نیست.",
             ]
         )
     return "\n".join(lines)

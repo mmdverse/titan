@@ -30,7 +30,7 @@ async def test_manual_short_scan_reports_skipped_instead_of_fake_zero(database, 
     )
     await worker._scan_and_report(1, "short")
     text = worker.send_message.await_args.args[1]
-    assert "انجام نشد" in text
+    assert "اسکن شروع نشد" in text
     await worker._client.aclose()
 
 

@@ -457,7 +457,7 @@ async def test_per_chat_skip_enter_and_single_symbol_monitor_with_edit_and_reply
         now=now + timedelta(minutes=1),
     )
     assert r_enter["outcome"] == "ENTERED" and r_enter["delete"] is False
-    assert "100.25" in str(r_enter["edit_text"]) and "شما وارد این معامله شدید" in str(r_enter["edit_text"])
+    assert "100.25" in str(r_enter["edit_text"]) and "ورودت ثبت شد" in str(r_enter["edit_text"])
 
     # Double-click is idempotent and does not re-hit exchange HTTP.
     calls_before = client.klines_calls
@@ -902,3 +902,14 @@ async def test_timeout_retry_persists_in_disposable_postgres(monkeypatch):
             assert sub is not None and sub.context["timeout_delete_pending"] is False
     finally:
         await db.dispose()
+
+
+def test_friendly_keyboard_keeps_callback_identifiers_and_deadline():
+    from titan.modules.short_term.interactive import offer_text
+
+    signal_id = str(uuid4())
+    buttons = signal_keyboard(signal_id)["inline_keyboard"][0]
+    assert [item["callback_data"] for item in buttons] == [f"st:in:{signal_id}", f"st:skip:{signal_id}"]
+    assert [item["text"] for item in buttons] == ["✅ وارد میشم", "❌ وارد نمیشم"]
+    text = offer_text("پایه", datetime(2026, 12, 6, 15, tzinfo=UTC))
+    assert "این پیام کلاً پاک می‌شه" in text and "به‌وقت تهران" in text

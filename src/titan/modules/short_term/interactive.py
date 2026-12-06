@@ -111,35 +111,37 @@ def evaluate_live_entry_price(
     stop_loss = float(stop_loss)
     tp1 = float(tp1)
     if live_price <= 0:
-        return LiveGuardResult("DEFER", reason_code="NO_PRICE", reason_fa="قیمت معتبر دریافت نشد.")
+        return LiveGuardResult(
+            "DEFER", reason_code="NO_PRICE", reason_fa="قیمت معتبر نرسید؛ دوباره امتحان کن."
+        )
     long = direction == "LONG"
     if long and live_price <= stop_loss:
         return LiveGuardResult(
             "TOO_LATE",
             live_price,
             reason_code="SL_REACHED",
-            reason_fa="قیمت به حد ضرر رسیده یا عبور کرده است.",
+            reason_fa="قیمت به حد بگایی (SL) رسیده یا ازش رد شده.",
         )
     if not long and live_price >= stop_loss:
         return LiveGuardResult(
             "TOO_LATE",
             live_price,
             reason_code="SL_REACHED",
-            reason_fa="قیمت به حد ضرر رسیده یا عبور کرده است.",
+            reason_fa="قیمت به حد بگایی (SL) رسیده یا ازش رد شده.",
         )
     if long and live_price >= tp1:
         return LiveGuardResult(
             "TOO_LATE",
             live_price,
             reason_code="TP1_REACHED",
-            reason_fa="قیمت از تارگت اول (TP1) عبور کرده است.",
+            reason_fa="قیمت از تارگت اول (TP1) رد شده.",
         )
     if not long and live_price <= tp1:
         return LiveGuardResult(
             "TOO_LATE",
             live_price,
             reason_code="TP1_REACHED",
-            reason_fa="قیمت از تارگت اول (TP1) عبور کرده است.",
+            reason_fa="قیمت از تارگت اول (TP1) رد شده.",
         )
     tol_dec = Decimal(tolerance_bps) / Decimal(10_000)
     price_dec = Decimal(str(live_price))
@@ -151,8 +153,8 @@ def evaluate_live_entry_price(
             live_price,
             reason_code="ABOVE_ZONE",
             reason_fa=(
-                f"قیمت فعلی ({live_price:g}) بیش از {tolerance_bps / 100:.2f}٪ بالای ناحیهٔ ورود "
-                f"({entry_low:g} – {entry_high:g}) است."
+                f"قیمت فعلی ({live_price:g}) بیشتر از {tolerance_bps / 100:.2f}٪ بالای محدوده ورود "
+                f"({entry_low:g} – {entry_high:g}) قرار گرفته."
             ),
         )
     if price_dec < lower_dec:
@@ -161,8 +163,8 @@ def evaluate_live_entry_price(
             live_price,
             reason_code="BELOW_ZONE",
             reason_fa=(
-                f"قیمت فعلی ({live_price:g}) بیش از {tolerance_bps / 100:.2f}٪ پایین‌تر از ناحیهٔ ورود "
-                f"({entry_low:g} – {entry_high:g}) رفته و ساختار ورود معتبر نیست."
+                f"قیمت فعلی ({live_price:g}) بیشتر از {tolerance_bps / 100:.2f}٪ پایین‌تر از محدوده ورود "
+                f"({entry_low:g} – {entry_high:g}) رفته؛ دیگه شرایط ورود معتبر نیست."
             ),
         )
     risk = abs(live_price - stop_loss)
@@ -174,7 +176,7 @@ def evaluate_live_entry_price(
             live_price,
             effective_rr,
             reason_code="RR_DEGRADED",
-            reason_fa=f"نسبت سود به ضرر مؤثر تا TP1 در قیمت فعلی به ۱:{effective_rr:.2f} کاهش یافته است.",
+            reason_fa=f"نسبت سود به ضرر مؤثر تا TP1 با قیمت فعلی به ۱:{effective_rr:.2f} رسیده.",
         )
     return LiveGuardResult("VALID", live_price, effective_rr)
 
@@ -285,9 +287,9 @@ def _r_multiple(direction: str, entry: float, stop: float, mark: float) -> float
 def offer_text(base_text: str, deadline: datetime) -> str:
     return (
         f"{base_text}\n\n"
-        f"⏳ <b>مهلت تعیین تکلیف: تا {timestamp_fa(deadline)}</b>\n"
-        "با «✅ وارد میشم» قیمت لحظه‌ای بررسی و فقط برای شما پایش می‌شود.\n"
-        "با «❌ وارد نمیشم» یا پایان مهلت، این پیام به‌طور کامل حذف می‌شود."
+        f"⏳ <b>تا این موقع تصمیم بگیر: {timestamp_fa(deadline)}</b>\n"
+        "«✅ وارد میشم» رو بزنی، قیمت لحظه‌ای چک می‌شه و فقط برای خودت پایش می‌شه.\n"
+        "«❌ وارد نمیشم» رو بزنی یا مهلت تموم شه، این پیام کلاً پاک می‌شه."
     )
 
 
@@ -311,25 +313,25 @@ def tracked_text(
         if t is not None
     )
     if sub.monitor_status == "STOPPED":
-        state = "🛑 <b>بسته شد — حد ضرر (SL)</b>"
+        state = "🛑 <b>بسته شد — حد بگایی (SL) خورد</b>"
     elif sub.monitor_status == "TP3_HIT":
-        state = "🏁 <b>بسته شد — هر ۳ تارگت محقق شد</b>"
+        state = "🏁 <b>تموم شد — هر ۳ تارگت خورد</b>"
     elif sub.monitor_status == "TIME_STOP":
-        state = "⏱ <b>پایان پایش — مهلت ۲۴ ساعته تمام شد</b>"
+        state = "⏱ <b>پایش تموم شد — مهلت ۲۴ ساعته گذشت</b>"
     else:
-        state = f"📡 <b>در حال پایش ({dir_fa})</b>"
+        state = f"📡 <b>دارم پایش می‌کنم ({dir_fa})</b>"
     r_now = _r_multiple(signal.direction, entry, stop, mark)
     sign = "+" if move >= 0 else ""
     r_sign = "+" if r_now >= 0 else ""
     return (
         f"{base_text}\n\n"
         "────────────────\n"
-        "✅ <b>شما وارد این معامله شدید</b>\n"
-        f"💵 قیمت ورود واقعی شما: <b>{price_with_tick(entry, tick_size)}</b>\n"
+        "✅ <b>ورودت ثبت شد</b>\n"
+        f"💵 قیمت ورود ثبت‌شده‌ات: <b>{price_with_tick(entry, tick_size)}</b>\n"
         f"⚖️ R:R مؤثر تا TP1: <b>۱:{rr:.2f}</b>\n"
         f"🎯 {tp_line}\n"
         f"{state}\n"
-        f"📈 بازده از ورود شما: <b>{sign}{move:.2f}٪</b> ({r_sign}{r_now:.2f}R)"
+        f"📈 بازده از ورودت: <b>{sign}{move:.2f}٪</b> ({r_sign}{r_now:.2f}R)"
     )
 
 
@@ -349,19 +351,19 @@ def outcome_reply_text(
     r_sign = "+" if r_mult >= 0 else ""
     dir_fa = "🟢 لانگ" if signal.direction == "LONG" else "🔴 شورت"
     header = {
-        "TP1_HIT": "✅ <b>تارگت ۱ (TP1) زده شد</b>",
-        "TP2_HIT": "✅✅ <b>تارگت ۲ (TP2) زده شد</b>",
-        "TP3_HIT": "🏁 <b>تارگت ۳ (TP3) زده شد — پایان کامل</b>",
-        "STOPPED": "🛑 <b>حد ضرر (SL) فعال شد</b>",
-        "TIME_STOP": "⏱ <b>پایان مهلت ۲۴ ساعته پایش</b>",
-    }.get(event_type, "🔔 <b>به‌روزرسانی معامله</b>")
+        "TP1_HIT": "✅ <b>تارگت ۱ (TP1) خورد</b>",
+        "TP2_HIT": "✅✅ <b>تارگت ۲ (TP2) خورد</b>",
+        "TP3_HIT": "🏁 <b>تارگت ۳ (TP3) خورد — تموم شد</b>",
+        "STOPPED": "🛑 <b>حد بگایی (SL) خورد</b>",
+        "TIME_STOP": "⏱ <b>مهلت ۲۴ ساعته پایش تموم شد</b>",
+    }.get(event_type, "🔔 <b>خبر تازه از معامله</b>")
     price_label = "قیمت هدف" if event_type.startswith("TP") else "قیمت مرجع"
     return (
         f"{header}\n"
         f"{dir_fa} <b>{symbol_fa(contract.symbol)}</b> [{timeframe_fa(signal.timeframe)}]\n"
         f"{price_label}: <b>{price_with_tick(mark, contract.tick_size)}</b>\n"
-        f"ورود شما: {price_with_tick(entry, contract.tick_size)}\n"
-        f"نتیجه از ورود شما: <b>{sign}{move:.2f}٪</b> ({r_sign}{r_mult:.2f}R)"
+        f"ورودت: {price_with_tick(entry, contract.tick_size)}\n"
+        f"نتیجه از ورودت: <b>{sign}{move:.2f}٪</b> ({r_sign}{r_mult:.2f}R)"
     )
 
 
@@ -630,7 +632,7 @@ async def _live_entry_guard(
     async with database.session() as session:
         contract_id_row = await session.scalar(select(Contract.id).where(Contract.symbol == symbol))
         if contract_id_row is None:
-            return LiveGuardResult("DEFER", reason_fa="قرارداد یافت نشد؛ دوباره تلاش کنید.")
+            return LiveGuardResult("DEFER", reason_fa="قرارداد پیدا نشد؛ دوباره امتحان کن.")
         rows = (
             await session.execute(
                 select(MarketCandle.open_time, MarketCandle.high, MarketCandle.low)
@@ -649,19 +651,19 @@ async def _live_entry_guard(
     cursor = start
     for open_t, high, low in rows:
         if aware(open_t) != cursor:
-            return LiveGuardResult("DEFER", reason_fa="دادهٔ کندل میانی کامل نیست؛ کمی بعد تلاش کنید.")
+            return LiveGuardResult("DEFER", reason_fa="داده کندل‌های بین راه کامل نیست؛ یه کم بعد دوباره بزن.")
         hit = _bar_touched_sl_or_tp1(direction, float(high), float(low), stop_loss, tp1)
         if hit == "SL_REACHED":
             return LiveGuardResult(
-                "TOO_LATE", reason_code=hit, reason_fa="پس از صدور سیگنال، قیمت به حد ضرر رسیده است."
+                "TOO_LATE", reason_code=hit, reason_fa="بعد از سیگنال، قیمت به حد بگایی (SL) رسیده."
             )
         if hit == "TP1_REACHED":
             return LiveGuardResult(
-                "TOO_LATE", reason_code=hit, reason_fa="پس از صدور سیگنال، قیمت قبلاً TP1 را زده است."
+                "TOO_LATE", reason_code=hit, reason_fa="بعد از سیگنال، قیمت قبلاً TP1 رو زده."
             )
         cursor += timedelta(minutes=1)
     if cursor != live_start:
-        return LiveGuardResult("DEFER", reason_fa="کندل‌های اخیر هنوز کامل نشده‌اند؛ چند ثانیه دیگر تلاش کنید.")
+        return LiveGuardResult("DEFER", reason_fa="کندل‌های اخیر هنوز کامل نیستن؛ چند ثانیه دیگه بزن.")
 
     try:
         live_bars, tickers = await asyncio.wait_for(
@@ -679,21 +681,21 @@ async def _live_entry_guard(
             timeout=8.0,
         )
     except Exception:
-        return LiveGuardResult("DEFER", reason_fa="پاسخ توبیت دریافت نشد؛ لطفاً دوباره بزنید.")
+        return LiveGuardResult("DEFER", reason_fa="توبیت جواب نداد؛ دوباره بزن.")
 
     by_open = {aware(bar.open_time): bar for bar in live_bars}
     while cursor <= end:
         bar = by_open.get(cursor)
         if bar is None:
-            return LiveGuardResult("DEFER", reason_fa="کندل لحظه‌ای ناقص است؛ دوباره تلاش کنید.")
+            return LiveGuardResult("DEFER", reason_fa="کندل لحظه‌ای ناقصه؛ دوباره بزن.")
         hit = _bar_touched_sl_or_tp1(direction, float(bar.high), float(bar.low), stop_loss, tp1)
         if hit == "SL_REACHED":
             return LiveGuardResult(
-                "TOO_LATE", reason_code=hit, reason_fa="قیمت در کندل جاری/اخیر به حد ضرر رسیده است."
+                "TOO_LATE", reason_code=hit, reason_fa="قیمت توی کندل جاری/اخیر به حد بگایی (SL) رسیده."
             )
         if hit == "TP1_REACHED":
             return LiveGuardResult(
-                "TOO_LATE", reason_code=hit, reason_fa="قیمت در کندل جاری/اخیر قبلاً TP1 را لمس کرده است."
+                "TOO_LATE", reason_code=hit, reason_fa="قیمت توی کندل جاری/اخیر قبلاً به TP1 خورده."
             )
         cursor += timedelta(minutes=1)
 
@@ -703,16 +705,16 @@ async def _live_entry_guard(
         try:
             age_ms = abs(int(now.timestamp() * 1000) - int(float(raw_ts)))
             if age_ms > 90_000:
-                return LiveGuardResult("DEFER", reason_fa="تیکر قیمت توبیت قدیمی است؛ دوباره تلاش کنید.")
+                return LiveGuardResult("DEFER", reason_fa="تیکر توبیت قدیمیه؛ دوباره بزن.")
         except (TypeError, ValueError):
             pass
     raw_price = ticker.get("lastPrice") or ticker.get("last_price") or ticker.get("last") or ticker.get("c")
     if raw_price is None:
-        return LiveGuardResult("DEFER", reason_fa="قیمت لحظه‌ای در پاسخ توبیت موجود نیست؛ دوباره تلاش کنید.")
+        return LiveGuardResult("DEFER", reason_fa="قیمت لحظه‌ای توی جواب توبیت نیست؛ دوباره بزن.")
     try:
         live_price = float(raw_price)
     except (TypeError, ValueError):
-        return LiveGuardResult("DEFER", reason_fa="قیمت لحظه‌ای معتبر دریافت نشد؛ دوباره تلاش کنید.")
+        return LiveGuardResult("DEFER", reason_fa="قیمت لحظه‌ای معتبر نرسید؛ دوباره بزن.")
     return evaluate_live_entry_price(
         direction=direction,
         entry_low=entry_low,
@@ -740,21 +742,21 @@ def _already_decided_result(
         if sub.monitor_status in TERMINAL_MONITOR_STATUSES:
             return {
                 "outcome": "ALREADY_CLOSED",
-                "toast": "معاملهٔ شما در این سیگنال بسته شده است.",
+                "toast": "این معامله‌ات بسته شده.",
                 "edit_text": text,
                 "delete": False,
             }
         return {
             "outcome": "ALREADY_ENTERED",
-            "toast": "این معامله قبلاً برای شما ثبت شده و در حال پایش است.",
+            "toast": "این معامله رو قبلاً ثبت کردی و دارم پایشش می‌کنم.",
             "edit_text": text,
             "delete": False,
         }
     if sub.decision == "SKIPPED":
-        return {"outcome": "SKIPPED", "toast": "این سیگنال قبلاً برای شما رد شده است.", "delete": True}
+        return {"outcome": "SKIPPED", "toast": "این سیگنال رو قبلاً رد کردی.", "delete": True}
     return {
         "outcome": "ALREADY_CLOSED",
-        "toast": "مهلت این سیگنال تمام شده یا ورود آن دیگر معتبر نیست.",
+        "toast": "مهلت سیگنال تموم شده یا دیگه ورودش معتبر نیست.",
         "delete": True,
     }
 
@@ -776,7 +778,7 @@ async def resolve_user_decision(
         sub = await session.get(ShortTermSignalSubscription, (signal_id, chat_key))
         signal = await session.get(ShortTermSignal, signal_id)
         if sub is None or signal is None:
-            return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگر در دسترس نیست."}
+            return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگه در دسترس نیست."}
         if sub.decision != "AWAITING":
             contract = await session.get(Contract, signal.contract_id)
             base = (
@@ -794,7 +796,7 @@ async def resolve_user_decision(
                 .execution_options(populate_existing=True)
             )
             if sub is None:
-                return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگر در دسترس نیست."}
+                return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگه در دسترس نیست."}
             if sub.decision != "AWAITING":
                 contract = await session.get(Contract, signal.contract_id)
                 base = _short_term_text(signal, contract.symbol, contract.tick_size) if contract else ""
@@ -806,12 +808,12 @@ async def resolve_user_decision(
             await _close_signal_if_unattended(session, signal_id, now)
             return {
                 "outcome": "EXPIRED_TIMEOUT",
-                "toast": "⏰ مهلت ۱۵ دقیقه‌ای تعیین تکلیف به پایان رسید.",
+                "toast": "⏰ مهلت ۱۵ دقیقه‌ای تصمیم‌گیری تموم شد.",
                 "delete": True,
             }
         contract = await session.get(Contract, signal.contract_id)
         if contract is None:
-            return {"outcome": "NOT_FOUND", "toast": "قرارداد یافت نشد."}
+            return {"outcome": "NOT_FOUND", "toast": "قرارداد پیدا نشد."}
         base_text = _short_term_text(signal, contract.symbol, contract.tick_size)
         if action == "skip":
             locked_sub = await session.scalar(
@@ -823,14 +825,14 @@ async def resolve_user_decision(
                 .with_for_update()
             )
             if locked_sub is None:
-                return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگر در دسترس نیست."}
+                return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگه در دسترس نیست."}
             if locked_sub.decision != "AWAITING":
                 return _already_decided_result(signal, contract, locked_sub, base_text)
             locked_sub.decision = "SKIPPED"
             locked_sub.decision_at = now
             locked_sub.updated_at = now
             await _close_signal_if_unattended(session, signal_id, now)
-            return {"outcome": "SKIPPED", "toast": "سیگنال برای شما حذف شد.", "delete": True}
+            return {"outcome": "SKIPPED", "toast": "سیگنال برای تو پاک شد.", "delete": True}
         snap_symbol: str = contract.symbol
         snap_direction: str = signal.direction
         snap_data_ts: datetime = aware(signal.data_timestamp)
@@ -856,7 +858,7 @@ async def resolve_user_decision(
     if guard.verdict == "DEFER":
         return {
             "outcome": "DEFER",
-            "toast": guard.reason_fa or "دادهٔ قیمت موقتاً در دسترس نیست؛ دوباره تلاش کنید.",
+            "toast": guard.reason_fa or "داده قیمت فعلاً در دسترس نیست؛ دوباره بزن.",
             "delete": False,
         }
 
@@ -864,7 +866,7 @@ async def resolve_user_decision(
         signal = await session.get(ShortTermSignal, signal_id)
         contract = await session.get(Contract, signal.contract_id) if signal is not None else None
         if signal is None or contract is None:
-            return {"outcome": "NOT_FOUND", "toast": "سیگنال یافت نشد."}
+            return {"outcome": "NOT_FOUND", "toast": "سیگنال پیدا نشد."}
         if guard.verdict == "TOO_LATE":
             locked_sub = await session.scalar(
                 select(ShortTermSignalSubscription)
@@ -885,7 +887,7 @@ async def resolve_user_decision(
                 await _close_signal_if_unattended(session, signal_id, now)
             return {
                 "outcome": "TOO_LATE",
-                "toast": f"⏰ ورود معتبر نیست:\n{guard.reason_fa}",
+                "toast": f"⏰ این ورود دیگه معتبر نیست:\n{guard.reason_fa}",
                 "show_alert": True,
                 "delete": True,
             }
@@ -899,7 +901,7 @@ async def resolve_user_decision(
             .with_for_update()
         )
         if sub is None:
-            return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگر در دسترس نیست."}
+            return {"outcome": "NOT_FOUND", "toast": "این سیگنال دیگه در دسترس نیست."}
         if sub.decision != "AWAITING":
             base = _short_term_text(signal, contract.symbol, contract.tick_size)
             return _already_decided_result(signal, contract, sub, base)
@@ -919,7 +921,7 @@ async def resolve_user_decision(
         text = tracked_text(base_text, signal, sub, tick_size=contract.tick_size)
     return {
         "outcome": "ENTERED",
-        "toast": f"✅ ورود شما روی {price_with_tick(entry_dec, contract.tick_size)} ثبت شد؛ پایش شروع شد.",
+        "toast": f"✅ ورودت روی {price_with_tick(entry_dec, contract.tick_size)} ثبت شد؛ پایش شروع شد.",
         "edit_text": text,
         "delete": False,
     }
