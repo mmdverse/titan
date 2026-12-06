@@ -26,6 +26,14 @@ async def test_queue_closure_and_rolling_slots_survive_competing_postgres_worker
     tag = uuid4().hex[:12]
     ids = []
     try:
+        # The disposable database may be reused after an earlier run closed this window.
+        from sqlalchemy import delete
+
+        from titan.db.models import ShortTermSelectionWindow
+
+        async with db.session() as session:
+            await session.execute(delete(ShortTermSelectionCandidate))
+            await session.execute(delete(ShortTermSelectionWindow))
         async with db.session() as session:
             exchange = Exchange(code=f"sel{tag}", name="test", rest_url="https://example.com")
             session.add(exchange)

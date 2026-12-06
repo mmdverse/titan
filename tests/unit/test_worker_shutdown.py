@@ -56,8 +56,10 @@ async def test_shutdown_releases_postgres_lease_if_configured():
 
     task = asyncio.create_task(worker._run(name, job, 1800))
     try:
-        await asyncio.wait_for(started.wait(), timeout=3)
-        await asyncio.wait_for(worker._cancel_running_jobs(), timeout=3)
+        # A disposable PostgreSQL can run over a resource-limited SSH tunnel.
+        # These bounds allow connection setup without weakening the lease assertion.
+        await asyncio.wait_for(started.wait(), timeout=20)
+        await asyncio.wait_for(worker._cancel_running_jobs(), timeout=20)
         assert task.done()
         async with worker.database.session() as session:
             assert await session.scalar(select(JobLock).where(JobLock.job_name == name)) is None
