@@ -1,6 +1,6 @@
 # Deployment
 
-This is a procedure, not authorization. Push and production deployment require separate explicit owner approvals. Do not enable notifications, expose API, change production configuration or restart services without authorization.
+This is a procedure, not a grant of authority. Follow the owner’s current authorization; never activate experimental notifications or live trading, or expose the API incidentally.
 
 ## Reference topology
 
@@ -11,7 +11,7 @@ Image uses Python 3.12 and a non-root user. Dependencies use version ranges, not
 ## Controlled change
 
 1. Confirm authorization, target host identity using a separately verified SSH host key, actual deployed code/image, configuration and migration state; never disable host-key validation.
-2. Capture a current, verified backup and identify an isolated restore target. Record active state and a rollback plan, including schema compatibility and potential data loss; do not assume a code-only rollback handles migrations.
+2. Record the current image, source, configuration and rollback plan. An ordinary reversible code change does not require a fresh full DB backup. For destructive migrations, deletion/conversion or changes that cannot be reversed via Git, inspect available disk and suitable backups, then create one needed backup and check integrity/catalog. A catalog check is not proof of a full restore; do not assume code rollback handles schema changes.
 3. Test changes and migrations on an isolated representative environment. Build an identifiable image and preserve the previous rollback image.
 4. Apply the approved migration and deployment using a planned maintenance window. Do not expose API or alter notification categories as an incidental action.
 5. Check worker health, job results, ingestion freshness, ATL coverage, delivery/outbox, database, resource pressure and logs. A container marked healthy alone is insufficient. Report findings and any rollback explicitly.

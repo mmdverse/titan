@@ -1,6 +1,6 @@
 # Architecture
 
-Code baseline `192dbd9`, reviewed 2026-12-06. Runtime production configuration and health are not established by this document.
+Code baseline `67d3dd1`, reviewed 2026-12-06. See [dated production status](CURRENT_STATUS_FA.md); do not infer live health from a document.
 
 ```text
 Toobit public REST → universe + shared collector → PostgreSQL
@@ -15,3 +15,7 @@ Toobit public REST → universe + shared collector → PostgreSQL
 `TitanWorker` schedules jobs with APScheduler, job tracking and cross-process locks. PostgreSQL uses a dedicated session advisory lock for job leases; same-job overlap is guarded, but there is no global CPU isolation for different jobs. The Telegram polling bot runs in a dedicated thread/event loop with a separate database pool. Redis supplies a shared rate limiter when configured; see client fallback behavior before relying on it during outages. WebSocket support exists, but live all-market trade streaming, end-to-end replay, bounded backpressure and separate live/analytics/notifier roles are not established as deployed capabilities.
 
 PostgreSQL is required in production; SQLite is for local development/tests. Compose defines worker, PostgreSQL and Redis; API is optional profile `web`. Historical data is subject to the implemented retention policy, not indefinite retention; see [data model](data-model.md). No order router or live execution is implemented.
+
+## Signal selection and research boundary
+
+Short-term BEST selects up to three combined-direction candidates only after window closure; notification dispatch and retries remain scheduled and not a proven event-driven delivery guarantee. Dedup and durable records do not eliminate ambiguous Telegram acknowledgements. `research/experimental/brooks.py` is isolated from the operational registry. The active backtest model and known causality, funding and execution gaps are documented in [research methodology](research-methodology.md).

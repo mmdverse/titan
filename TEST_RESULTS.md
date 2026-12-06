@@ -2,7 +2,7 @@
 
 > **Historical / point-in-time:** This document includes dated observations and plans, not verified current production state or current code behavior. For current code documentation see [project handbook](docs/PROJECT_HANDBOOK_FA.md).
 
-> قاعده: هیچ قابلیتی صرفاً با موفقیت Unit Test «آمادهٔ Production» اعلام نمی‌شود. تست‌های Production این مرحله همگی **Read-only** بوده‌اند؛ هیچ تست تغییردهنده، پیام آزمایشی تلگرام، Restart یا معاملهٔ واقعی انجام نشده است.
+> قاعده: هیچ قابلیتی صرفاً با موفقیت Unit Test «آمادهٔ Production» اعلام نمی‌شود. در مرحلهٔ تاریخی ۵ دسامبرِ ابتدای این سند، تست‌های Production فقط‌خواندنی بودند؛ مراحل بعدی در انتهای سند جداگانه ثبت شده‌اند.
 
 ## ۱. تست‌های محلی روی `464300c` (محیط `/home/user/titan/.venv` — Python 3.13.18)
 

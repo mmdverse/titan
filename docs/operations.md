@@ -1,6 +1,6 @@
 # Operations and CLI
 
-Reviewed at `192dbd9`; schedules and flags on a running server may differ. Do not start/stop services, change notification settings, run migrations or deploy in production without explicit authorization.
+Reviewed against `67d3dd1`; schedules and flags on a running server may differ. Follow the owner’s current authorization and operational safety constraints.
 
 ## Process and jobs
 
@@ -21,7 +21,7 @@ Cron phase is used at default periods; custom settings can switch corresponding 
 
 ## CLI
 
-Use `python -m titan.cli --help` and `<command> --help` as authoritative. Commands: `scan`, `score`, `backfill`, `bootstrap`, `intelligence`, `research`, `strategy-scan`, `paper`, `funding`, `universe-report`, `shared-sync`, `short-term-scan`, `anomaly-scan`, `market-overview`, `retention`, `worker`, `bot`. Many write to DB or contact external services; `retention` deletes data and `worker` may send notifications according to settings. Do not run them against production without permission. `floor-scan`, `floor-evaluate` and `scheduled-floor-evaluation` were removed with the retired structural floor engine. ATL runs as a scheduled job; inspect `run_atl_monitor` and inventory rather than using those commands.
+Use `python -m titan.cli --help` and `<command> --help` as authoritative. Commands: `scan`, `score`, `backfill`, `bootstrap`, `intelligence`, `research`, `strategy-scan`, `paper`, `funding`, `universe-report`, `shared-sync`, `short-term-scan`, `anomaly-scan`, `market-overview`, `retention`, `worker`, `bot`. Many write to DB or contact external services; `retention` deletes data and `worker` may send notifications according to settings. Run them against production only within the owner’s current authorization and after checking their effects. `floor-scan`, `floor-evaluate` and `scheduled-floor-evaluation` were removed with the retired structural floor engine. ATL runs as a scheduled job; inspect `run_atl_monitor` and inventory rather than using those commands.
 
 ## Read-only operational checks
 
@@ -29,4 +29,4 @@ Confirm actual deployed revision and migration state, notification category flag
 
 ## Backup, migration, rollback
 
-Before an approved deployment, make a fresh backup and verify its checksum and restorability in an isolated environment; record image/commit, migration and state. Use [ROLLBACK_GUIDE.md](../ROLLBACK_GUIDE.md), adjusted for the actual schema and backup. A database restore overwrites data and requires separate explicit authorization; never run restore against a live database casually. Off-host copies and periodic restore drills should be verified rather than assumed. Push and deployment require separate approvals.
+For ordinary reversible code deployments, record the active commit/image and retain a rollback image; do not create repetitive full database backups. For destructive schema changes, historical deletion/conversion or other irreversible operations, inspect disk and existing backups, then make one appropriate backup if needed, check integrity and catalog, and document scope and retention. A catalog check is not a restore test. Never restore over production casually. Use [ROLLBACK_GUIDE.md](../ROLLBACK_GUIDE.md); follow current owner authorization and never expose secrets.

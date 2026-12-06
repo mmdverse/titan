@@ -39,7 +39,8 @@ The structural floor engine was retired; legacy floor tables and historical repo
 python -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
-cp .env.example .env
+cp .env.example .env  # isolated local environment only
+# Confirm the target is an isolated local database before running migrations.
 alembic upgrade head
 pytest -q
 ```
@@ -48,6 +49,9 @@ Use `make test`, `make lint`, `make format`, `make typecheck`, `make migrate`,
 `make api`, and `make worker` as shortcuts.
 
 ## Testing strategy
+
+`TITAN_TEST_PG_URL` and `TITAN_TEST_REDIS_URL` must refer exclusively to disposable services; some tests delete records. A skipped test is not a pass. Never provide a production URL.
+
 
 - **Unit tests:** indicators, validation, universe classification, ATL,
   short-term setups, lifecycle, monitoring, risk, and backtesting.

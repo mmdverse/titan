@@ -1,59 +1,25 @@
-# Research Methodology and Limitations
+# Research and backtest methodology
 
-## Principles
+This document describes both the intended validation standard and the implementation's present limitations. It is **not** evidence that an edge or a promotion has been established.
 
-1. **Causality first.** A signal at time *t* may use only data available at *t*.
-2. **Chronological evaluation.** No random shuffling of time-series observations.
-3. **No OOS selection.** Out-of-sample data is not used to choose parameters.
-4. **Costs matter.** Backtests include configurable fee/slippage assumptions.
-5. **Evidence is not certainty.** Promotion is a research decision, not a profit guarantee.
+## Current model: `causal-guardrails-v2`
 
-## Strategy research
+`research/backtest.py` simulates next-bar-open entry after a closed-bar intent, fees, liquidity caps based on the previous completed candle, slippage/impact, stops and targets. It validates chronological order, regular timeframe spacing and OHLCV consistency; if an `is_closed` column is supplied, unclosed bars are rejected. Forced final-exit costs are reflected in final equity. The fingerprint includes data, config, model, funding and supplied context.
 
-- Strategies are implemented as causal transformations of validated candles.
-- Event-driven backtests simulate entries, exits, stops, targets, and portfolio constraints.
-- History is split chronologically into train, validation, and out-of-sample segments.
-- Parameter selection uses train/validation only; OOS is reserved for final evaluation.
-- Validation results and promoted assignments are persisted separately.
-- The live strategy-signal engine reads active assignments only.
+The following remain material limitations:
 
-## Historical floor research
+- `strategy.prepare` receives the entire frame. Restricting rows passed to `generate` does **not** prove feature causality; future-derived columns and supplied contexts need independent audits.
+- Actual funding mode checks for an event, **not complete coverage**. Funding is applied using candle close before intrabar exits, so event order and valuation are not reliably modeled.
+- Liquidation is an isolated-margin estimate, not exchange mark-price liquidation. Historical spread, realistic latency, partial/unfilled orders and all possible intrabar sequences are not modeled. Multiple targets in one candle are simplified.
+- Previous-bar liquidity is an approximation; zero/missing liquidity denies entry and an exit uses configured maximum slippage. Fees, contract increments and funding assumptions must be recorded per run.
+- Candles without an `is_closed` column do not by themselves prove they were closed when used. Dataset provenance, publication time and freshness require separate validation.
 
-The former structural floor evaluator and `floor-evaluate` command were retired. Earlier replay reports are historical and do not describe the ATL engine. ATL coverage and completeness must be assessed separately; see [engines](engines.md).
+Accordingly, do not use this model alone to promote any strategy or assert live profitability. Existing discovery reports are exploratory; prior OOS was repeatedly inspected and is not an untouched final holdout.
 
-## Short-term lifecycle
+## Required study design
 
-- Activation requires overlap between the candle range and persisted entry zone.
-- If stop and target are both touched in one candle, stop is processed first.
-- Expiry and cooldown are explicit; stale candles do not create scenarios.
-- The engine does not claim historical validation for each setup.
+Freeze each algorithmic setup and candidate parameter set; record data provenance, contract lifecycle, timeframes, gaps and costs. Separate train, validation and untouched chronological OOS; conduct walk-forward with no future leakage, cost stress including impact, parameter sensitivity and cross-symbol/regime analysis. Report sample size, net return, expectancy, profit factor, drawdown, average R, costs, long/short and uncertainty. Annualized Sharpe/Sortino can be misleading on short or autocorrelated data.
 
-## Data quality
+`grid_search_chronological` separates its segments, but this does not repair previously inspected OOS or guarantee feature causality. `fixed_walk_forward` uses fixed parameters rather than reoptimizing each training window, and the current promotion gate is not a substitute for the full protocol. Shadow/Paper must be isolated from real user messages and live orders.
 
-- Duplicate, missing, malformed, and non-monotonic candles are reported.
-- Derived timeframes require every component bar.
-- Stale tickers are excluded from current market breadth.
-- Stale 1-minute candles are excluded from anomaly calculations.
-- Production paths do not substitute synthetic data for missing market data.
-
-## Known limitations
-
-- Public exchange data can be delayed, revised, or unavailable.
-- Rate limits and outages can create temporary blind spots.
-- Full-market 1-minute acquisition is resource-intensive.
-- SQLite is unsuitable for heavy concurrent production workloads.
-- Notification delivery depends on Telegram and is not guaranteed.
-- Backtest fill assumptions may differ from live market conditions.
-- No research output should be interpreted as personalized financial advice.
-
-## Reporting standard
-
-Every research report should state:
-
-- Data source and exact time range.
-- Symbols/timeframes and selection method.
-- Fees, slippage, and execution assumptions.
-- Train/validation/OOS boundaries.
-- Sample sizes and failure cases.
-- Whether relevant historical cross-timeframe context was reconstructed.
-- Limitations and whether results are in-sample or out-of-sample.
+See [backtest results](../BACKTEST_RESULTS.md), [strategy research](../STRATEGY_RESEARCH.md), and [audit](../STRATEGY_AUDIT.md) for evidence and historical context.

@@ -6,7 +6,9 @@ All notable changes to TITAN are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 semantic versioning once releases are tagged.
 
-## [Unreleased]
+## [Unreleased] — فهرست تاریخی ۲ دسامبر
+
+این بخش snapshot تاریخی است؛ عبارت کف ساختاری و شمارهٔ migration در آن وضعیت فعلی نیست. تغییرات جاری در [گزارش پیشرفت](IMPLEMENTATION_PROGRESS.md) و [وضعیت نسخه](docs/CURRENT_STATUS_FA.md) آمده‌اند.
 
 ### Added
 

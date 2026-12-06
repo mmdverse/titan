@@ -1,10 +1,14 @@
 # Engine behavior
 
-Reviewed against code `192dbd9`; enablement and production coverage depend on live configuration and data.
+Reviewed against code `67d3dd1`; enablement and production coverage depend on live configuration and data.
 
 ## Short-term scenarios
 
 `modules/short_term` scans a volume-ranked, bounded universe, checks data quality and generates trend-pullback, breakout and momentum LONG/SHORT scenarios with levels, score and reasons. Core trading frames are 1m/3m/5m/15m, with higher frames used for context; actual enabled frames are settings-dependent. Scores are not calibrated probabilities. Selection, expiry, lifecycle, entry guards and dedup are implemented. If stop and target both occur in one OHLC candle, conservative stop-first handling is used where applicable; candle data cannot reveal actual intrabar order.
+
+### BEST and delivery timing
+
+The current selector waits for each fixed five-minute UTC window to close, then ranks eligible LONG and SHORT candidates together: at most three overall, with score and stable tie-breaks, deduplicated by contract/direction. Fewer than three and zero are possible. A shared rolling five-minute reservation also limits dispatch attempts to three and may be more conservative than the fixed-window selection. The selection worker runs every 30 seconds by default; Telegram retry runs every 60 seconds. Thus current behavior is not immediate event-driven finalization or a proven p95<2s delivery SLA. Sending the globally best three of a whole future window before seeing its future candidates is not generally possible; online ranking has a measurable trade-off.
 
 The default interactive gate has per-chat decisions, a 15-minute decision timeout, entry validation against persisted 1m data and fresh exchange price, and a fixed 24-hour time stop. Entered subscriptions are monitored on a 15-second scheduled cycle; a REST candle is not a complete tick-by-tick feed. Events are persisted for edit/reply delivery. See `interactive.py`, `delivery_guard.py`, and tests for exact edge cases; do not infer guaranteed execution or latency.
 

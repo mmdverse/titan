@@ -1,6 +1,6 @@
 # Data model and retention
 
-Reviewed against `192dbd9`. SQLAlchemy models are in `src/titan/db/models.py`, migrations in `migrations/versions/`, retention in `src/titan/workers/retention.py`. PostgreSQL is the production database; SQLite is for isolated development/tests.
+Reviewed against code `67d3dd1`. SQLAlchemy models are in `src/titan/db/models.py`, migrations in `migrations/versions/`, retention in `src/titan/workers/retention.py`. PostgreSQL is the production database; SQLite is for isolated development/tests.
 
 ## Data groups
 
