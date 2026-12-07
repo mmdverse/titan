@@ -72,7 +72,8 @@ def detect_h2_pullback(
         or leg made a lower low) -- approximated as "two down-swings inside the leg"
       * this bar is a bull signal bar closing in the upper 60%
       * entry stop one tick above this bar's high; stop below the leg's lowest low
-      * target = entry + 1.5 x leg range (measured continuation); RR net >= 4 required
+      * target = pole projection: entry +/- the height of the last completed
+        impulse leg (leg = leg measured move); RR net >= 4 required
     """
     st = states[index]
     long = direction == "LONG"
@@ -102,11 +103,18 @@ def detect_h2_pullback(
         )
         if dips < 2:  # require second attempt structure
             return None
+        last_h = st.last_swing_high
+        prev_l = st.prev_swing_low
+        if last_h is None or prev_l is None:
+            return None
+        pole = last_h.price - prev_l.price
+        if pole <= 0:
+            return None
         entry, stop = Decimal(str(h_ + 1e-12)), Decimal(str(leg_low))
         risk = entry - stop
         if risk <= 0:
             return None
-        target = entry + (Decimal(str(h_)) - Decimal(str(leg_low))) * Decimal("1.5")
+        target = entry + Decimal(str(pole))
     else:
         leg_high = float(frame["high"].iloc[leg_start:index].max())
         highs = frame["high"].iloc[leg_start:index + 1].to_numpy(dtype=float)
@@ -116,11 +124,18 @@ def detect_h2_pullback(
         )
         if dips < 2:
             return None
+        prev_h = st.prev_swing_high
+        last_l = st.last_swing_low
+        if prev_h is None or last_l is None:
+            return None
+        pole = prev_h.price - last_l.price
+        if pole <= 0:
+            return None
         entry, stop = Decimal(str(l_ - 1e-12)), Decimal(str(leg_high))
         risk = stop - entry
         if risk <= 0:
             return None
-        target = entry - (Decimal(str(leg_high)) - Decimal(str(l_))) * Decimal("1.5")
+        target = entry - Decimal(str(pole))
     net = _net_rr(entry, stop, target)
     if net < MIN_NET_RR:
         return None
