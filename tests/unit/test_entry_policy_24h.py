@@ -5,8 +5,7 @@ import pytest
 
 from tests.unit.test_expanded_engines import _contract
 from titan.db.models import MarketCandle, ShortTermSignal
-from titan.modules.short_term.engine import SetupCandidate
-from titan.modules.short_term.service import _persist_candidate, update_short_term_lifecycle
+from titan.modules.short_term.service import SetupCandidate, _persist_candidate, update_short_term_lifecycle
 
 
 def _bar(contract_id, t, low, high, opening, closing):

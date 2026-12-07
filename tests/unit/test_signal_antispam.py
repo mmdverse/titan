@@ -7,8 +7,7 @@ from sqlalchemy import select
 
 from titan.db.models import NotificationSetting, TelegramDelivery
 from titan.modules.notifications import telegram
-from titan.modules.short_term.engine import SetupCandidate
-from titan.modules.short_term.service import _persist_candidate
+from titan.modules.short_term.service import SetupCandidate, _persist_candidate
 
 
 def make_candidate(now, timeframe, direction):

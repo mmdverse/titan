@@ -880,7 +880,7 @@ class MarketCondition(Base):
 
 
 class ShortTermSelectionWindow(Base):
-    """Durable five-minute discovery window; closed only once by the selector."""
+    """Deprecated (5-minute selection cap removed 2026-12-07); table retained for DB compatibility."""
 
     __tablename__ = "short_term_selection_windows"
     window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
@@ -949,6 +949,8 @@ class ShortTermSubscriptionEvent(Base):
 
 
 class ShortTermSelectionCandidate(Base):
+    """Deprecated (5-minute selection cap removed 2026-12-07); table retained for DB compatibility."""
+
     __tablename__ = "short_term_selection_candidates"
     __table_args__ = (Index("ix_short_term_selection_window", "window_start", "state"),)
     signal_id: Mapped[str] = mapped_column(ForeignKey("short_term_signals.id"), primary_key=True)

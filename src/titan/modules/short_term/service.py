@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.core.config import Settings
@@ -21,14 +21,18 @@ from titan.db.models import (
 )
 from titan.db.session import Database
 from titan.exchange.toobit.client import INTERVAL_MS
-from titan.modules.intelligence.features import multi_timeframe_context
 from titan.modules.market_data.collector import candles_to_frame, recent_candles
 from titan.modules.market_data.validation import validate_candles
-from titan.modules.short_term.engine import (
+from titan.modules.sniper.live import (
     SHORT_TERM_TIMEFRAMES,
-    SetupCandidate,
-    detect_short_term_setups,
+    SniperCandidate,
+    evaluate_sniper_candidates,
 )
+
+# Backwards-compatible alias for callers that persisted candidates via this module.
+SetupCandidate = SniperCandidate
+
+logger = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = ("NEW", "ACTIVE", "TP1_HIT", "TP2_HIT")
 TERMINAL_STATUSES = ("TP3_HIT", "STOPPED", "EXPIRED", "INVALIDATED", "CLOSED")
@@ -186,22 +190,6 @@ async def _cooldown_active(
     return existing is not None
 
 
-def merge_setup_candidates(
-    candidates: list[SetupCandidate],
-) -> tuple[list[SetupCandidate], list[dict[str, Any]]]:
-    """Resolve opposite same-bar interpretations deterministically."""
-    if len(candidates) == 2:
-        if abs(candidates[0].score - candidates[1].score) < 5:
-            return [], [
-                {
-                    "timeframe": candidates[0].timeframe,
-                    "reason": "CONFLICTING_DIRECTIONS",
-                }
-            ]
-        return [max(candidates, key=lambda item: item.score)], []
-    return candidates, []
-
-
 async def scan_contract_short_term(
     session: AsyncSession,
     contract: Contract,
@@ -211,8 +199,6 @@ async def scan_contract_short_term(
     ticker: MarketTicker | None = None,
     timeframes: tuple[str, ...] | None = None,
     history_bars: int = 400,
-    max_new_signals: int | None = None,
-    queue_selection: bool = False,
     interactive_gate: bool = False,
 ) -> dict[str, Any]:
     selected = tuple(timeframes or tuple(settings_row.timeframes or SHORT_TERM_TIMEFRAMES))
@@ -229,6 +215,7 @@ async def scan_contract_short_term(
         ):
             return {"symbol": contract.symbol, "status": "SKIPPED", "reason": "INSUFFICIENT_LIQUIDITY"}
 
+    # Structural context frames required by the Sniper Always-In gate.
     context_timeframes = tuple(dict.fromkeys((*selected, "1h", "4h", "1d")))
     frames: dict[str, pd.DataFrame] = {}
     health: dict[str, Any] = {}
@@ -238,68 +225,49 @@ async def scan_contract_short_term(
         health[timeframe] = frame_health
         if frame is not None:
             frames[timeframe] = frame
-    bias_cache: dict[int, dict[str, Any]] = {}
-    mtf = multi_timeframe_context(frames, bias_cache=bias_cache)
+    candidates, suppressed = evaluate_sniper_candidates(frames, timeframes=selected, now=now)
     created: list[ShortTermSignal] = []
-    rejected: list[dict[str, Any]] = []
-    for timeframe in selected:
-        frame = frames.get(timeframe)
-        if frame is None:
+    for candidate in candidates:
+        if await _cooldown_active(
+            session,
+            contract.id,
+            candidate.timeframe,
+            candidate.direction,
+            now=now,
+            cooldown_minutes=settings_row.cooldown_minutes,
+        ):
+            suppressed.append(
+                {
+                    "timeframe": candidate.timeframe,
+                    "setup": candidate.setup,
+                    "direction": candidate.direction,
+                    "reason": "COOLDOWN",
+                }
+            )
             continue
-        higher_frames = {
-            name: value for name, value in frames.items() if INTERVAL_MS[name] > INTERVAL_MS[timeframe]
-        }
-        higher = multi_timeframe_context(higher_frames, bias_cache=bias_cache)
-        bias = float(higher["bias_score"]) if higher["available"] else 0.0
-        candidates = detect_short_term_setups(frame, timeframe, higher_timeframe_bias=bias)
-        passing = [
-            candidate
-            for candidate in candidates
-            if candidate.score >= float(settings_row.min_score)
-            and candidate.risk_reward >= float(settings_row.min_risk_reward)
-        ]
-        passing, conflicts = merge_setup_candidates(passing)
-        if conflicts:
-            rejected.extend(conflicts)
-            continue
-        for candidate in passing:
-            if max_new_signals is not None and len(created) >= max_new_signals:
-                break
-            if await _cooldown_active(
-                session,
-                contract.id,
-                timeframe,
-                candidate.direction,
-                now=now,
-                cooldown_minutes=settings_row.cooldown_minutes,
-            ):
-                rejected.append(
-                    {
-                        "timeframe": timeframe,
-                        "direction": candidate.direction,
-                        "reason": "COOLDOWN",
-                    }
-                )
-                continue
-            row = await _persist_candidate(session, contract, candidate, interactive_gate=interactive_gate)
-            if row is not None:
-                await session.flush()
-                if queue_selection:
-                    from titan.modules.short_term.selection import enqueue_candidate
-
-                    row.context = {**(row.context or {}), "selection_queue_v1": True}
-                    await enqueue_candidate(session, row, contract.data_quality_score)
-                created.append(row)
+        row = await _persist_candidate(session, contract, candidate, interactive_gate=interactive_gate)
+        if row is not None:
+            await session.flush()
+            created.append(row)
     await session.flush()
+    if suppressed:
+        logger.info(
+            "sniper_scan_suppressed",
+            extra={
+                "symbol": contract.symbol,
+                "suppressed": suppressed[:20],
+                "suppressed_count": len(suppressed),
+            },
+        )
     return {
         "symbol": contract.symbol,
         "status": "SCANNED",
         "timeframes_scanned": list(frames),
         "health": health,
-        "market_context": mtf,
+        "candidates_suppressed": len(suppressed),
+        "suppressed": suppressed,
         "signals_created": len(created),
         "signal_ids": [row.id for row in created],
-        "rejected": rejected,
     }
 
 
@@ -311,7 +279,7 @@ async def _persist_candidate(
     interactive_gate: bool = False,
 ) -> ShortTermSignal | None:
     dedupe = (
-        f"short:{contract.id}:{candidate.timeframe}:{candidate.direction}:"
+        f"sniper:{contract.id}:{candidate.timeframe}:{candidate.direction}:"
         f"{candidate.setup}:{candidate.signal_time.isoformat()}"
     )
     existing = await session.scalar(select(ShortTermSignal.id).where(ShortTermSignal.dedupe_key == dedupe))
@@ -352,9 +320,13 @@ async def scan_short_term_market(
     *,
     now: datetime | None = None,
     timeframes: tuple[str, ...] | None = None,
-    on_created: Callable[[list[str]], Awaitable[list[dict[str, Any]]]] | None = None,
-    queue_selection: bool = False,
 ) -> dict[str, Any]:
+    """Scan the universe and persist shadow signals.
+
+    Shadow contract: signals are built and stored for later review only. They are
+    never sent to Telegram, never sampled for sending, and do not obey the legacy
+    3-signals-per-5-minutes budget (that limiter was removed with the old engine).
+    """
     now = now or datetime.now(tz=UTC)
     async with database.session() as session:
         settings_row = await get_short_term_settings(session)
@@ -364,9 +336,8 @@ async def scan_short_term_market(
         universe = await select_signal_universe(session, limit=settings.short_term_max_contracts)
         all_ids: list[str] = []
         reports: list[dict[str, Any]] = []
-        sent_results: list[dict[str, Any]] = []
+        suppressed_total = 0
         for contract, ticker in universe:
-            remaining = max(0, settings_row.max_signals_per_scan - len(all_ids))
             try:
                 async with session.begin_nested():
                     report = await scan_contract_short_term(
@@ -377,9 +348,8 @@ async def scan_short_term_market(
                         ticker=ticker,
                         timeframes=timeframes,
                         history_bars=settings.short_term_history_bars,
-                        max_new_signals=None if queue_selection else remaining,
-                        queue_selection=queue_selection,
-                        interactive_gate=(queue_selection and settings.short_term_interactive_gate_enabled),
+                        # Shadow mode: never route through the interactive Telegram offer flow.
+                        interactive_gate=False,
                     )
             except Exception as exc:
                 report = {
@@ -390,18 +360,8 @@ async def scan_short_term_market(
                     "signal_ids": [],
                 }
             reports.append(report)
-            new_ids = list(report.get("signal_ids", []))
-            all_ids.extend(new_ids)
-            if queue_selection and new_ids:
-                await session.commit()
-            if on_created is not None and new_ids and not queue_selection:
-                # Make each contract's new signals durable before any network send.
-                await session.commit()
-                try:
-                    sent_results.extend(await on_created(new_ids))
-                except Exception:
-                    # One Telegram failure must not stop the rest of the scan.
-                    sent_results.append({"status": "DISPATCH_FAILED"})
+            suppressed_total += int(report.get("candidates_suppressed") or 0)
+            all_ids.extend(report.get("signal_ids", []))
         return {
             "status": "COMPLETED",
             "observed_at": now,
@@ -410,7 +370,8 @@ async def scan_short_term_market(
             "failed_contracts": sum(1 for item in reports if item.get("status") == "FAILED"),
             "signals_created": len(all_ids),
             "signal_ids": all_ids,
-            "notifications": sent_results,
+            "candidates_suppressed": suppressed_total,
+            "notifications": [],
             "reports": reports,
         }
 
@@ -597,34 +558,15 @@ async def update_short_term_lifecycle(
         rows = (
             await session.scalars(
                 select(ShortTermSignal)
-                .where(
-                    *filters,
-                    or_(
-                        ShortTermSignal.status != "NEW",
-                        ShortTermSignal.notified_at.is_not(None),
-                        func.coalesce(ShortTermSignal.context["selection_queue_v1"].as_boolean(), False).is_(
-                            False
-                        ),
-                        ShortTermSignal.expires_at <= now,
-                    ),
-                )
+                # Shadow signals are never notified, yet they are real setups; lifecycle
+                # outcome tracking runs from data_timestamp exactly like delivered signals.
+                .where(*filters)
                 .order_by(ShortTermSignal.updated_at, ShortTermSignal.id)
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             )
         ).all()
         for row in rows:
-            if (
-                row.status == "NEW"
-                and row.notified_at is None
-                and (row.context or {}).get("selection_queue_v1")
-            ):
-                # No fill can be attributed to a signal that was not delivered.
-                if _aware(row.expires_at) <= now:
-                    row.status = "EXPIRED"
-                    row.context = {**(row.context or {}), "selection_result": "EXPIRED_BEFORE_DELIVERY"}
-                    counts["expired"] += 1
-                continue
             row_transitions: list[dict[str, str]] = []
             counts["checked"] += 1
             if row.status == "NEW" or "lifecycle_checkpoint_v1" in (row.context or {}):

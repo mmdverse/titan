@@ -4,8 +4,8 @@ from decimal import Decimal
 import pytest
 
 from titan.db.models import MarketCandle, ShortTermSignal
-from titan.modules.short_term.engine import SetupCandidate
 from titan.modules.short_term.service import (
+    SetupCandidate,
     _persist_candidate,
     scan_short_term_market,
     update_short_term_lifecycle,
@@ -70,14 +70,16 @@ async def test_uncertain_delivery_bar_does_not_silently_claim_a_fill(database):
 
 
 @pytest.mark.asyncio
-async def test_new_signals_committed_and_dispatched_per_contract(database, settings, monkeypatch):
+async def test_new_signals_committed_but_never_dispatched(database, settings, monkeypatch):
+    """Shadow mode: the scan persists signals and never sends anything to Telegram."""
+
     from tests.unit.test_expanded_engines import _contract
+    from titan.modules.notifications import telegram
     from titan.modules.short_term import service
 
     now = datetime.now(tz=UTC)
     async with database.session() as session:
         await _contract(session, symbol="FIRST-SWAP-USDT")
-        # _contract creates an exchange, so construct second via a new row using same exchange.
         from titan.db.models import Contract
 
         first = await session.scalar(__import__("sqlalchemy").select(Contract))
@@ -104,14 +106,13 @@ async def test_new_signals_committed_and_dispatched_per_contract(database, setti
         await session.flush()
         return {"symbol": contract.symbol, "signal_ids": [row.id], "signals_created": 1}
 
-    async def deliver(ids):
-        async with database.session() as session:
-            row = await session.get(ShortTermSignal, ids[0])
-            assert row is not None
-            events.append("deliver")
-        return [{"status": "PROCESSED"}]
+    async def explode(*args, **kwargs):  # pragma: no cover - must never run
+        raise AssertionError("shadow scan must never dispatch to Telegram")
 
     monkeypatch.setattr(service, "scan_contract_short_term", fake_scan)
-    result = await scan_short_term_market(database, settings, now=now, on_created=deliver)
+    monkeypatch.setattr(telegram, "notify_short_term_signal", explode)
+    result = await scan_short_term_market(database, settings, now=now)
     assert result["signals_created"] == 2
-    assert events == ["scan:FIRST-SWAP-USDT", "deliver", "scan:SECOND-SWAP-USDT", "deliver"]
+    assert result["notifications"] == []
+    assert events == ["scan:FIRST-SWAP-USDT", "scan:SECOND-SWAP-USDT"]
+

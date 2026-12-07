@@ -8,12 +8,12 @@ from titan.api.deps import get_database, get_settings
 from titan.core.config import Settings
 from titan.db.models import Contract, ShortTermSignal
 from titan.db.session import Database
-from titan.modules.short_term.engine import SHORT_TERM_TIMEFRAMES
 from titan.modules.short_term.service import (
     get_short_term_settings,
     short_term_settings_dict,
     signal_dict,
 )
+from titan.modules.sniper.live import SHORT_TERM_TIMEFRAMES
 
 router = APIRouter(tags=["short-term"])
 

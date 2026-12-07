@@ -11,7 +11,6 @@ from titan.core.config import Settings
 from titan.db.models import Contract, Exchange, NotificationSetting, ShortTermSignal, TelegramDelivery
 from titan.db.session import Database
 from titan.modules.notifications import telegram
-from titan.modules.short_term.engine import SetupCandidate
 from titan.modules.short_term.service import _persist_candidate
 
 

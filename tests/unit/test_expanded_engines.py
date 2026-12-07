@@ -20,7 +20,6 @@ from titan.exchange.toobit.schemas import Candle
 from titan.modules.market_data.collector import derive_candles
 from titan.modules.monitoring.anomalies import detect_market_anomalies
 from titan.modules.monitoring.overview import capture_market_overview
-from titan.modules.short_term.engine import detect_short_term_setups
 from titan.modules.short_term.service import (
     get_short_term_settings,
     scan_contract_short_term,
@@ -57,45 +56,6 @@ def _trend_frame(rows: int = 300, *, direction: str = "UP") -> pd.DataFrame:
     )
 
 
-def test_short_term_engine_generates_explainable_long_and_short_setups() -> None:
-    long_candidates = detect_short_term_setups(_trend_frame(direction="UP"), "1h", higher_timeframe_bias=0.3)
-    short_candidates = detect_short_term_setups(
-        _trend_frame(direction="DOWN"), "1h", higher_timeframe_bias=-0.3
-    )
-    assert long_candidates and long_candidates[0].direction == "LONG"
-    assert short_candidates and short_candidates[0].direction == "SHORT"
-    for candidate in (long_candidates[0], short_candidates[0]):
-        assert 0 <= candidate.score <= 100
-        assert candidate.risk_reward == 2
-        assert candidate.entry_low < candidate.entry_high
-        assert candidate.reasons and candidate.indicators
-        assert candidate.stop_loss > 0
-        if candidate.direction == "LONG":
-            assert candidate.stop_loss < candidate.entry_low < candidate.tp1 < candidate.tp2 < candidate.tp3
-        else:
-            assert candidate.stop_loss > candidate.entry_high > candidate.tp1 > candidate.tp2 > candidate.tp3
-
-
-def test_short_term_detection_is_causal_for_same_closed_prefix() -> None:
-    frame = _trend_frame(direction="UP")
-    baseline = detect_short_term_setups(frame, "1h", higher_timeframe_bias=0.2)
-    assert baseline
-    future_index = pd.date_range(frame.index[-1] + timedelta(hours=1), periods=20, freq="h", tz="UTC")
-    future = pd.DataFrame(
-        {
-            "open": 50.0,
-            "high": 51.0,
-            "low": 40.0,
-            "close": 45.0,
-            "volume": 10_000.0,
-        },
-        index=future_index,
-    )
-    combined = pd.concat([frame, future])
-    same_prefix = detect_short_term_setups(combined.iloc[: len(frame)], "1h", higher_timeframe_bias=0.2)
-    assert [(item.setup, item.direction, item.score) for item in same_prefix] == [
-        (item.setup, item.direction, item.score) for item in baseline
-    ]
 
 
 def test_derivation_requires_every_component_bar() -> None:
@@ -229,10 +189,10 @@ def _store_frame(session, contract: Contract, frame: pd.DataFrame, timeframe: st
 @pytest.mark.asyncio
 async def test_short_term_service_persists_and_manages_lifecycle(database) -> None:
     now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
-    frame = _trend_frame(direction="UP")
+    from titan.modules.short_term.service import SetupCandidate, _persist_candidate
+
     async with database.session() as session:
         contract = await _contract(session)
-        _store_frame(session, contract, frame, "1h", now)
         settings_row = await get_short_term_settings(session)
         assert settings_row is not None
         settings_row.timeframes = ["1h"]
@@ -240,9 +200,28 @@ async def test_short_term_service_persists_and_manages_lifecycle(database) -> No
         result = await scan_contract_short_term(
             session, contract, settings_row, now=now, timeframes=("1h",), history_bars=400
         )
-        assert result["signals_created"] >= 1
-        signal = await session.scalar(select(ShortTermSignal))
+        # New Sniper engine: no family has passed validation, so a scan persists nothing.
+        assert result["signals_created"] == 0
+        candidate = SetupCandidate(
+            timeframe="1h",
+            setup="BREAKOUT_RETEST",
+            direction="LONG",
+            score=4.5,
+            signal_time=now,
+            expires_at=now + timedelta(hours=24),
+            entry_low=100.0,
+            entry_high=100.0,
+            stop_loss=98.0,
+            tp1=108.0,
+            tp2=108.0,
+            tp3=108.0,
+            risk_reward=4.5,
+            reasons=["test"],
+            indicators={"engine": "sniper"},
+        )
+        signal = await _persist_candidate(session, contract, candidate)
         assert signal is not None
+        signal.notified_at = now  # lifecycle tracks delivered signals only
         assert signal.direction == "LONG"
         assert signal.status == "NEW"
         stop = float(signal.stop_loss)
@@ -351,7 +330,7 @@ async def test_market_overview_is_market_wide_and_excludes_non_crypto(database) 
 
 @pytest.mark.asyncio
 async def test_short_term_same_bar_dedupe_and_zero_cooldown(database) -> None:
-    from titan.modules.short_term.engine import SetupCandidate
+    from titan.modules.short_term.service import SetupCandidate
     from titan.modules.short_term.service import _cooldown_active, _persist_candidate
 
     now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
@@ -383,35 +362,10 @@ async def test_short_term_same_bar_dedupe_and_zero_cooldown(database) -> None:
         assert second is None
 
 
-def test_short_term_conflict_uses_only_highest_scoring_direction() -> None:
-    from titan.modules.short_term.engine import SetupCandidate
-    from titan.modules.short_term.service import merge_setup_candidates
-
-    now = datetime.now(tz=UTC)
-    common = {
-        "timeframe": "1h",
-        "signal_time": now,
-        "expires_at": now + timedelta(hours=6),
-        "entry_low": 100,
-        "entry_high": 101,
-        "stop_loss": 99,
-        "tp1": 104,
-        "tp2": 107,
-        "tp3": 110,
-        "risk_reward": 2,
-        "reasons": ["test"],
-        "indicators": {},
-    }
-    long_setup = SetupCandidate(setup="TREND_PULLBACK", direction="LONG", score=82, **common)
-    short_setup = SetupCandidate(setup="TREND_PULLBACK", direction="SHORT", score=40, **common)
-    merged, rejected = merge_setup_candidates([long_setup, short_setup])
-    assert [item.direction for item in merged] == ["LONG"]
-    assert not rejected
-
 
 @pytest.mark.asyncio
 async def test_short_term_gap_through_entry_does_not_count_as_fill(database) -> None:
-    from titan.modules.short_term.engine import SetupCandidate
+    from titan.modules.short_term.service import SetupCandidate
     from titan.modules.short_term.service import _persist_candidate
 
     now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
@@ -553,24 +507,3 @@ async def test_short_term_market_scan_tolerates_stale_ticker_skip(database) -> N
         assert result["signals_created"] == 0
         assert result["reports"][0]["reason"] == "STALE_TICKER"
 
-
-@pytest.mark.parametrize("direction,bias", [("UP", 0.3), ("DOWN", -0.3)])
-def test_short_term_timestamp_uses_nominal_interval_even_when_prior_bar_missing(direction, bias):
-    frame = _trend_frame(direction=direction)
-    frame = frame.drop(frame.index[-2])
-    candidates = detect_short_term_setups(frame, "1h", higher_timeframe_bias=bias)
-    assert candidates
-    for candidate in candidates:
-        assert candidate.signal_time == frame.index[-1] + timedelta(hours=1)
-        assert candidate.expires_at == candidate.signal_time + timedelta(hours=24)
-
-
-def test_short_term_one_minute_gap_keeps_one_minute_lifetime():
-    frame = _trend_frame(direction="UP")
-    frame.index = pd.date_range(frame.index[0], periods=len(frame), freq="min")
-    frame = frame.drop(frame.index[-2])
-    candidates = detect_short_term_setups(frame, "1m", higher_timeframe_bias=0.3)
-    assert candidates
-    for candidate in candidates:
-        assert candidate.signal_time == frame.index[-1] + timedelta(minutes=1)
-        assert candidate.expires_at == candidate.signal_time + timedelta(hours=24)

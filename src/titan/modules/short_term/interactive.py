@@ -27,7 +27,6 @@ from titan.core.config import Settings
 from titan.db.models import (
     Contract,
     MarketCandle,
-    ShortTermSelectionCandidate,
     ShortTermSignal,
     ShortTermSignalSubscription,
     ShortTermSubscriptionEvent,
@@ -455,9 +454,6 @@ async def _close_signal_if_unattended(session: AsyncSession, signal_id: str, now
         "interactive_summary": counts,
     }
     signal.updated_at = now
-    candidate = await session.get(ShortTermSelectionCandidate, signal_id)
-    if candidate is not None and candidate.state == "SELECTED":
-        candidate.state = "CANCELLED"
     return True
 
 
@@ -585,9 +581,6 @@ async def sweep_expired_decisions(
                 "interactive_closed_reason": "NO_ACTIVE_SUBSCRIBERS",
                 "interactive_closed_at": now.isoformat(),
             }
-            candidate = await session.get(ShortTermSelectionCandidate, sig.id)
-            if candidate is not None and candidate.state in {"PENDING", "SELECTED"}:
-                candidate.state = "CANCELLED"
             orphan_closed += 1
     return {
         "examined": len(rows),

@@ -239,7 +239,6 @@ async def _deliver(
     chat_ids: list[int] | None = None,
     reply_to_by_chat: dict[int, int] | None = None,
     reply_markup: dict[str, Any] | None = None,
-    skip_delivery_guard: bool = False,
 ) -> dict[str, Any]:
     if message_type == "FLOOR_ALERT":
         return {"status": "DISABLED", "reason": "floor market engine retired"}
@@ -330,39 +329,8 @@ async def _deliver(
                                     signal, offered, settings.short_term_decision_timeout_minutes
                                 ):
                                     raise _ExpiredSignal("15-minute decision window elapsed")
-                                if (signal.context or {}).get("selection_queue_v1"):
-                                    from titan.db.models import ShortTermSelectionCandidate
-
-                                    queued = await session.get(ShortTermSelectionCandidate, signal.id)
-                                    if queued is None or queued.state not in {
-                                        "SELECTED",
-                                        "DISPATCHED",
-                                    }:
-                                        raise _ExpiredSignal("signal not selected")
                             elif signal.status != "NEW":
                                 raise _ExpiredSignal("signal no longer new")
-                            if (
-                                (signal.context or {}).get("selection_queue_v1")
-                                and not skip_delivery_guard
-                                and not interactive_sig
-                            ):
-                                from titan.modules.short_term.delivery_guard import (
-                                    check_candidate_for_delivery,
-                                )
-
-                                validity = await check_candidate_for_delivery(session, signal)
-                                if validity == "INVALID":
-                                    raise _ExpiredSignal("entry no longer actionable")
-                                if validity == "DEFER":
-                                    raise _DeferredSignal("market data incomplete or stale")
-                                from titan.db.models import ShortTermSelectionCandidate
-                                from titan.modules.short_term.selection import reserve_direction_slot
-
-                                queued = await session.get(ShortTermSelectionCandidate, signal.id)
-                                if queued is None or queued.state not in {"SELECTED", "DISPATCHED"}:
-                                    raise _ExpiredSignal("signal not selected")
-                                if not await reserve_direction_slot(session, queued, signal, wait=False):
-                                    raise _DeferredSignal("directional rate limit")
                         send_payload: dict[str, Any] = {
                             "chat_id": chat_id,
                             "text": text,
@@ -687,19 +655,13 @@ async def notify_short_term_signal(
     session: AsyncSession,
     settings: Settings,
     signal_id: str,
-    *,
-    guard_already_verified: bool = False,
 ) -> dict[str, Any]:
-    guard_already_verified = guard_already_verified or bool(
-        session.info.pop("delivery_guard_already_verified", False)
-    )
     row = await session.get(ShortTermSignal, signal_id)
     if row is None:
         return {"status": "NOT_FOUND"}
     expires = row.expires_at.replace(tzinfo=UTC) if row.expires_at.tzinfo is None else row.expires_at
     if row.status != "NEW" or datetime.now(tz=UTC) >= expires:
         return {"status": "FILTERED", "reason": "entry_opportunity_expired_or_not_new"}
-    from titan.db.models import ShortTermSelectionCandidate
     from titan.modules.short_term.interactive import (
         aware,
         decision_deadline,
@@ -709,11 +671,6 @@ async def notify_short_term_signal(
         signal_keyboard,
     )
 
-    queued = None
-    if (row.context or {}).get("selection_queue_v1"):
-        queued = await session.get(ShortTermSelectionCandidate, row.id)
-        if queued is None or queued.state not in {"SELECTED", "DISPATCHED"}:
-            return {"status": "FILTERED", "reason": "not_selected"}
     interactive = is_interactive(row)
     first_offered_at = datetime.now(tz=UTC)
     markup: dict[str, Any] | None = None
@@ -721,9 +678,6 @@ async def notify_short_term_signal(
         offered_raw = (row.context or {}).get("first_offered_at")
         if isinstance(offered_raw, str):
             first_offered_at = aware(datetime.fromisoformat(offered_raw))
-        elif queued is not None and queued.dispatch_at is not None:
-            dispatched = queued.dispatch_at
-            first_offered_at = dispatched.replace(tzinfo=UTC) if dispatched.tzinfo is None else dispatched
         row.context = {**(row.context or {}), "first_offered_at": first_offered_at.isoformat()}
         deadline = decision_deadline(row, first_offered_at, settings.short_term_decision_timeout_minutes)
         if datetime.now(tz=UTC) >= deadline:
@@ -784,7 +738,6 @@ async def notify_short_term_signal(
             },
             chat_ids=new_targets,
             reply_markup=markup,
-            skip_delivery_guard=guard_already_verified,
         )
         if new_targets
         else {"status": "PROCESSED", "deliveries": []}
@@ -810,12 +763,6 @@ async def notify_short_term_signal(
             row.notified_at = min(sent_times)
         await session.flush()
     return result
-
-
-async def dispatch_short_term_signals(
-    session: AsyncSession, settings: Settings, signal_ids: list[str]
-) -> list[dict[str, Any]]:
-    return [await notify_short_term_signal(session, settings, signal_id) for signal_id in signal_ids]
 
 
 def _short_term_outcome_text(row: ShortTermSignal, contract: Contract, status: str) -> str:
@@ -1012,7 +959,6 @@ async def retry_failed_deliveries(
                 delivery.status = "CANCELLED"
                 delivery.error = "Notification category disabled"
                 continue
-        skip_guard_in_deliver = False
         if delivery.message_type == "SHORT_TERM_SIGNAL":
             from titan.db.models import ShortTermSignalSubscription
             from titan.modules.short_term.interactive import (
@@ -1063,59 +1009,6 @@ async def retry_failed_deliveries(
                 delivery.status = "CANCELLED"
                 delivery.error = "Entry opportunity expired or no longer new"
                 continue
-            if (signal.context or {}).get("selection_queue_v1") and not interactive_retry:
-                from titan.db.models import ShortTermSelectionCandidate
-                from titan.modules.short_term.delivery_guard import check_candidate_for_delivery
-                from titan.modules.short_term.selection import reserve_direction_slot
-
-                if session.info.get("short_term_market_client") is not None:
-                    # Release the initial read/FOR UPDATE snapshot BEFORE exchange HTTP;
-                    # persist any earlier loop iterations first so rollback loses nothing.
-                    # Capture PKs as plain values before commit/rollback expire ORM state.
-                    signal_pk = str(signal.id)
-                    delivery_pk = int(delivery.id)
-                    await session.commit()
-                    signal = await session.get(ShortTermSignal, signal_pk)
-                    if signal is None:
-                        continue
-                    session.info["delivery_guard_release_before_http"] = True
-                    check = await check_candidate_for_delivery(session, signal)
-                    refreshed_delivery = await session.get(TelegramDelivery, delivery_pk)
-                    if refreshed_delivery is None or refreshed_delivery.status != "FAILED":
-                        continue
-                    delivery = refreshed_delivery
-                else:
-                    signal_pk = str(signal.id)
-                    check = await check_candidate_for_delivery(session, signal)
-                if check == "DEFER":
-                    continue
-                if check == "INVALID":
-                    delivery.status = "CANCELLED"
-                    delivery.error = "Entry no longer actionable before retry"
-                    continue
-                skip_guard_in_deliver = True
-                queued = await session.scalar(
-                    select(ShortTermSelectionCandidate)
-                    .where(ShortTermSelectionCandidate.signal_id == signal_pk)
-                    .with_for_update(skip_locked=True)
-                )
-                if queued is None or queued.state != "DISPATCHED":
-                    continue
-                signal = await session.scalar(
-                    select(ShortTermSignal)
-                    .where(ShortTermSignal.id == signal_pk)
-                    .with_for_update(skip_locked=True)
-                )
-                if signal is None or signal.status != "NEW":
-                    continue
-                if not await reserve_direction_slot(session, queued, signal, wait=False):
-                    continue
-            elif (signal.context or {}).get("selection_queue_v1") and interactive_retry:
-                from titan.db.models import ShortTermSelectionCandidate
-
-                queued = await session.get(ShortTermSelectionCandidate, signal.id)
-                if queued is None or queued.state != "DISPATCHED":
-                    continue
             existing = await _existing_signal_deliveries(session, signal, [int(delivery.chat_id)], wait=False)
             if existing is None:
                 continue  # another transaction owns this contract; retry on the next run
@@ -1227,7 +1120,6 @@ async def retry_failed_deliveries(
             "payload": {k: v for k, v in dict(delivery.payload or {}).items() if not k.startswith("_")},
             "chat_ids": [int(delivery.chat_id)],
             "reply_to_by_chat": ({int(delivery.chat_id): int(reply_to)} if reply_to is not None else None),
-            "skip_delivery_guard": skip_guard_in_deliver,
         }
         # Persist all earlier loop mutations (CANCELLED / subscription expiry) and release
         # every FOR UPDATE + advisory lock before entering _deliver's Telegram HTTP call.
@@ -1287,7 +1179,6 @@ __all__ = [
     "dispatch_anomalies",
     "dispatch_atl_alerts",
     "dispatch_market_conditions",
-    "dispatch_short_term_signals",
     "get_notification_settings",
     "notification_dict",
     "notify_anomaly",

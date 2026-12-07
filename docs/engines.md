@@ -4,13 +4,15 @@ Reviewed against code `67d3dd1`; enablement and production coverage depend on li
 
 ## Short-term scenarios
 
-`modules/short_term` scans a volume-ranked, bounded universe, checks data quality and generates trend-pullback, breakout and momentum LONG/SHORT scenarios with levels, score and reasons. Core trading frames are 1m/3m/5m/15m, with higher frames used for context; actual enabled frames are settings-dependent. Scores are not calibrated probabilities. Selection, expiry, lifecycle, entry guards and dedup are implemented. If stop and target both occur in one OHLC candle, conservative stop-first handling is used where applicable; candle data cannot reveal actual intrabar order.
+`modules/sniper` evaluates structure (swing order flow, BOS/CHOCH, range detection) across 1m/3m/5m/15m with 1h/4h/1d context frames and emits LONG/SHORT scenarios with levels, score and reasons only for setup families whose validation verdict is `VALIDATED` (`sniper/validation.py`). As of 2026-12-07 every family is `REJECTED` (see `DEPLOYMENT_LOG.md`), so the scan persists nothing and dispatches nothing; the path exists for shadow candidate evaluation. `modules/short_term` persists candidates, deduplicates (`sniper:` keys), tracks activation and TP/SL outcomes from subsequent closed candles (stop-first on ambiguous candles), and manages expiry. Scores are not calibrated probabilities.
 
-### BEST and delivery timing
+### Shadow delivery contract
 
-The current selector waits for each fixed five-minute UTC window to close, then ranks eligible LONG and SHORT candidates together: at most three overall, with score and stable tie-breaks, deduplicated by contract/direction. Fewer than three and zero are possible. A shared rolling five-minute reservation also limits dispatch attempts to three and may be more conservative than the fixed-window selection. The selection worker runs every 30 seconds by default; Telegram retry runs every 60 seconds. Thus current behavior is not immediate event-driven finalization or a proven p95<2s delivery SLA. Sending the globally best three of a whole future window before seeing its future candidates is not generally possible; online ranking has a measurable trade-off.
+The sniper engine runs hidden by default: candidates are built and persisted for review but are never sent to Telegram, never sampled for sending, and are not subject to any fixed-window "at most three" dispatch budget (the old five-minute selection queue was removed). `TRADE_SIGNALS` in `telegram.py` remains the hard kill-switch for any signal delivery. Enabling live dispatch requires an explicit owner decision after the validation gates pass.
 
-The default interactive gate has per-chat decisions, a 15-minute decision timeout, entry validation against persisted 1m data and fresh exchange price, and a fixed 24-hour time stop. Entered subscriptions are monitored on a 15-second scheduled cycle; a REST candle is not a complete tick-by-tick feed. Events are persisted for edit/reply delivery. See `interactive.py`, `delivery_guard.py`, and tests for exact edge cases; do not infer guaranteed execution or latency.
+### Interactive gate
+
+The interactive gate machinery (per-chat decisions, 15-minute decision timeout, entry confirmation against persisted 1m data and fresh exchange price, 24-hour time stop, per-user TP/SL monitoring) still exists for owner-approved delivery modes, but shadow sniper signals are never marked `interactive_gate_v1`: nothing is offered, so nothing is sampled. See `interactive.py` and tests for exact edge cases; do not infer guaranteed execution or latency.
 
 ## Historical ATL
 

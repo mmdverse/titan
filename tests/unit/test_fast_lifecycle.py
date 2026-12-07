@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from tests.unit.test_entry_policy_24h import _bar, _candidate
 from tests.unit.test_expanded_engines import _contract
 from titan.db.models import MarketCandle, ShortTermSignal
-from titan.modules.short_term.service import _persist_candidate, update_short_term_lifecycle
+from titan.modules.short_term.service import SetupCandidate, _persist_candidate, update_short_term_lifecycle
 
 
 @pytest.mark.asyncio

@@ -20,7 +20,6 @@ from titan.workers.jobs import (
     run_market_overview,
     run_paper_trading,
     run_short_term_outcomes,
-    run_short_term_selection_and_sweep,
     run_short_term_signals,
     run_strategy_signals,
     score_assets,
@@ -172,14 +171,6 @@ class TitanWorker:
             180,
             cron_second="5,15,25,35,45,55",
             default_seconds=10,
-        )
-        self._add(
-            "short-term-selection",
-            lambda: run_short_term_selection_and_sweep(self.database, self.settings, self.client),
-            30,
-            300,
-            cron_second="12,42",
-            default_seconds=30,
         )
         self._add(
             "asset-scoring",

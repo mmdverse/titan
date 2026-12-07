@@ -535,15 +535,12 @@ async def run_fast_short_term_lifecycle(
     }
 
 
-async def run_short_term_selection_and_sweep(
-    database: Database, settings: Settings, client: ToobitPublicClient
+async def sweep_expired_short_term_decisions(
+    database: Database, settings: Settings
 ) -> dict[str, Any]:
     from titan.modules.short_term.interactive import sweep_expired_decisions
-    from titan.modules.short_term.selection import dispatch_selected
 
-    selection = await dispatch_selected(database, settings, client=client)
-    sweep = await sweep_expired_decisions(database, settings)
-    return {"selection": selection, "decision_sweep": sweep}
+    return await sweep_expired_decisions(database, settings)
 
 
 async def run_short_term_outcomes(database: Database, settings: Settings) -> dict[str, Any]:
@@ -571,11 +568,13 @@ async def run_short_term_signals(
 
     lifecycle_notifications = await dispatch_pending_lifecycle_events(database, settings)
 
-    result = await scan_short_term_market(database, settings, timeframes=timeframes, queue_selection=True)
+    result = await scan_short_term_market(database, settings, timeframes=timeframes)
+    sweep = await sweep_expired_short_term_decisions(database, settings)
     notifications = result.get("notifications", [])
     summary = {
         key: value for key, value in result.items() if key not in {"reports", "signal_ids", "notifications"}
     }
+    summary["decision_sweep"] = sweep
     summary["lifecycle"] = {key: value for key, value in lifecycle.items() if key != "transitions"}
     summary["lifecycle"]["notifications"] = lifecycle_notifications
     summary["notifications"] = {

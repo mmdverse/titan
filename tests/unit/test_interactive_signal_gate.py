@@ -18,8 +18,6 @@ from titan.db.models import (
     Exchange,
     MarketCandle,
     NotificationSetting,
-    ShortTermSelectionCandidate,
-    ShortTermSelectionWindow,
     ShortTermSignal,
     ShortTermSignalSubscription,
     TelegramDelivery,
@@ -27,7 +25,6 @@ from titan.db.models import (
 from titan.db.session import Database
 from titan.modules.notifications import telegram
 from titan.modules.notifications.bot import TelegramCommandBot
-from titan.modules.short_term.engine import SetupCandidate
 from titan.modules.short_term.interactive import (
     aware,
     dispatch_interactive_events,
@@ -40,7 +37,7 @@ from titan.modules.short_term.interactive import (
     signal_keyboard,
     sweep_expired_decisions,
 )
-from titan.modules.short_term.service import _persist_candidate, update_short_term_lifecycle
+from titan.modules.short_term.service import SetupCandidate, _persist_candidate, update_short_term_lifecycle
 
 
 def _candidate(now: datetime, direction: str = "LONG") -> SetupCandidate:
@@ -170,7 +167,6 @@ async def _seed_offered_signal(
         await session.flush()
         signal.context = {
             **signal.context,
-            "selection_queue_v1": True,
             "first_offered_at": offered.isoformat(),
         }
         bar_start = minute_floor(now - timedelta(minutes=5))
@@ -190,21 +186,6 @@ async def _seed_offered_signal(
                     is_closed=True,
                 )
             )
-        # Use an isolated historical 5m window so we never mark the live wall-clock window
-        # CLOSED (which selection tests running in the same minute legitimately enqueue into).
-        wstart = (now - timedelta(days=30)).replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
-        if await session.get(ShortTermSelectionWindow, wstart) is None:
-            session.add(ShortTermSelectionWindow(window_start=wstart, status="CLOSED"))
-            await session.flush()
-        session.add(
-            ShortTermSelectionCandidate(
-                signal_id=signal.id,
-                window_start=wstart,
-                discovered_at=offered,
-                state="DISPATCHED",
-                dispatch_at=offered,
-            )
-        )
         for chat in chats:
             session.add(
                 TelegramDelivery(
@@ -785,17 +766,8 @@ async def test_postgres_interactive_migration_indexes_and_concurrent_click_idemp
             assert entered == 1
     finally:
         if sid is not None:
-            wstart = (now - timedelta(days=30)).replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
             async with db.session() as session:
-                await session.execute(
-                    text("DELETE FROM short_term_selection_candidates WHERE signal_id = :sid"),
-                    {"sid": sid},
-                )
                 await session.execute(text("DELETE FROM short_term_signals WHERE id = :sid"), {"sid": sid})
-                await session.execute(
-                    text("DELETE FROM short_term_selection_windows WHERE window_start = :ws"),
-                    {"ws": wstart},
-                )
         await db.dispose()
 
 
