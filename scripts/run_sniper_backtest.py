@@ -25,6 +25,7 @@ DETECTORS = {
     "BREAKOUT_RETEST": detect_breakout_retest,
     "FAILED_BREAKOUT": detect_failed_breakout,
     "BASELINE_TREND_SHORT": None,  # sentinel, see baseline_short()
+    "BASELINE_TREND_LONG": None,   # sentinel, see baseline_long()
 }
 
 
@@ -40,6 +41,31 @@ def load(path: str) -> dict[str, pd.DataFrame]:
         frame = frame[["open", "high", "low", "close", "volume", "quote_volume"]].astype(float)
         out[symbol] = frame
     return out
+
+
+def baseline_long(frame, states, index):
+    """Baseline: any bull signal bar in UP structure, RR>=4 with ATR-based exits."""
+    from decimal import Decimal
+
+    from titan.modules.sniper.setups import SetupSignal, _bull_signal_bar, _net_rr
+
+    st = states[index]
+    if st.trend != "UP":
+        return None
+    o = float(frame["open"].iloc[index])
+    h = float(frame["high"].iloc[index])
+    lo = float(frame["low"].iloc[index])
+    c = float(frame["close"].iloc[index])
+    if not _bull_signal_bar(o, h, lo, c):
+        return None
+    atr = float((frame["high"] - frame["low"]).iloc[max(0, index - 14):index + 1].mean())
+    entry = Decimal(str(h + 1e-12))
+    stop = Decimal(str(lo - atr * 0.25))
+    target = entry + Decimal(str(atr * 4.5))
+    net = _net_rr(entry, stop, target)
+    if net < Decimal("4.0"):
+        return None
+    return SetupSignal("BASELINE_TREND_LONG", "LONG", index, entry, stop, target, net, ("baseline",))
 
 
 def baseline_short(frame, states, index):
@@ -109,9 +135,12 @@ def main() -> None:
             for name, det in DETECTORS.items():
                 for i in range(60, len(frame)):
                     if det is None:
-                        if direction != "SHORT":
+                        if name == "BASELINE_TREND_SHORT" and direction == "SHORT":
+                            sig = baseline_short(frame, states, i)
+                        elif name == "BASELINE_TREND_LONG" and direction == "LONG":
+                            sig = baseline_long(frame, states, i)
+                        else:
                             continue
-                        sig = baseline_short(frame, states, i)
                     else:
                         sig = det(frame, states, i, direction=direction)
                     if sig is None:

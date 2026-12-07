@@ -44,6 +44,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
     parser.add_argument("--timeframe", required=True)
+    parser.add_argument("--k", type=int, default=2)
     args = parser.parse_args()
 
     df = pd.read_csv(args.data, compression="gzip" if args.data.endswith(".gz") else "infer")
@@ -54,8 +55,8 @@ def main() -> None:
         frames[symbol] = f[["open", "high", "low", "close", "volume", "quote_volume"]].astype(float)
 
     fold_trades: dict[tuple[str, str, int], list] = defaultdict(list)
-    contract_net: dict[str, float] = defaultdict(float)
-    contract_n: dict[str, int] = defaultdict(int)
+    contract_net: dict[tuple[str, str], float] = defaultdict(float)
+    contract_n: dict[tuple[str, str], int] = defaultdict(int)
     funnel: dict[str, int] = defaultdict(int)
 
     for symbol, frame in frames.items():
@@ -63,7 +64,7 @@ def main() -> None:
             continue
         n = len(frame)
         edges = [int(n * q) for q in (0, 1 / 3, 2 / 3, 1)]
-        states = evaluate_structure(frame, k=2)
+        states = evaluate_structure(frame, k=args.k)
         for i in range(60, n):
             st = states[i]
             funnel["bars"] += 1
@@ -72,9 +73,9 @@ def main() -> None:
             funnel["trend_down"] += 1
             o = float(frame["open"].iloc[i])
             h = float(frame["high"].iloc[i])
-            l = float(frame["low"].iloc[i])
+            lo = float(frame["low"].iloc[i])
             c = float(frame["close"].iloc[i])
-            if c < o and (h - c) / max(h - l, 1e-12) >= 0.6:
+            if c < o and (h - c) / max(h - lo, 1e-12) >= 0.6:
                 funnel["bear_signal_bar"] += 1
         for direction in ("LONG", "SHORT"):
             for name, det in DETECTORS.items():
@@ -87,9 +88,9 @@ def main() -> None:
                     if trade is None:
                         continue
                     fold_trades[(name, direction, fold)].append(trade)
-                    if name == "BREAKOUT_RETEST" and direction == "SHORT":
-                        contract_net[symbol] += trade.r_multiple
-                        contract_n[symbol] += 1
+                    if name == "BREAKOUT_RETEST":
+                        contract_net[(symbol, direction)] += trade.r_multiple
+                        contract_n[(symbol, direction)] += 1
 
     print(f"timeframe={args.timeframe} symbols={len(frames)}")
     print("=== folds ===")
@@ -97,18 +98,20 @@ def main() -> None:
     for (name, direction, fold), trades in sorted(fold_trades.items()):
         out[f"{name}|{direction}"][f"fold{fold + 1}"] = metrics(trades)
     print(json.dumps(out, indent=2))
-    print("=== BREAKOUT_RETEST SHORT per-contract ===")
-    if contract_net:
-        net = np.array(list(contract_net.values()))
-        ns = np.array(list(contract_n.values()))
-        print(json.dumps({
-            "contracts": int(len(net)),
-            "contracts_profitable": int((net > 0).sum()),
-            "net_r_mean": float(net.mean()),
-            "net_r_median": float(np.median(net)),
-            "net_r_std": float(net.std()),
-            "trades_per_contract_median": float(np.median(ns)),
-        }, indent=2))
+    for direction in ("LONG", "SHORT"):
+        print(f"=== BREAKOUT_RETEST {direction} per-contract ===")
+        nets = [v for (s_, d_), v in contract_net.items() if d_ == direction]
+        ns = [contract_n[(s_, d_)] for s_, d_ in [(s_, d_) for (s_, d_) in contract_net if d_ == direction]]
+        if nets:
+            net = np.array(nets)
+            print(json.dumps({
+                "contracts": int(len(net)),
+                "contracts_profitable": int((net > 0).sum()),
+                "net_r_mean": float(net.mean()),
+                "net_r_median": float(np.median(net)),
+                "net_r_std": float(net.std()),
+                "trades_per_contract_median": float(np.median(ns)) if ns else 0,
+            }, indent=2))
     print("=== H2 funnel (SHORT) ===")
     print(json.dumps(dict(funnel), indent=2))
 
