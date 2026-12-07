@@ -165,3 +165,14 @@
   - گیت هفتگی همچنان binding است: در رژیم bear سکوت صحیح است؛ universe بزرگ‌تر فقط در رژیم UP سیگنال بیشتر می‌دهد (میانگین تاریخی ~۱۸/هفته برای all در مقابل ~۷٫۶ برای top-50).
 - گزارش‌ها (commit‌های `43ff022`, `882e0a8`, `e618668`, `3a3972f`, `96611bf`): تصحیح ادعای funding در §C (مجموعهٔ گیت‌شده ~1.24–1.29 PF، fold2 حاشیه‌ای، نه ≥1.26)؛ فرکانس خانوادهٔ VALIDATED ~۷٫۶/هفته؛ همهٔ کاندیدهای فرکانس v3 رد شدند (MOMENTUM_V2، COMPRESSION_V2، 4h BREAKOUT_RETEST flip)؛ PULLBACK_V2 مثبت ولی n=9–13/fold ⇒ فقط پژوهش.
 - prod main اکنون `882e0a8` (فقط docs/scripts؛ image همچنان `titan-worker:5e26936`).
+
+## 2026-12-07 — موتور شکار روز (DAYHUNT_IGNITION v1) راه‌اندازی شد؛ ارسال خاموش (اعتبارسنجی رد شد)
+
+- دستور مالک: «پروژهٔ شکار ۱۰–۲۰ درصدی‌ها را شروع کن؛ روی همین ربات باشد؛ در ⚙️ تنظیمات دکمهٔ «🏹 موتور شکار روز» که آن موتور را روشن می‌کند.»
+- تغییر کد (`dbe67df`، main): ماژول `titan/modules/dayhunt/` (detector + service)؛ جدول تک‌ردیفی `day_hunt_settings` (migration `b3c4d5e6f7a8`، **enabled=false**)؛ job ساعتی `day-hunt-signals` (:19:41)؛ دکمهٔ admin-only در تنظیمات تلگرام (`cb:toggle:dayhunt`)؛ انتهای API: `/day-hunt/settings` GET/PUT؛ گیت اعتبارسنجی بدون تغییر: ارسال فقط برای برش‌های VALIDATED — هیچ برش DAYHUNT_IGNITION اعتبار ندارد ⇒ **روشن‌کردن دکمه یعنی اسکن فعال و صفر پیام تلگرام** تا اعتبارسنجی روبه‌جلو + تأیید مالک.
+- بکاپ قبل از migration: `/opt/titan/backups/pre-dayhunt-202612071758.dump` (pg_dump -Fc، 468MB، sha256 `ae6e7f78...`)؛ `alembic upgrade head`: `d9e1f2a3b4c5 → b3c4d5e6f7a8`؛ image `titan-worker:dbe67df`؛ worker healthy (restartcount=0، OOM=false)؛ جاب در `worker_started` دیده شد.
+- راستی‌آزمایی زنده: DISABLED path ⇒ `{status: DISABLED}`؛ enabled موقت (~۲ دقیقه، برگشت به false): اسکن کامل ۵۱۳ قرارداد در ~۸ ثانیه، ۰ خطا، ۰ سیگنال، ۰ ارسال؛ state نهایی `enabled=false` (تأیید شد).
+- اعتبارسنجی v1 (`scripts/dayhunt_research_v1.py`، دادهٔ ۵۲۸ قرارداد 1d، گیت هفتگی causal، برش‌های time-based A/B/C): LONG gated A 2.95(n=5)/B 3.16(n=12)/**C 0.65(n=80)**؛ LONG ungated C **1.03**(n=485)؛ SHORT gated C 0.59؛ SHORT ungated C 0.67؛ per-contract مدیانه −1.0. **رد کامل.** تشخیص: v1 خرید-پس-از-اشتعال است (خریدِ حرکت پس از وقوع) — برای حرکات ۱۰–۲۰٪ روزانه دیر است؛ دادهٔ intraday ناکافی است (1h از 2026-09-30).
+- فقط با پک «داکاندید جدید + باتری کامل + تأیید کتبی مالک» هر برش DAYAUNT به VALIDATED می‌رسد؛ گیت‌ها را برای این منظور ضعیف نکنید.
+- rollback: image قبلی `5e26936` (یا حذف دکمه با revert `dbe67df`)؛ حذف جدول با `alembic downgrade -1` (بعد از بکاپ)؛ حذف `TITAN_SHORT_TERM_MAX_CONTRACTS` نامربوط.
+- گزارش‌ها: `docs/engines.md` (بخش Day Hunt)، `docs/reports/2026-12-07-sniper-backtest_FA.md` (تازه‌سازی ششم)، research v1 ثبت شد.
