@@ -1,24 +1,22 @@
 """Validate BREAKOUT_RETEST LONG (weekly UP gate) on the FULL exported universe,
 split by live-universe membership: top-50 (validated sample) vs ranks 51-100 (live tail)."""
 import json
-import sys
 from collections import defaultdict
+from importlib.util import module_from_spec, spec_from_file_location
 
 import numpy as np
 import pandas as pd
-
-sys.path.insert(0, "/home/user/titan")
-import importlib.util
-
-spec = importlib.util.spec_from_file_location("sniper_v3", "/home/user/titan/scripts/sniper_research_v3.py")
-v3 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(v3)
 
 from titan.modules.sniper.harness import simulate
 from titan.modules.sniper.setups import detect_breakout_retest
 from titan.modules.sniper.structure import evaluate_structure
 
+spec = spec_from_file_location("sniper_v3", "/home/user/titan/scripts/sniper_research_v3.py")
+v3 = module_from_spec(spec)
+spec.loader.exec_module(v3)
+
 frames = v3.load("/home/user/titan/data/candles_1d_all.csv.gz")
+ERAS = v3.ERAS
 print("contracts with 1d data:", len(frames))
 
 tickers = pd.read_csv("/home/user/titan/data/tickers_snapshot.csv")
@@ -29,12 +27,10 @@ top100 = set(ranked[:100])
 tail = top100 - top50
 print("top50 with data:", len(top50 & set(frames)), "| ranks 51-100 with data:", len(tail & set(frames)))
 
-# original validated export symbol set
-orig = pd.read_csv("/home/user/titan/data/candles_1d.csv.gz", compression="gzip", usecols=["symbol"])["symbol"].unique().tolist()
-print("original validated set size:", len(orig))
+orig = pd.read_csv("/home/user/titan/data/candles_1d.csv.gz", compression="gzip", usecols=["symbol"])
+print("original validated set size:", len(orig["symbol"].unique()))
 
 groups = {"top50": top50, "tail51_100": tail, "all": set(frames)}
-ERAS = v3.ERAS
 
 for gname, gset in groups.items():
     fold_trades = defaultdict(list)
@@ -71,9 +67,10 @@ for gname, gset in groups.items():
     for label, _, _ in ERAS:
         print(f"era_{label}: ", json.dumps(v3.metrics(era_trades[label])))
     nets = np.array(list(contract_net.values()))
+    profitable = int((nets > 0).sum()) if len(nets) else 0
     print("per-contract:", json.dumps({
         "contracts": int(len(nets)),
-        "profitable": int((nets > 0).sum()) if len(nets) else 0,
+        "profitable": profitable,
         "mean": round(float(nets.mean()), 2) if len(nets) else 0.0,
         "median": round(float(np.median(nets)), 2) if len(nets) else 0.0,
     }))
