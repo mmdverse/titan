@@ -24,6 +24,7 @@ DETECTORS = {
     "H2_PULLBACK": detect_h2_pullback,
     "BREAKOUT_RETEST": detect_breakout_retest,
     "FAILED_BREAKOUT": detect_failed_breakout,
+    "BASELINE_TREND_SHORT": None,  # sentinel, see baseline_short()
 }
 
 
@@ -39,6 +40,35 @@ def load(path: str) -> dict[str, pd.DataFrame]:
         frame = frame[["open", "high", "low", "close", "volume", "quote_volume"]].astype(float)
         out[symbol] = frame
     return out
+
+
+def baseline_short(frame, states, index):
+    """Baseline: any bear signal bar in DOWN structure, RR>=4 with ATR-based exits.
+
+    No BOS/retest context filters. Isolates the added value of the
+    breakout-retest context vs plain trend shorting.
+    """
+    from decimal import Decimal
+
+    from titan.modules.sniper.setups import SetupSignal, _bear_signal_bar, _net_rr
+
+    st = states[index]
+    if st.trend != "DOWN":
+        return None
+    o = float(frame["open"].iloc[index])
+    h = float(frame["high"].iloc[index])
+    lo = float(frame["low"].iloc[index])
+    c = float(frame["close"].iloc[index])
+    if not _bear_signal_bar(o, h, lo, c):
+        return None
+    atr = float((frame["high"] - frame["low"]).iloc[max(0, index - 14):index + 1].mean())
+    entry = Decimal(str(lo - 1e-12))
+    stop = Decimal(str(h + atr * 0.25))
+    target = entry - Decimal(str(atr * 4.5))
+    net = _net_rr(entry, stop, target)
+    if net < Decimal("4.0"):
+        return None
+    return SetupSignal("BASELINE_TREND_SHORT", "SHORT", index, entry, stop, target, net, ("baseline",))
 
 
 def metrics(trades: list) -> dict:
@@ -78,7 +108,12 @@ def main() -> None:
             states = evaluate_structure(frame, k=2)
             for name, det in DETECTORS.items():
                 for i in range(60, len(frame)):
-                    sig = det(frame, states, i, direction=direction)
+                    if det is None:
+                        if direction != "SHORT":
+                            continue
+                        sig = baseline_short(frame, states, i)
+                    else:
+                        sig = det(frame, states, i, direction=direction)
                     if sig is None:
                         continue
                     total_signals += 1
