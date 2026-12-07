@@ -31,11 +31,16 @@ def metrics(trades: list) -> dict:
         return {"n": 0}
     wins, losses = rs[rs > 0], rs[rs <= 0]
     gp, gl = wins.sum(), -losses.sum()
+    holds = np.array([max((t.exit_time - t.entry_time).total_seconds(), 0) for t in trades]) / 86400.0
+    timeouts = sum(1 for t in trades if t.outcome == "TIMEOUT")
     return {
         "n": int(len(rs)),
         "win_rate": float((rs > 0).mean()),
         "profit_factor": float(gp / gl) if gl > 0 else float("inf"),
         "expectancy_r": float(rs.mean()),
+        "avg_hold_days": float(holds.mean()),
+        "p90_hold_days": float(np.percentile(holds, 90)),
+        "timeout_rate": float(timeouts / len(rs)),
         "total_r": float(rs.sum()),
     }
 
