@@ -71,9 +71,7 @@ ADMIN_COMMANDS = {
     "notify",
 }
 
-HELP_TEXT = """سلام رفیق! من تایتانم 🤖
-
-بیا یه نگاهی بندازیم:
+HELP_TEXT = """بیا یه نگاهی بندازیم:
 /status — اوضاع ربات
 /market — اوضاع بازار
 /short — سیگنال‌های کوتاه‌مدت
@@ -423,7 +421,7 @@ class TelegramCommandBot:
             await self.edit_message_text(
                 chat_id,
                 message_id,
-                "🤖 سلام رفیق! منوی تایتان اینجاست.\nچی می‌خوای ببینی؟",
+                "منوی تایتان",
                 reply_markup=self._main_menu_markup(),
             )
             return
@@ -596,7 +594,7 @@ class TelegramCommandBot:
         if command in {"start", "help", "menu"}:
             await self.send_message(
                 chat_id,
-                "🤖 سلام رفیق! منوی تایتان اینجاست.\nچی می‌خوای ببینی؟",
+                "منوی تایتان",
                 reply_markup=self._main_menu_markup(),
             )
             return
