@@ -211,44 +211,37 @@ async def _prune_candles_pg(
 ) -> int:
     if not cutoffs:
         return 0
-    await session.execute(
-        text(
-            "CREATE TEMP TABLE IF NOT EXISTS _ret_candle_cutoffs ("
-            "contract_id BIGINT PRIMARY KEY, cutoff TIMESTAMPTZ NOT NULL) ON COMMIT PRESERVE ROWS"
-        )
+    # Inline VALUES join instead of a session-local TEMP TABLE. After ``commit()`` the pool may
+    # hand out a *different* connection, where a TEMP TABLE is invisible, and the mandatory
+    # cleanup in ``finally`` then ran on an aborted transaction and masked the real error
+    # (production retention failures on 2026-12-06/07 were this exact chain). Both column
+    # positions are cast explicitly because untyped ``text()`` params arrive as text.
+    values_sql = ", ".join(
+        f"(CAST(:cid_{i} AS bigint), CAST(:cut_{i} AS timestamptz))" for i in range(len(cutoffs))
     )
-    await session.execute(text("TRUNCATE _ret_candle_cutoffs"))
+    params: dict[str, Any] = {"tf": timeframe, "batch_size": batch_size}
+    for i, (cid, cutoff) in enumerate(cutoffs):
+        params[f"cid_{i}"] = cid
+        params[f"cut_{i}"] = cutoff
     try:
-        for start in range(0, len(cutoffs), 1000):
-            chunk = cutoffs[start : start + 1000]
-            values_sql = ", ".join(f"(:cid_{i}, :cut_{i})" for i in range(len(chunk)))
-            params: dict[str, Any] = {}
-            for i, (cid, cutoff) in enumerate(chunk):
-                params[f"cid_{i}"] = cid
-                params[f"cut_{i}"] = cutoff
-            await session.execute(
-                text(f"INSERT INTO _ret_candle_cutoffs (contract_id, cutoff) VALUES {values_sql}"),
-                params,
-            )
-        await session.commit()
-
         total = 0
         while True:
             result = await session.execute(
                 text(
-                    """
+                    f"""
                     DELETE FROM market_candles mc
                     WHERE mc.id IN (
                         SELECT mc2.id
                         FROM market_candles mc2
-                        JOIN _ret_candle_cutoffs c ON c.contract_id = mc2.contract_id
+                        JOIN (VALUES {values_sql}) AS c(contract_id, cutoff)
+                            ON c.contract_id = mc2.contract_id
                         WHERE mc2.timeframe = :tf
                           AND mc2.open_time < c.cutoff
                         LIMIT :batch_size
                     )
                     """
                 ),
-                {"tf": timeframe, "batch_size": batch_size},
+                params,
             )
             count = getattr(result, "rowcount", 0) or 0
             total += count
@@ -256,8 +249,10 @@ async def _prune_candles_pg(
             if count < batch_size:
                 return total
     finally:
-        await session.execute(text("DROP TABLE IF EXISTS _ret_candle_cutoffs"))
-        await session.commit()
+        # The loop leaves no temp objects behind; only guarantee the pool never sees a
+        # failed transaction. Any in-flight exception propagates unchanged.
+        if session.in_transaction():
+            await session.rollback()
 
 
 async def _prune_candles(
