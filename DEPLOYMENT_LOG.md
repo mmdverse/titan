@@ -176,3 +176,14 @@
 - فقط با پک «داکاندید جدید + باتری کامل + تأیید کتبی مالک» هر برش DAYAUNT به VALIDATED می‌رسد؛ گیت‌ها را برای این منظور ضعیف نکنید.
 - rollback: image قبلی `5e26936` (یا حذف دکمه با revert `dbe67df`)؛ حذف جدول با `alembic downgrade -1` (بعد از بکاپ)؛ حذف `TITAN_SHORT_TERM_MAX_CONTRACTS` نامربوط.
 - گزارش‌ها: `docs/engines.md` (بخش Day Hunt)، `docs/reports/2026-12-07-sniper-backtest_FA.md` (تازه‌سازی ششم)، research v1 ثبت شد.
+
+## 2026-12-07 — ATL deep-debug + READY ترکیبی + replay suppression (به دستور مالک)
+
+- **دو استک دیپلوی (کد فقط، بدون migration):** `afad4c1` (اصلاحات موتور ATL + `listed_at` از `launchTime` + replay suppression + READY ترکیبی + provisional expiry + ۱m-gap isolation + re-eval PARTIAL→READY خودکار) و `775a10c` (برداشتن override هاردکدی `batch_size=15` در `workers/runner.py` — مقدار مؤثر ۱۵ → ۶۰؛ throughput واقعی ≈ ۲× ≈ ۳۰ قرارداد/دقیقه با back-pressure سالم).
+- **ایمیج‌ها:** `titan-worker:afad4c1` و `titan-worker:775a10c` build شدند؛ `.env` → `TITAN_IMAGE_TAG=775a10c`؛ worker healthy (restartcount=0) بعد از هر دو recreate؛ جاب `atl-monitor` در `worker_started` دیده شد.
+- **بکاپ‌ها:** `/opt/backups/pre-atlfix-20261207T221529Z.dump` (۴۷۴MB، sha256 `7d6a1161…`، `pg_restore --list`=۴۶۷ entries)؛ `/opt/titan-backups/env.pre-atlfix-20261207T222029Z` و `env.pre-atlfix2-20261207T223723Z` (mode 600/700).
+- **`ATL_ALERTS`:** قبل از دیپلوی خاموش (تأیید `enabled=false` با query)؛ بعد از تأیید سالم‌بودن `enabled=true` (تأیید با RETURNING). هیچ هشدار replay ارسال نشد؛ deliveries از recreate: ۰.
+- **تأیید موتور ATL:** READY=۲۷۹ (بود ۰) — ۲۴۴ EXCHANGE_HISTORY_EXHAUSTED + ۳۵ COMPLETE_FROM_LISTING؛ replay suppression اثبات شد (۰ ارسال)؛ fingerprint adopt-forward بدون ریست تاریخچه (fp_migrated ۱۰۵+)؛ ingest سالم بود (۱m تازه تا ۲۲:۳۳).
+- **تست محلی:** ۱۵/۱۵ تست ATL؛ ۲۳۰ passed/۹ skipped کل suite (baseline ۲۲۲/۹)؛ ruff صرفاً روی فایل‌های تغییرکرده سبز.
+- **بدون anti-spam طبق تصمیم مالک:** زنجیرهٔ تأیید ۰.۲۵٪ باقی است (تا ~۱۴ پیام/قرارداد/ساعت در ریزش‌ها ممکن است).
+- **بازگشت سریع:** `TITAN_IMAGE_TAG=dbe67df` + `docker compose up -d worker` (rollback کد/ایمیج است؛ migration اجرا نشده)؛ بازگردانی env از بکاپ‌های بالا.

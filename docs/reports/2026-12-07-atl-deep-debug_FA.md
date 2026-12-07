@@ -107,5 +107,13 @@
 - READY برای ۴۱۵ قرارداد با نبود listing رسمی، ادعای «از زمان لیستینگ» **نمی‌کند**؛ متن پیام تفاوت را نشان می‌دهد.
 - anti-footgun: replay horizon=۳۰ دقیقه؛ حلقهٔ بزرگ‌تر از آن ارسال می‌شود ولی زنجیره‌ای نمی‌شود.
 
-### دیپلوی (پس از این بخش به‌روز می‌شود)
-اجرا شد: بکاپ pg_dump · خاموشی `ATL_ALERTS` · ff-merge به `/opt/titan` · build ایمیج `titan-worker:<sha>` · recreate · بررسی سلامت · فعال‌سازی مجدد `ATL_ALERTS`. نتایج در بخش بعدی.
+### دیپلوی — انجام و تأیید شد (۲۰۲۶-۱۲-۰۷ ۲۲:۲۰–۲۲:۴۰ UTC)
+
+- بکاپ پیش از هر تغییر: `/opt/backups/pre-atlfix-20261207T221529Z.dump` (pg_dump -Fc، ۴۷۴MB، sha256 `7d6a116103336c15afc8af2618b809f4198a8a06300b2f4d962f9e58d7dbbfb4`، ۴۶۷ TOC entry در `pg_restore --list` تأیید شد؛ فایل ۰بایتی تصادفیِ تلاش اول حذف شد). بکاپ‌های env: `env.pre-atlfix-20261207T222029Z` و `env.pre-atlfix2-20261207T2237xxZ` در `/opt/titan-backups/` (mode 600).
+- `ATL_ALERTS` قبل از اولین ری‌استارت خاموش و بعد از تأیید سالم‌بودن دوباره روشن شد. **هیچ هشدار replay به تلگرام نرفت** (deliveries از recreate تا کنون: ۰؛ ۱۶ تحویل `ATL_ALERT` جدید بین ۱۹:۱۵ تا ۲۲:۰۵ همه FRESH و قبل از خاموشی بودند؛ زنجیرهٔ ۰.۲۵٪ طبق خواست شما فعال ماند).
+- Stack ۱: `afad4c1` (کد اصلی اصلاح) → ایمیج `titan-worker:afad4c1` → worker healthy (restart=0)؛ DB-migration لازم نبود (همهٔ تغییرات در لایهٔ کد + re-eval خودکار PARTIAL→READY در همان اولین اسکن زنده).
+- Stack ۲: کشف یک لایهٔ پنهان — `workers/runner.py` هاردکدی `batch_size=15` پاس می‌داد ⇒ مؤثر ≈ ۱۵ قرارداد/دقیقه (چرخش ~۳۴ دقیقه) و `docs/operations.md` «۱۵» درست بود نه کد. override برداشته شد (تک-منبع حقیقت = امضای تابع، ۶۰)؛ ایمیج `titan-worker:775a10c` build+recreate؛ worker healthy (restart=0). **throughput مؤثر ۱۵ → ~۳۰ قرارداد/دقیقه** (یک بچ ۶۰تایی ≈ ۲ دقیقه؛ tickهای بعدی به‌دلیل `max_instances=1` skip می‌شوند — back-pressure سالم است). **هم‌وقت ingest سالم ماند** (آخرین کندل ۱m بسته‌شده ۲۲:۳۳؛ ۴۸۱ کندل ۱m در ۳ دقیقهٔ اخیر؛ ۱۰۲۶ تیکر تازه در ۲ دقیقه).
+  - تصحیح صادقانه: ادعای اولیه «بات بچ ۶۰ چرخش ≈ ۹ دقیقه» اشتباه بود؛ گلوگاه هزینهٔ ~۲ ثانیه‌ای پِر contract اسکن است؛ ۶۰+ back-pressure+skip یعنی ~۳۰/min مؤثر. برای عبور جدی‌تر باید خود اسکن بهینه شود (debt).
+- تأیید نهایی روی پروداکشن: `atl-monitor` هر دقیقه «executed successfully»؛ **`READY=۲۷۹`** (قبل از امروز ۰) — ۲۴۴×`EXCHANGE_HISTORY_EXHAUSTED` + ۳۵×`COMPLETE_FROM_LISTING`؛ ۲۳۴ قرارداد همچنان PARTIAL (۷ تای آن‌ها با gap واقعی ۱d درست PARTIAL ماندند؛ بقیه هنوز در صف چرخش/نیازمند launchTime)؛ `reevaluated=۲۷۹`؛ replay-flagged alerts: ۰؛ alerts جدید از recreate: ۰؛ deliveries از recreate: ۰؛ fp_migrated: ۱۰۵+ (adopt-forward بدون ریست تاریخچه).
+- **READY هرگز این ادعا را نمی‌کند که «از لیستینگ تأیید شده» مگر برای قراردادهایی که `launchTime` دارند (۹۸ عدد)**؛ برای بقیه متن پیام می‌گوید «تاریخچه تا مرز داده‌های صرافی پیموده شد (لیستینگ تأیید نشده)».
+- اگر cadence مؤثر ۳۰/min روی این باکس ۱vCPU مشکل‌ساز شد، `batch_size` را به ۱۵ برگردانید (یک خط در `jobs.py`) + ری‌بیلد ایمیج.
