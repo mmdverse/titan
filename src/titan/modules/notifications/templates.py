@@ -322,11 +322,19 @@ def atl_message(
     timeframe: str,
     tick_size: Any = None,
     penetration_low: Any = None,
+    verification_reason: str | None = None,
 ) -> str:
     def fmt(value: Any) -> str:
         return price_with_tick(value, tick_size)
 
-    if history_complete:
+    exhausted_boundary = history_complete and verification_reason == "EXCHANGE_HISTORY_EXHAUSTED"
+    if exhausted_boundary:
+        history_label = (
+            f"تاریخچه تا مرز داده‌های صرافی پیموده شد (از: {timestamp_fa(history_first_at)}؛ "
+            "لیستینگ تأیید نشده)"
+        )
+        floor_label = "کف تاریخچهٔ صرافی"
+    elif history_complete:
         history_label = f"تاریخچه بررسی‌شده از: {timestamp_fa(history_first_at)}"
         floor_label = "کف تاریخی"
     else:
@@ -335,7 +343,9 @@ def atl_message(
         floor_label = "پایین‌ترین قیمت در داده‌های موجود"
     if event_type == "ATL_NEAR":
         title = (
-            "🔻 قیمت داره به کف تاریخی نزدیک می‌شه"
+            "🔻 قیمت داره به کف تاریخچهٔ صرافی نزدیک می‌شه"
+            if exhausted_boundary
+            else "🔻 قیمت داره به کف تاریخی نزدیک می‌شه"
             if history_complete
             else "🔻 قیمت به پایین‌ترین سطح داده‌های موجود نزدیک می‌شه"
         )
@@ -364,7 +374,9 @@ def atl_message(
         )
     elif event_type == "ATL_POTENTIAL_BREAK":
         title = (
-            "🟡 شاید کف تاریخی شکسته باشه"
+            "🟡 شاید کف تاریخچهٔ صرافی شکسته باشه"
+            if exhausted_boundary
+            else "🟡 شاید کف تاریخی شکسته باشه"
             if history_complete
             else "🟡 قیمت زیر پایین‌ترین سطح داده‌های موجود رفته"
         )
@@ -393,7 +405,9 @@ def atl_message(
         except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
             pass
         title = (
-            "🚨 کف تاریخی جدید (ATL) ثبت شد"
+            "🚨 پایین‌ترین قیمت جدید در تاریخچهٔ صرافی ثبت شد"
+            if exhausted_boundary
+            else "🚨 کف تاریخی جدید (ATL) ثبت شد"
             if history_complete
             else "🚨 پایین‌ترین قیمت جدید توی داده‌های موجود ثبت شد"
         )

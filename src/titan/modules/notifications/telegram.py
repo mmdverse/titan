@@ -428,6 +428,9 @@ async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: 
         timeframe=row.timeframe,
         tick_size=contract.tick_size,
         penetration_low=(row.details or {}).get("penetration_low"),
+        # ATL has no score; the category min_score is intentionally NOT applied here.
+        # Tell the operator exactly which verification path produced this alert.
+        verification_reason=(row.details or {}).get("history_completeness_reason"),
     )
     result = await _deliver(
         session,

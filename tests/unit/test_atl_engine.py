@@ -212,7 +212,9 @@ async def test_unconfirmed_breach_is_distinct_and_deduplicated(database) -> None
         event_rows = (await session.scalars(select(ATLAlert))).all()
         assert len(event_rows) == 1
         assert event_rows[0].event_type == "ATL_POTENTIAL_BREAK"
-        assert event_rows[0].history_is_complete is False
+        # combined READY rule: exhausted exchange history without listing date verifies the boundary
+        assert event_rows[0].history_is_complete is True
+        assert event_rows[0].details["history_completeness_reason"] == "EXCHANGE_HISTORY_EXHAUSTED"
 
 
 @pytest.mark.asyncio
@@ -250,3 +252,249 @@ async def test_atl_history_retries_after_temporary_api_unavailability(database) 
         assert failed["status"] == "HISTORY_UNAVAILABLE"
         assert retried["status"] == "BOOTSTRAPPING"
         assert retried["atl"] == Decimal("20")
+
+
+@pytest.mark.asyncio
+async def test_exhausted_history_without_listing_becomes_ready_with_distinct_reason(
+    database,
+) -> None:
+    from sqlalchemy import select
+
+    from tests.unit.test_expanded_engines import _contract
+
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    start = datetime(2026, 11, 30, tzinfo=UTC)
+    seed = candle("ATL-EXH-SWAP-USDT", "1d", start, "10", "11")
+    client = StubToobit([[seed], []])
+    async with database.session() as session:
+        contract = await _contract(session, symbol="ATL-EXH-SWAP-USDT")
+        assert contract.listed_at is None
+        await scan_atl_contract(session, client, contract, now=now)
+        report = await scan_atl_contract(session, client, contract, now=now)
+        assert report["status"] == "READY"
+        assert report["history_complete"] is True
+        state = await session.scalar(
+            select(ATLContractState).where(ATLContractState.contract_id == contract.id)
+        )
+        assert state is not None
+        assert (state.details or {})["history_completeness_reason"] == "EXCHANGE_HISTORY_EXHAUSTED"
+
+
+@pytest.mark.asyncio
+async def test_listed_contract_still_requires_reaching_listing_start(database) -> None:
+    from sqlalchemy import select
+
+    from tests.unit.test_expanded_engines import _contract
+
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    # Exchange history starts AFTER the contract's listing date: never claim verified ATL.
+    start = datetime(2026, 6, 1, tzinfo=UTC)
+    seed = candle("ATL-LATE-SWAP-USDT", "1d", start, "10", "11")
+    client = StubToobit([[seed], []])
+    async with database.session() as session:
+        contract = await _contract(session, symbol="ATL-LATE-SWAP-USDT")
+        contract.listed_at = datetime(2024, 1, 1, tzinfo=UTC)
+        await scan_atl_contract(session, client, contract, now=now)
+        report = await scan_atl_contract(session, client, contract, now=now)
+        assert report["status"] == "PARTIAL"
+        state = await session.scalar(
+            select(ATLContractState).where(ATLContractState.contract_id == contract.id)
+        )
+        # listed_at is set, first_at (2026-06-01) > listed_at + 1 day => LISTING_START_NOT_REACHED
+        assert (state.details or {})["history_completeness_reason"] == "LISTING_START_NOT_REACHED"
+
+
+@pytest.mark.asyncio
+async def test_legacy_partial_state_reevaluates_to_ready(database) -> None:
+    from sqlalchemy import select
+
+    from tests.unit.test_expanded_engines import _contract
+
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    seed = candle("ATL-REEV-SWAP-USDT", "1d", datetime(2026, 11, 30, tzinfo=UTC), "10", "11")
+    client = StubToobit([[seed], [], []])
+    async with database.session() as session:
+        contract = await _contract(session, symbol="ATL-REEV-SWAP-USDT")
+        await scan_atl_contract(session, client, contract, now=now)
+        report = await scan_atl_contract(session, client, contract, now=now)
+        assert report["status"] == "READY"
+        # simulate a pre-fix PARTIAL state that had finished backfill
+        state = await session.scalar(
+            select(ATLContractState).where(ATLContractState.contract_id == contract.id)
+        )
+        state.status = "PARTIAL"
+        await session.flush()
+        report = await scan_atl_contract(session, client, contract, now=now)
+        assert report["status"] == "READY"
+        assert (state.details or {})["history_completeness_reason"] == "EXCHANGE_HISTORY_EXHAUSTED"
+        assert (state.details or {}).get("ready_reevaluated_at")
+
+
+@pytest.mark.asyncio
+async def test_replay_events_are_recorded_but_never_dispatched(database) -> None:
+    from sqlalchemy import select
+
+    from tests.unit.test_expanded_engines import _contract
+
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    start = datetime(2026, 11, 30, tzinfo=UTC)
+    seed = candle("ATL-REPLAY-SWAP-USDT", "1d", start, "10", "11")
+    # 1m candles from a 45-minute-old backlog (beyond the 30-minute replay horizon)
+    old_wick = candle("ATL-REPLAY-SWAP-USDT", "1m", now - timedelta(minutes=45), "9.5", "10.2")
+    old_break = candle("ATL-REPLAY-SWAP-USDT", "1m", now - timedelta(minutes=44), "9.1", "9.4")
+    client = StubToobit([[seed], []], [old_wick, old_break])
+    async with database.session() as session:
+        contract = await _contract(session, symbol="ATL-REPLAY-SWAP-USDT")
+        persist_live_data(
+            session, contract.id, contract.symbol, [old_wick, old_break], now, "9.4"
+        )
+        await scan_atl_contract(session, client, contract, now=now)
+        await scan_atl_contract(session, client, contract, now=now)
+        report = await scan_atl_contract(session, client, contract, now=now)
+        assert report["events"] == []
+        assert report["replay_events"] >= 1
+        rows = (
+            await session.scalars(
+                select(ATLAlert).where(ATLAlert.contract_id == contract.id).order_by(ATLAlert.id)
+            )
+        ).all()
+        assert rows
+        assert all(row.details.get("replay") is True for row in rows)
+        for row in rows:
+            candle_open = datetime.fromisoformat(row.details["candle_time"])
+            observed = row.observed_at
+            expected = candle_open + timedelta(minutes=1)
+            if observed.tzinfo is not None:
+                observed = observed.replace(tzinfo=None)
+            if expected.tzinfo is not None:
+                expected = expected.replace(tzinfo=None)
+            assert observed == expected
+
+
+@pytest.mark.asyncio
+async def test_fresh_1m_events_still_dispatch(database) -> None:
+    from sqlalchemy import select
+
+    from tests.unit.test_expanded_engines import _contract
+
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    start = datetime(2026, 11, 30, tzinfo=UTC)
+    seed = candle("ATL-FRESH-SWAP-USDT", "1d", start, "10", "11")
+    wick = candle("ATL-FRESH-SWAP-USDT", "1m", now - timedelta(minutes=2), "9.5", "10.2")
+    break_ = candle("ATL-FRESH-SWAP-USDT", "1m", now - timedelta(minutes=1), "9.1", "9.4")
+    client = StubToobit([[seed], []], [wick, break_])
+    async with database.session() as session:
+        contract = await _contract(session, symbol="ATL-FRESH-SWAP-USDT")
+        persist_live_data(session, contract.id, contract.symbol, [wick, break_], now, "9.4")
+        await scan_atl_contract(session, client, contract, now=now)
+        await scan_atl_contract(session, client, contract, now=now)
+        report = await scan_atl_contract(session, client, contract, now=now)
+        assert report["events"]
+        assert report["replay_events"] == 0
+        rows = (await session.scalars(select(ATLAlert))).all()
+        assert all(row.details.get("replay") is False for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_listing_date_appearing_later_adopts_fingerprint_without_reset(
+    database,
+) -> None:
+    from sqlalchemy import select
+
+    from tests.unit.test_expanded_engines import _contract
+    from titan.modules.atl.engine import (
+        _fingerprint_payload,
+        contract_fingerprint,
+        legacy_contract_fingerprints,
+    )
+
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    aligned_now = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    seed = candle("ATL-ADOPT-SWAP-USDT", "1d", aligned_now - timedelta(days=1), "10", "11")
+    async with database.session() as session:
+        contract = await _contract(session, symbol="ATL-ADOPT-SWAP-USDT")
+        await scan_atl_contract(session, StubToobit([[seed]]), contract, now=now)
+        state = await session.scalar(
+            select(ATLContractState).where(ATLContractState.contract_id == contract.id)
+        )
+        # emulate a pre-fix stored fingerprint (identity payload included listed_at, then None)
+        legacy_unknown = _fingerprint_payload(contract, include_listed_at=True, listed_at_override=None)
+        state.contract_fingerprint = legacy_unknown
+        pages_before = state.history_pages
+        atl_before = state.atl_price
+        contract.listed_at = datetime(2026, 6, 1, tzinfo=UTC)
+        assert contract_fingerprint(contract) != legacy_unknown
+        assert legacy_unknown in legacy_contract_fingerprints(contract)
+        await scan_atl_contract(session, StubToobit([[]]), contract, now=now)
+        assert state.atl_price == atl_before
+        assert state.contract_fingerprint == contract_fingerprint(contract)
+        assert state.history_pages == pages_before  # no wipe, no re-bootstrap
+        assert (state.details or {}).get("fingerprint_migration") == "LISTED_AT_REMOVED_FROM_IDENTITY"
+
+
+@pytest.mark.asyncio
+async def test_provisional_low_expires_when_price_recovers(database) -> None:
+    from sqlalchemy import select
+
+    from tests.unit.test_expanded_engines import _contract
+
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    seed = candle("ATL-PROV-SWAP-USDT", "1d", datetime(2026, 11, 30, tzinfo=UTC), "10", "11")
+    wick = candle("ATL-PROV-SWAP-USDT", "1m", now - timedelta(minutes=4), "8.5", "10.2")
+    recovery = candle("ATL-PROV-SWAP-USDT", "1m", now - timedelta(minutes=3), "9.9", "10.4")
+    break_ = candle("ATL-PROV-SWAP-USDT", "1m", now - timedelta(minutes=2), "8.8", "9.6")
+    client = StubToobit([[seed], []], [wick, recovery, break_])
+    async with database.session() as session:
+        contract = await _contract(session, symbol="ATL-PROV-SWAP-USDT")
+        persist_live_data(
+            session, contract.id, contract.symbol, [wick, recovery, break_], now, "9.6"
+        )
+        await scan_atl_contract(session, client, contract, now=now)
+        await scan_atl_contract(session, client, contract, now=now)
+        report = await scan_atl_contract(session, client, contract, now=now)
+        state = await session.scalar(
+            select(ATLContractState).where(ATLContractState.contract_id == contract.id)
+        )
+        assert state is not None
+        assert state.provisional_low is None  # cleared by the recovery bar, not by the break
+        break_events = [
+            row
+            for row in (
+                await session.scalars(select(ATLAlert).where(ATLAlert.contract_id == contract.id))
+            ).all()
+            if row.event_type == "ATL_CONFIRMED"
+        ]
+        assert break_events, report
+        assert abs(break_events[0].new_atl - Decimal("8.8")) < Decimal("1e-9")  # not the stale 8.5 wick
+
+
+def test_atl_message_labels_exchange_exhausted_distinctly() -> None:
+    from titan.modules.notifications.templates import atl_message
+
+    exhausted = atl_message(
+        event_type="ATL_CONFIRMED",
+        symbol="ATL-SWAP-USDT",
+        current_price="9.1",
+        previous_atl="10",
+        new_atl="9.0",
+        history_first_at=datetime(2021, 1, 1, tzinfo=UTC),
+        history_complete=True,
+        timeframe="1m",
+        tick_size=Decimal("0.01"),
+        verification_reason="EXCHANGE_HISTORY_EXHAUSTED",
+    )
+    listed = atl_message(
+        event_type="ATL_CONFIRMED",
+        symbol="ATL-SWAP-USDT",
+        current_price="9.1",
+        previous_atl="10",
+        new_atl="9.0",
+        history_first_at=datetime(2021, 1, 1, tzinfo=UTC),
+        history_complete=True,
+        timeframe="1m",
+        tick_size=Decimal("0.01"),
+        verification_reason="COMPLETE_FROM_LISTING",
+    )
+    assert "تاریخچهٔ صرافی" in exhausted
+    assert "ATL" not in exhausted.split("تاریخچهٔ صرافی")[0].split("\n")[0]
+    assert "کف تاریخی جدید (ATL)" in listed

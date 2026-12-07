@@ -613,10 +613,14 @@ async def run_atl_monitor(
     client: ToobitPublicClient,
     settings: Settings,
     *,
-    batch_size: int = 30,
+    batch_size: int = 60,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Rotate across every active crypto perpetual; page lifetime history back to its start."""
+    """Rotate across every active crypto perpetual; page lifetime history back to its start.
+
+    Live phase is DB-only (no exchange HTTP), so a full sweep runs every ~9 minutes at 514
+    contracts instead of ~18. Raised from 30 after the ATL deep-debug (2026-12-07).
+    """
     from titan.modules.atl.engine import scan_atl_contract
     from titan.modules.notifications.telegram import dispatch_atl_alerts
 

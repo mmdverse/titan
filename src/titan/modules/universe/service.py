@@ -25,6 +25,32 @@ def _filter(raw: dict, filter_type: str) -> dict:
     return next((item for item in raw.get("filters", []) if item.get("filterType") == filter_type), {})
 
 
+_LISTING_KEYS = ("launchTime", "onboardTime", "listingTime", "launchTimestamp")
+
+
+def _parse_listed_at(raw: dict[str, Any]) -> datetime | None:
+    """Extract the contract listing timestamp (milliseconds since epoch) if the exchange exposes it.
+
+    Toobit ``exchangeInfo`` exposes ``launchTime`` only for some contracts; older listings omit it.
+    Never invent a listing date from price history — an unverifiable start is not a verified one.
+    """
+    for key in _LISTING_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        try:
+            millis = int(str(value).strip())
+        except (TypeError, ValueError):
+            continue
+        if millis <= 0:
+            continue
+        try:
+            return datetime.fromtimestamp(millis / 1000, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            continue
+    return None
+
+
 def parse_contract(raw: dict) -> ContractSpec:
     symbol = str(raw.get("symbol", ""))
     if not symbol:
@@ -97,9 +123,11 @@ def parse_contract(raw: dict) -> ContractSpec:
         min_notional=to_decimal(notional_filter.get("minNotional")),
         contract_size=contract_size,
         max_leverage=max(cast(list[Decimal], leverages)) if leverages else None,
-        listed_at=None,
+        listed_at=_parse_listed_at(raw),
         raw=raw,
     )
+
+
 
 
 async def get_or_create_exchange(session: AsyncSession, rest_url: str, websocket_url: str) -> Exchange:

@@ -27,10 +27,14 @@ LIVE_TIMEFRAME = "1m"
 HISTORY_PAGE_SIZE = 500
 NEAR_ATL_PERCENT = Decimal("1.0")
 MEANINGFUL_BREAK_PERCENT = Decimal("0.25")
+# Backlog candles older than this are recorded (audit) but never dispatched to Telegram.
+REPLAY_MAX_LAG = timedelta(minutes=30)
 
 
-def contract_fingerprint(contract: Contract) -> str:
-    """Prevent history reuse across symbol, quote, settlement, type, or multiplier changes."""
+def _fingerprint_payload(
+    contract: Contract, *, include_listed_at: bool, listed_at_override: datetime | None = None
+) -> dict[str, Any]:
+    listed_at = listed_at_override if include_listed_at else None
     payload = {
         "exchange_id": contract.exchange_id,
         "symbol": contract.symbol,
@@ -42,14 +46,37 @@ def contract_fingerprint(contract: Contract) -> str:
         "is_crypto": contract.is_crypto,
         "contract_size": str(contract.contract_size),
         "tick_size": str(contract.tick_size),
-        "listed_at": contract.listed_at.isoformat() if contract.listed_at else None,
         "metadata_id": (contract.metadata_json or {}).get("contractId"),
         "inverse": (contract.metadata_json or {}).get("inverse"),
         "closing_start": (contract.metadata_json or {}).get("closingStartTime"),
         "closing_end": (contract.metadata_json or {}).get("closingEndTime"),
         "contract_generation": (contract.metadata_json or {}).get("_atl_generation", 0),
     }
+    if include_listed_at:
+        payload["listed_at"] = listed_at.isoformat() if listed_at else None
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def contract_fingerprint(contract: Contract) -> str:
+    """Prevent history reuse across symbol, quote, settlement, type, or multiplier changes.
+
+    ``listed_at`` is intentionally NOT part of the identity fingerprint: the universe sync may
+    start exposing it later (Toobit ``launchTime``), and that must not wipe verified ATL history.
+    """
+    return _fingerprint_payload(contract, include_listed_at=False)
+
+
+def legacy_contract_fingerprints(contract: Contract) -> set[str]:
+    """Fingerprints the ATL state may carry from before ``listed_at`` left the identity payload.
+
+    Covers both the untouched case (listing still unknown) and the case where the universe
+    sync gained a ``launchTime`` after the state was written — adopt-forward, never wipe.
+    """
+    current = _fingerprint_payload(
+        contract, include_listed_at=True, listed_at_override=contract.listed_at
+    )
+    unknown = _fingerprint_payload(contract, include_listed_at=True, listed_at_override=None)
+    return {current, unknown}
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -95,6 +122,8 @@ async def _record_event(
             "candle_time": candle_time.isoformat() if candle_time else None,
             "state": state.status,
             "history_has_gaps": state.history_has_gaps,
+            "history_completeness_reason": (state.details or {}).get("history_completeness_reason"),
+            "replay": bool((event_details or {}).get("replay", False)),
             **(event_details or {}),
         },
     )
@@ -116,6 +145,18 @@ async def _get_or_reset_state(session: AsyncSession, contract: Contract, now: da
         )
         session.add(state)
         await session.flush()
+    elif (
+        state.contract_fingerprint != fingerprint
+        and state.contract_fingerprint in legacy_contract_fingerprints(contract)
+    ):
+        # Listing metadata became visible to the universe sync; identity is unchanged.
+        # Adopt the new fingerprint without wiping verified history.
+        state.contract_fingerprint = fingerprint
+        state.details = {
+            **(state.details or {}),
+            "fingerprint_migrated_at": now.isoformat(),
+            "fingerprint_migration": "LISTED_AT_REMOVED_FROM_IDENTITY",
+        }
     elif state.contract_fingerprint != fingerprint:
         state.contract_fingerprint = fingerprint
         state.status = "BOOTSTRAPPING"
@@ -134,6 +175,24 @@ async def _get_or_reset_state(session: AsyncSession, contract: Contract, now: da
         state.details = {"bootstrap_restarted_at": now.isoformat(), "reason": "CONTRACT_METADATA_CHANGED"}
     return state
 
+def _ready_verdict(contract: Contract, state: ATLContractState) -> tuple[bool, str]:
+    """Decide whether an exhausted bootstrap can be reported as READY.
+
+    Two honest verification paths, recorded distinctly:
+    - COMPLETE_FROM_LISTING: exchange-listed start known and first candle reaches it (±1 day).
+    - EXCHANGE_HISTORY_EXHAUSTED: listing unknown; bootstrap reached the exchange's paging
+      boundary with no gaps. The claim is «all history the exchange serves was verified»,
+      not «since listing» — templates must label it that way.
+    Gaps always cap the state at PARTIAL.
+    """
+    if state.history_has_gaps:
+        return False, "HISTORICAL_GAPS"
+    listed_at = _aware(contract.listed_at)
+    first_at = _aware(state.history_first_at)
+    if listed_at is not None:
+        verified = first_at is not None and first_at <= listed_at + timedelta(days=1)
+        return (True, "COMPLETE_FROM_LISTING") if verified else (False, "LISTING_START_NOT_REACHED")
+    return True, "EXCHANGE_HISTORY_EXHAUSTED"
 
 async def _bootstrap_page(
     session: AsyncSession,
@@ -168,25 +227,15 @@ async def _bootstrap_page(
         # exchange history has been exhausted. API errors never mark a baseline complete.
         if state.atl_price is not None:
             state.history_exhausted_at = now
-            listed_at = _aware(contract.listed_at)
-            first_at = _aware(state.history_first_at)
-            start_verified = (
-                listed_at is not None and first_at is not None and first_at <= listed_at + timedelta(days=1)
-            )
-            state.status = "READY" if start_verified and not state.history_has_gaps else "PARTIAL"
+            start_verified, reason = _ready_verdict(contract, state)
+            state.status = "READY" if start_verified else "PARTIAL"
             state.details = {
                 **(state.details or {}),
                 "history_exhausted_at": now.isoformat(),
-                "listing_start_verified": start_verified,
-                "history_completeness_reason": (
-                    "LISTING_DATE_UNAVAILABLE"
-                    if listed_at is None
-                    else "HISTORICAL_GAPS"
-                    if state.history_has_gaps
-                    else "LISTING_START_NOT_REACHED"
-                    if not start_verified
-                    else "COMPLETE_FROM_LISTING"
-                ),
+                "listing_start_verified": _aware(contract.listed_at) is not None
+                and _aware(state.history_first_at) is not None
+                and _aware(state.history_first_at) <= _aware(contract.listed_at) + timedelta(days=1),
+                "history_completeness_reason": reason,
             }
             state.history_cursor_before = None
             return {
@@ -310,6 +359,17 @@ async def scan_atl_contract(
             "history_first_at": state.history_first_at,
         }
 
+    if state.status == "PARTIAL" and _aware(state.history_exhausted_at) is not None:
+        # Deployed before listing dates existed: re-verify exhausted bootstraps in place.
+        ready, reason = _ready_verdict(contract, state)
+        if ready:
+            state.status = "READY"
+            state.details = {
+                **(state.details or {}),
+                "history_completeness_reason": reason,
+                "ready_reevaluated_at": now.isoformat(),
+            }
+
     ticker = await session.scalar(
         select(MarketTicker)
         .where(MarketTicker.contract_id == contract.id, MarketTicker.observed_at <= now)
@@ -351,15 +411,33 @@ async def scan_atl_contract(
     validation = validate_candles(candles, LIVE_TIMEFRAME, now=now) if candles else None
     valid = validation.candles if validation else []
     if validation and validation.missing_bar_count:
-        state.history_has_gaps = True
-        if state.status == "READY":
-            state.status = "PARTIAL"
+        # A missed 1m ingest must not permanently discredit an exhausted daily history;
+        # count it for observability instead of flipping READY -> PARTIAL forever.
+        state.details = {
+            **(state.details or {}),
+            "live_gap_bars_seen": int((state.details or {}).get("live_gap_bars_seen", 0))
+            + int(validation.missing_bar_count),
+            "live_gap_last_at": now.isoformat(),
+        }
+    replay_ids: list[int] = []
 
     for candle in valid:
         candle_time = _aware(candle.open_time)
+        candle_close_time = _aware(candle.close_time) or (
+            candle_time + timedelta(milliseconds=INTERVAL_MS[LIVE_TIMEFRAME]) if candle_time else None
+        )
         last_candle_time = _aware(state.last_1m_candle_at)
         if candle_time is None or (last_candle_time is not None and candle_time <= last_candle_time):
             continue
+        is_replay = candle_close_time is not None and now - candle_close_time > REPLAY_MAX_LAG
+        event_observed_at = candle_close_time if is_replay and candle_close_time is not None else now
+
+        def _emit(event: ATLAlert | None, replay: bool) -> bool:
+            if event is None:
+                return False
+            (replay_ids if replay else events).append(event.id)
+            return True
+
         current_floor = state.atl_price
         if current_floor is not None and candle.low < current_floor:
             if state.provisional_low is None or candle.low < state.provisional_low:
@@ -380,28 +458,35 @@ async def scan_atl_contract(
                         contract=contract,
                         state=state,
                         event_type="ATL_CONFIRMED",
-                        observed_at=now,
+                        observed_at=event_observed_at,
                         current_price=candle.close,
                         previous_atl=previous,
                         new_atl=confirmed_low,
                         candle_time=candle_time,
+                        event_details={"replay": is_replay},
                     )
-                    if event:
-                        events.append(event.id)
+                    _emit(event, is_replay)
             else:
                 event = await _record_event(
                     session,
                     contract=contract,
                     state=state,
                     event_type="ATL_POTENTIAL_BREAK",
-                    observed_at=now,
+                    observed_at=event_observed_at,
                     current_price=candle.close,
                     previous_atl=current_floor,
                     candle_time=candle_time,
-                    event_details={"penetration_low": str(state.provisional_low)},
+                    event_details={
+                        "penetration_low": str(state.provisional_low),
+                        "replay": is_replay,
+                    },
                 )
-                if event:
-                    events.append(event.id)
+                _emit(event, is_replay)
+        if state.provisional_low is not None and current_floor is not None and candle.close >= current_floor:
+            # Penetration episode ended without an ATL-confirming close; drop the stale low so a
+            # much later confirmation can never resurrect a weeks-old wick.
+            state.provisional_low = None
+            state.provisional_low_at = None
         state.last_1m_candle_at = candle_time
         if live_price is None:
             live_price = candle.close
@@ -439,6 +524,7 @@ async def scan_atl_contract(
         "contract_id": contract.id,
         "bars": len(valid),
         "events": events,
+        "replay_events": len(replay_ids),
         "atl": state.atl_price,
         "price": state.last_price,
         "history_first_at": state.history_first_at,

@@ -10,7 +10,7 @@ Reference deployment uses worker, PostgreSQL and Redis. Telegram long polling ru
 |---|---:|---|
 | universe discovery | 6h | metadata/classification |
 | market snapshot / shared market data | 60s | scheduler phases :18/:02 |
-| ATL monitor | 60s | rotating 15-contract batches |
+| ATL monitor | 60s | rotating 60-contract batches |
 | market anomalies / overview | 60s / 5min | stale data excluded |
 | short-term scan | 120s | scenario creation |
 | short-term live lifecycle / outcomes / selection | 15s / 10s / 30s | interactive tracking, outbox and selection |
