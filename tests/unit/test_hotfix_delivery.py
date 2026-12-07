@@ -70,8 +70,8 @@ async def test_uncertain_delivery_bar_does_not_silently_claim_a_fill(database):
 
 
 @pytest.mark.asyncio
-async def test_new_signals_committed_but_never_dispatched(database, settings, monkeypatch):
-    """Shadow mode: the scan persists signals and never sends anything to Telegram."""
+async def test_new_signals_committed_and_dispatched(database, settings, monkeypatch):
+    """Validated signals are persisted then sent to Telegram immediately."""
 
     from tests.unit.test_expanded_engines import _contract
     from titan.modules.notifications import telegram
@@ -98,6 +98,7 @@ async def test_new_signals_committed_but_never_dispatched(database, settings, mo
             )
         )
     events = []
+    sent_ids: list[str] = []
 
     async def fake_scan(session, contract, settings_row, **kwargs):
         events.append(f"scan:{contract.symbol}")
@@ -106,13 +107,22 @@ async def test_new_signals_committed_but_never_dispatched(database, settings, mo
         await session.flush()
         return {"symbol": contract.symbol, "signal_ids": [row.id], "signals_created": 1}
 
-    async def explode(*args, **kwargs):  # pragma: no cover - must never run
-        raise AssertionError("shadow scan must never dispatch to Telegram")
+    async def fake_notify(session, settings_arg, signal_id):
+        sent_ids.append(signal_id)
+        events.append("notify")
+        return {"status": "SENT", "signal_id": signal_id}
 
     monkeypatch.setattr(service, "scan_contract_short_term", fake_scan)
-    monkeypatch.setattr(telegram, "notify_short_term_signal", explode)
+    monkeypatch.setattr(telegram, "notify_short_term_signal", fake_notify)
     result = await scan_short_term_market(database, settings, now=now)
     assert result["signals_created"] == 2
-    assert result["notifications"] == []
-    assert events == ["scan:FIRST-SWAP-USDT", "scan:SECOND-SWAP-USDT"]
+    assert len(result["notifications"]) == 2
+    assert all(item["status"] == "SENT" for item in result["notifications"])
+    assert len(sent_ids) == 2
+    assert events == [
+        "scan:FIRST-SWAP-USDT",
+        "notify",
+        "scan:SECOND-SWAP-USDT",
+        "notify",
+    ]
 

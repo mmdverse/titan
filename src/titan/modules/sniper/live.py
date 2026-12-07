@@ -9,14 +9,20 @@ Rules baked in from the mission:
   * No quotas, no rankings, no top-N selection, no 5-minute windows. A scan emits
     0..N finalized signals; hours or days of silence is correct behavior.
   * Counter-trend entries are blocked by the higher-timeframe structure gate
-    (Brooks Always-In: only trade with the HTF always-in direction).
-  * A detected setup that has not passed validation emits NOTHING. It is logged
-    (``sniper_candidate_suppressed``) for inspectability and discarded;
-    it never reaches persistence, Telegram, or the lifecycle.
+    (Brooks Always-In: only trade with the HTF always-in direction). For the 1d
+    timeframe the gate uses a weekly frame resampled from closed daily bars
+    (partial/incomplete weeks excluded, see ``_resample_weekly``).
+  * A detected setup whose (setup, direction, timeframe) slice has not passed
+    validation emits NOTHING. It is logged (``sniper_candidate_suppressed``) for
+    inspectability and discarded; it never reaches persistence, Telegram, or the
+    lifecycle. The registry (``validation.py``) currently validates exactly one
+    slice: BREAKOUT_RETEST LONG on 1d.
   * Only net RR >= 4 detectors exist; each detector already enforces that.
 
 Dispatch of validated signals reuses the existing short-term notification
-pipeline (Outbox/retry, Telegram delivery records, interactive gate) unchanged.
+pipeline (Outbox/retry, Telegram delivery records) unchanged. Validated signals
+are persisted and dispatched to Telegram immediately by the scan; non-validated
+detections remain fully silent.
 """
 
 from __future__ import annotations
@@ -39,10 +45,37 @@ from titan.modules.sniper.validation import REJECTION_EVIDENCE, family_verdict
 
 logger = logging.getLogger(__name__)
 
-SHORT_TERM_TIMEFRAMES = ("1m", "3m", "5m", "15m", "30m", "1h", "4h")
+SHORT_TERM_TIMEFRAMES = ("1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d")
 
 # Higher-timeframe gate for the Always-In direction.
-HTF_FOR = {"1m": "5m", "3m": "5m", "5m": "15m", "15m": "1h", "30m": "1h", "1h": "4h", "4h": "1d"}
+HTF_FOR = {
+    "1m": "5m",
+    "3m": "5m",
+    "5m": "15m",
+    "15m": "1h",
+    "30m": "1h",
+    "1h": "4h",
+    "4h": "1d",
+    "1d": "1w",
+}
+
+def _resample_weekly(frame: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate closed daily bars into weekly (Sun..Sat) OHLCV bars.
+
+    A weekly bar is included only when ``week_start + 7 days`` is at or before
+    the day after the last daily bar in the frame — i.e. the week is fully
+    closed and causally known. The current/incomplete week is excluded.
+    """
+    weekly = (
+        frame.resample("W-SUN", label="left", closed="left")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna()
+    )
+    if weekly.empty:
+        return weekly
+    last = frame.index[-1]
+    return weekly[weekly.index + pd.Timedelta(days=7) <= last + pd.Timedelta(days=1)]
+
 
 # How long a finalized signal stays actionable before expiry.
 EXPIRY_TTL = {
@@ -95,6 +128,11 @@ def evaluate_sniper_candidates(
     Returns (finalized_candidates, suppressed). Suppressed entries document why a
     detected setup was not dispatched (gate failure or validation rejection).
     """
+    frames = dict(frames)
+    if "1d" in timeframes and "1w" not in frames and frames.get("1d") is not None:
+        weekly = _resample_weekly(frames["1d"])
+        if len(weekly) >= 10:
+            frames["1w"] = weekly
     states_by_tf = {
         tf: evaluate_structure(frame, k=2)
         for tf, frame in frames.items()
@@ -138,7 +176,7 @@ def evaluate_sniper_candidates(
                 continue
             if sig is None:
                 continue
-            verdict = family_verdict(sig.setup, sig.direction)
+            verdict = family_verdict(sig.setup, sig.direction, timeframe)
             if verdict != "VALIDATED":
                 suppressed.append(
                     {

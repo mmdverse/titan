@@ -6,9 +6,9 @@ Reviewed against code `67d3dd1`; enablement and production coverage depend on li
 
 `modules/sniper` evaluates structure (swing order flow, BOS/CHOCH, range detection) across 1m/3m/5m/15m with 1h/4h/1d context frames and emits LONG/SHORT scenarios with levels, score and reasons only for setup families whose validation verdict is `VALIDATED` (`sniper/validation.py`). As of 2026-12-07 every family is `REJECTED` (see `DEPLOYMENT_LOG.md`), so the scan persists nothing and dispatches nothing; the path exists for shadow candidate evaluation. `modules/short_term` persists candidates, deduplicates (`sniper:` keys), tracks activation and TP/SL outcomes from subsequent closed candles (stop-first on ambiguous candles), and manages expiry. Scores are not calibrated probabilities.
 
-### Shadow delivery contract
+### Validated live delivery (1d only)
 
-The sniper engine runs hidden by default: candidates are built and persisted for review but are never sent to Telegram, never sampled for sending, and are not subject to any fixed-window "at most three" dispatch budget (the old five-minute selection queue was removed). `TRADE_SIGNALS` in `telegram.py` remains the hard kill-switch for any signal delivery. Enabling live dispatch requires an explicit owner decision after the validation gates pass.
+As of 2026-12-07 the only VALIDATED slice is `BREAKOUT_RETEST LONG` on the **1d** frame under the production rule (daily detection + weekly Always-In gate resampled from closed daily bars, causal): fold PFs 1.83/1.33/1.46, regime eras A/B/C all positive (PF 1.33/1.57/1.65), funding-stress PF ≥ 1.26, beats the raw baseline every fold, 27/45 contracts profitable. Validated signals are persisted (`sniper:` dedupe keys) and dispatched to Telegram immediately; there is no send-rate budget and no selection window — hours or weeks of silence between signals is correct behavior. Everything else in the registry is REJECTED and remains fully silent; `TRADE_SIGNALS` in `telegram.py` is the hard kill-switch. Enabling any additional slice requires the same gate battery plus explicit owner approval; never weaken the gates to force dispatch. See `validation.py` and `docs/reports/2026-12-07-sniper-backtest_FA.md`.
 
 ### Interactive gate
 

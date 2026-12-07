@@ -321,11 +321,13 @@ async def scan_short_term_market(
     now: datetime | None = None,
     timeframes: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Scan the universe and persist shadow signals.
+    """Scan the universe, persist validated signals, and dispatch them to Telegram.
 
-    Shadow contract: signals are built and stored for later review only. They are
-    never sent to Telegram, never sampled for sending, and do not obey the legacy
-    3-signals-per-5-minutes budget (that limiter was removed with the old engine).
+    Live contract (owner order, 2026-12-07): only (setup, direction, timeframe)
+    slices with a VALIDATED verdict in ``sniper/validation.py`` can finalize a
+    signal; everything else is suppressed and silent. Validated signals are sent
+    immediately on creation; there is no send-rate budget and no selection
+    window — hours or weeks of silence between signals is correct behavior.
     """
     now = now or datetime.now(tz=UTC)
     async with database.session() as session:
@@ -337,6 +339,7 @@ async def scan_short_term_market(
         all_ids: list[str] = []
         reports: list[dict[str, Any]] = []
         suppressed_total = 0
+        sent_results: list[dict[str, Any]] = []
         for contract, ticker in universe:
             try:
                 async with session.begin_nested():
@@ -348,7 +351,7 @@ async def scan_short_term_market(
                         ticker=ticker,
                         timeframes=timeframes,
                         history_bars=settings.short_term_history_bars,
-                        # Shadow mode: never route through the interactive Telegram offer flow.
+                        # Validated signals use the direct (non-interactive) delivery flow.
                         interactive_gate=False,
                     )
             except Exception as exc:
@@ -361,7 +364,17 @@ async def scan_short_term_market(
                 }
             reports.append(report)
             suppressed_total += int(report.get("candidates_suppressed") or 0)
-            all_ids.extend(report.get("signal_ids", []))
+            new_ids = list(report.get("signal_ids", []))
+            all_ids.extend(new_ids)
+            if new_ids:
+                # Make validated signals durable before any network send.
+                await session.commit()
+                for signal_id in new_ids:
+                    try:
+                        sent_results.append(await _notify(session, settings, signal_id))
+                    except Exception:
+                        # One Telegram failure must not stop the rest of the scan.
+                        sent_results.append({"status": "DISPATCH_FAILED", "signal_id": signal_id})
         return {
             "status": "COMPLETED",
             "observed_at": now,
@@ -371,9 +384,15 @@ async def scan_short_term_market(
             "signals_created": len(all_ids),
             "signal_ids": all_ids,
             "candidates_suppressed": suppressed_total,
-            "notifications": [],
+            "notifications": sent_results,
             "reports": reports,
         }
+
+
+async def _notify(session: AsyncSession, settings: Settings, signal_id: str) -> dict[str, Any]:
+    from titan.modules.notifications.telegram import notify_short_term_signal
+
+    return await notify_short_term_signal(session, settings, signal_id)
 
 
 async def _advance_checkpointed_lifecycle(
@@ -558,8 +577,8 @@ async def update_short_term_lifecycle(
         rows = (
             await session.scalars(
                 select(ShortTermSignal)
-                # Shadow signals are never notified, yet they are real setups; lifecycle
-                # outcome tracking runs from data_timestamp exactly like delivered signals.
+                # Undelivered rows are tracked from data_timestamp exactly like
+                # delivered ones so outcomes feed the validation ledger.
                 .where(*filters)
                 .order_by(ShortTermSignal.updated_at, ShortTermSignal.id)
                 .limit(limit)
