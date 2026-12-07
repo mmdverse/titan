@@ -587,6 +587,27 @@ async def run_short_term_signals(
     return summary
 
 
+async def run_day_hunt_signals(
+    database: Database,
+    settings: Settings,
+) -> dict[str, Any]:
+    from titan.modules.dayhunt.service import scan_day_hunt_market
+
+    result = await scan_day_hunt_market(database, settings)
+    notifications = result.get("notifications", [])
+    summary = {
+        key: value for key, value in result.items() if key not in {"reports", "signal_ids", "notifications"}
+    }
+    summary["notifications"] = {
+        "attempted": len(notifications),
+        "statuses": {
+            status: sum(1 for item in notifications if item.get("status") == status)
+            for status in {item.get("status") for item in notifications}
+        },
+    }
+    return summary
+
+
 async def run_atl_monitor(
     database: Database,
     client: ToobitPublicClient,

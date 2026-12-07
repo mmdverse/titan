@@ -30,6 +30,7 @@ from titan.db.models import (
 )
 from titan.db.session import Database
 from titan.exchange.toobit.client import ToobitPublicClient
+from titan.modules.dayhunt.service import day_hunt_settings_dict, get_day_hunt_settings
 from titan.modules.monitoring.overview import latest_overview
 from titan.modules.notifications.telegram import (
     delete_telegram_message,
@@ -346,6 +347,8 @@ class TelegramCommandBot:
             notify = await get_notification_settings(session, self.settings)
             short_row = await get_short_term_settings(session)
             short = short_term_settings_dict(short_row) if short_row is not None else {"enabled": False}
+            dayhunt_row = await get_day_hunt_settings(session)
+            dayhunt = day_hunt_settings_dict(dayhunt_row) if dayhunt_row is not None else {"enabled": False}
 
         def icon(val: bool) -> str:
             return "✅ روشن" if val else "❌ خاموش"
@@ -354,13 +357,15 @@ class TelegramCommandBot:
         trade_on = bool(notify["TRADE_SIGNALS"].enabled) if "TRADE_SIGNALS" in notify else False
         anom_on = bool(notify["MARKET_ANOMALIES"].enabled) if "MARKET_ANOMALIES" in notify else False
         short_on = bool(short.get("enabled", False))
+        dayhunt_on = bool(dayhunt.get("enabled", False))
 
         text = (
             "⚙️ تنظیمات ربات و اعلان‌ها\n\n"
             f"🔔 هشدارهای کف تاریخی (ATL): {icon(atl_on)}\n"
             f"🎯 سیگنال‌ها: {icon(trade_on)}\n"
             f"⚠️ اتفاقای غیرعادی بازار: {icon(anom_on)}\n\n"
-            f"⚡ موتور کوتاه‌مدت: {icon(short_on)}"
+            f"⚡ موتور کوتاه‌مدت: {icon(short_on)}\n"
+            f"🏹 موتور شکار روز: {icon(dayhunt_on)}"
         )
         markup = {
             "inline_keyboard": [
@@ -379,6 +384,9 @@ class TelegramCommandBot:
                 ],
                 [
                     {"text": f"⚡ موتور کوتاه‌مدت: {icon(short_on)}", "callback_data": "cb:toggle:short"},
+                ],
+                [
+                    {"text": f"🏹 موتور شکار روز: {icon(dayhunt_on)}", "callback_data": "cb:toggle:dayhunt"},
                 ],
                 [{"text": "➕ افزودن کاربر", "callback_data": "cb:add_chat"}],
                 [{"text": "🔙 منوی اصلی", "callback_data": "cb:menu"}],
@@ -469,6 +477,16 @@ class TelegramCommandBot:
                 if setting_row is not None:
                     setting_row.enabled = not bool(setting_row.enabled)
             await self.answer_callback_query(cq_id, "به‌روز شد.")
+            text, markup = await self._settings_view()
+            await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data == "cb:toggle:dayhunt":
+            async with self.database.session() as session:
+                dayhunt_row = await get_day_hunt_settings(session)
+                if dayhunt_row is not None:
+                    dayhunt_row.enabled = not dayhunt_row.enabled
+            await self.answer_callback_query(cq_id, "وضعیت عوض شد.")
             text, markup = await self._settings_view()
             await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
             return

@@ -29,7 +29,13 @@ FAMILY_STATUS: dict[tuple[str, str, str], str] = {
     (setup, direction, tf): (
         "VALIDATED" if (setup, direction, tf) in VALIDATED_FAMILIES else "REJECTED"
     )
-    for setup in ("BREAKOUT_RETEST", "FAILED_BREAKOUT", "H2_PULLBACK", "L2_PULLBACK")
+    for setup in (
+        "BREAKOUT_RETEST",
+        "FAILED_BREAKOUT",
+        "H2_PULLBACK",
+        "L2_PULLBACK",
+        "DAYHUNT_IGNITION",
+    )
     for direction in ("LONG", "SHORT")
     for tf in SUPPORTED_TIMEFRAMES
 }

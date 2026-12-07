@@ -8,6 +8,7 @@ from titan.api.deps import get_database, get_settings
 from titan.core.config import Settings
 from titan.db.models import Contract, ShortTermSignal
 from titan.db.session import Database
+from titan.modules.dayhunt.service import day_hunt_settings_dict, get_day_hunt_settings
 from titan.modules.short_term.service import (
     get_short_term_settings,
     short_term_settings_dict,
@@ -36,6 +37,13 @@ class ShortTermSettingsUpdate(BaseModel):
             if invalid or not value:
                 raise ValueError(f"invalid/empty timeframes: {sorted(invalid)}")
         return value
+
+
+class DayHuntSettingsUpdate(BaseModel):
+    enabled: bool | None = None
+    min_quote_volume_24h: float | None = Field(default=None, ge=0)
+    cooldown_minutes: int | None = Field(default=None, ge=0, le=10080)
+    max_signals_per_scan: int | None = Field(default=None, ge=1, le=50)
 
 
 class ShortTermScanRequest(BaseModel):
@@ -71,6 +79,28 @@ async def update_short_term_settings(
             setattr(row, key, value)
         await session.flush()
         return short_term_settings_dict(row)
+
+
+@router.get("/day-hunt/settings")
+async def day_hunt_settings(database: Database = Depends(get_database)) -> dict[str, Any]:
+    async with database.session() as session:
+        row = await get_day_hunt_settings(session)
+        assert row is not None
+        return day_hunt_settings_dict(row)
+
+
+@router.put("/day-hunt/settings")
+async def update_day_hunt_settings(
+    update: DayHuntSettingsUpdate, database: Database = Depends(get_database)
+) -> dict[str, Any]:
+    data = update.model_dump(exclude_unset=True)
+    async with database.session() as session:
+        row = await get_day_hunt_settings(session)
+        assert row is not None
+        for key, value in data.items():
+            setattr(row, key, value)
+        await session.flush()
+        return day_hunt_settings_dict(row)
 
 
 @router.get("/short-term/signals")

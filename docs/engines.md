@@ -14,6 +14,12 @@ As of 2026-12-07 the only VALIDATED slice is `BREAKOUT_RETEST LONG` on the **1d*
 
 The interactive gate machinery (per-chat decisions, 15-minute decision timeout, entry confirmation against persisted 1m data and fresh exchange price, 24-hour time stop, per-user TP/SL monitoring) still exists for owner-approved delivery modes, but shadow sniper signals are never marked `interactive_gate_v1`: nothing is offered, so nothing is sampled. See `interactive.py` and tests for exact edge cases; do not infer guaranteed execution or latency.
 
+## Day Hunt (موتور شکار روز)
+
+`modules/dayhunt` (added 2026-12-07, same bot) scans closed **1d** bars for a volatility-compression release with an ignition bar (`DAYHUNT_IGNITION`): ATR10/ATR60 ≤ 0.75 (coil), TR ≥ 1.6× ATR20, close in the extreme 25% of the range, volume ≥ 1.8× SMA20; entries are next-bar stop orders with a 0.25×ATR structural stop and a 4.5R target, gated by a causal weekly Always-In direction (RANGE ⇒ no trade). Own settings singleton (`day_hunt_settings`, Telegram ⚙️ تنظیمات → «🏹 موتور شکار روز», default **disabled**), hourly worker job `day-hunt-signals`, same persistence (`short_term_signals`, `dayhunt:` dedupe keys), validation registry and Telegram delivery path as the short-term engine.
+
+**Nothing dispatches today**: `DAYHUNT_IGNITION` is REJECTED for every timeframe (v1 battery: LONG gated A 2.95 n=5 / B 3.16 n=12 / **C 0.65 n=80**; LONG ungated C 1.03 n=485; SHORTs fail both). The detector is buy/sell-after-the-ignition — a momentum entry — and it does not capture the daily 10–20% move it was designed to hunt. Promotion to VALIDATED requires the same gate battery plus explicit owner approval; never weaken the gates. Research directions: pre-release coil-break entries, intraday (5m/15m) ignition once enough post-2026-11-27 data accumulates, and a dedicated pass over freshly-listed microcaps (era C). Enabling the toggle only starts the scan; silence remains correct until a slice passes the gates.
+
 ## Historical ATL
 
 `modules/atl/engine.py` pages backward through validated 1d Toobit candles and stores a contract-fingerprinted history. All active, trading, crypto perpetual contracts on active Toobit are eligible regardless of Core 50. Worker rotates 15 contracts per minute by default; a batch is not a universe cap. Each contract advances independently; history coverage takes time.

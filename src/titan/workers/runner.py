@@ -16,6 +16,7 @@ from titan.workers.jobs import (
     run_anomaly_monitor,
     run_atl_monitor,
     run_core_intelligence,
+    run_day_hunt_signals,
     run_fast_short_term_lifecycle,
     run_market_overview,
     run_paper_trading,
@@ -155,6 +156,15 @@ class TitanWorker:
             cron_minute="*/2",
             cron_second="26",
             default_seconds=120,
+        )
+        self._add(
+            "day-hunt-signals",
+            lambda: run_day_hunt_signals(self.database, self.settings),
+            self.settings.day_hunt_scan_interval_seconds,
+            max(600, self.settings.day_hunt_scan_interval_seconds * 2),
+            cron_minute="19",
+            cron_second="41",
+            default_seconds=3600,
         )
         self._add(
             "short-term-live-lifecycle",

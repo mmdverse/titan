@@ -844,6 +844,23 @@ class ShortTermSettings(Base, TimestampMixin):
     min_quote_volume_24h: Mapped[Decimal] = mapped_column(Price, default=100_000, nullable=False)
 
 
+class DayHuntSettings(Base, TimestampMixin):
+    """Single-row settings for the Day Hunt engine (موتور شکار روز).
+
+    The engine scans the same universe as the short-term engine for closed 1d
+    bars showing volatility-compression release with ignition characteristics.
+    It dispatches to Telegram only for families validated under the same gate
+    battery; everything else is suppressed (counted, never sent).
+    """
+
+    __tablename__ = "day_hunt_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    min_quote_volume_24h: Mapped[Decimal] = mapped_column(Price, default=1_000_000, nullable=False)
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=1440, nullable=False)
+    max_signals_per_scan: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+
+
 class MarketOverviewSnapshot(Base):
     __tablename__ = "market_overview_snapshots"
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
