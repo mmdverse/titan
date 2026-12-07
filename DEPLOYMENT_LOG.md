@@ -133,3 +133,21 @@
 #### [2026-12-07 16:55 UTC] پیوست deploy — پین `TITAN_IMAGE_TAG` و `:latest`
 - `titan-worker:latest` به `811b1b64fd67` (همان 82fb3e6) retag شد تا ری‌استارت‌های بعدی بدون env صریح هم نسخهٔ جدید را اجرا کنند.
 - `/opt/titan/.env` مقدار `TITAN_IMAGE_TAG=463595a` داشت که با ری‌استارت آیندهٔ `docker compose up` **تصویر قدیمی را برمی‌گرداند**؛ با بکاپ اولیه روی سرور (`/opt/titan-backups/env.pre_sniper_<ts>`, mode 600؛ دایرکتوری `/opt/titan-backups` به دلیل پاکسازی قبلی روی دیسک وجود نداشت و با mode 700 دوباره ساخته شد) به `TITAN_IMAGE_TAG=82fb3e6` اصلاح شد. `docker compose config` هر دو سرویس worker و migrate را `titan-worker:82fb3e6` رندر می‌کند. هیچ کانتینری در این مرحله recreate نشد.
+
+---
+
+### [2026-12-07 17:05–17:30 UTC (~20:35–21:00 To)] پایان حالت سایه — ارسال زندهٔ فقط-VALIDATED: `5e26936` (دستور صریح مالک)
+- **دستور مالک:** «سایه بودن رو غیرفعال کن، سیگنال‌ها به تلگرام ارسال شود… نمی‌خوام اعتبارسنجی رو ضعیف کنی که فقط بفرسته. می‌خوام درست تشخیص بده.»
+- **اعتبارسنجی تضعیف نشد — شواهد جدید اضافه شد:** شکست تقویمی رژیم‌ها (بخش دوم گزارش) و گیت Always-In هفتگی (قاعدهٔ production) تازه محاسبه شد؛ فقط `(BREAKOUT_RETEST, LONG, 1d)` گیت‌ها را رد کرد:
+  - تقویمی (بدون گیت): Era A (2022-10→2023-12) n=674 PF 1.72 expR +0.59؛ Era B (2024-01→2025-06) n=1109 PF 1.52 expR +0.43؛ Era C (2025-07→اکنون؛ فلاش Oct-2025 و روند نزولی ۲۰۲۶) n=1418 PF 1.40 expR +0.34.
+  - قاعدهٔ production (دیتکشن 1d + گیت هفتگی causal؛ هفتهٔ ناقص حذف؛ نگه‌داشت ۵۱٪): fold1 n=622 PF 1.83 expR +0.65؛ **fold2 n=607 PF 1.33 expR +0.28 (مارجینال)**؛ fold3 n=400 PF 1.46 expR +0.39؛ Eraهای A/B/C: PF 1.33/1.57/1.65 — همه‌مثبت.
+  - funding (stress ۰٫۰۱٪/8h): PF ≥ 1.26 / expR ≥ +0.23 در همهٔ fold/era. برتر از baseline در هر fold (+۰٫۱۵…+۰٫۳۳ PF). per-contract: ۲۷/۴۵ سودده.
+  - **هشدارها:** fold2 فقط کمی بالای آستانه؛ پراکندگی per-contract بالا؛ نمونهٔ ۲۰۲۲-۱۰ تاکنون = یک چرخهٔ کامل نیست؛ بقای Top-50 (survivorship)؛ میانگین نگه‌داری ۱۱–۱۵ روز (پوزیشن 1d، نه اسکالپ).
+- **هر برش دیگر REJECTED می‌ماند** (۵m/15m/1h/4h LONG/SHORT، FAILED_BREAKOUT، H2/L2) — خاموش‌اند. رجیستری `validation.py` اکنون **timeframe-aware** است.
+- **کد:** dispatch در `scan_short_term_market` بازگردانده شد (فقط idهای ساخته‌شده توسط برش‌های VALIDATED؛ commit پیش از ارسال؛ بدون بودجهٔ ارسال؛ بدون پنجره؛ خطای تلگرام کل اسکن را متوقف نمی‌کند؛ `notifications` خلاصه در نتیجهٔ job). `SHORT_TERM_TIMEFRAMES` شامل `1d` شد؛ HTF برای 1d = **فریم هفتگیِ causal** از روزانهٔ بسته (هفتهٔ جاریِ ناقص حذف؛ `_resample_weekly`)؛ انقضای سیگنال 1d = ۱۵ روز.
+- **تنظیمات Production (short_term_settings):** `timeframes` از `['1m','3m','5m','15m','30m','1h','4h']` به `...,'1d']` (همچنین `1d` اضافه) با ثبت مقدار قبلی برای rollback؛ `enabled=true` بدون تغییر؛ `min_score=68`, `min_risk_reward=1.5` بدون تغییر. (متن نسخهٔ قبلی در این لاگ.)
+- **استقرار:** bundle SSH → `/opt/titan` main `bee98ad → 5e26936` (ff)؛ ایمیج `titan-worker:5e26936`؛ `.env` پین به همان tag؛ `TITAN_TRADING_ENABLED=false`؛ `TRADE_SIGNALS=true` (دستور مالک، از قبل)؛ ATL/Web/Postgres/Redis دست‌نخورده (۲ روز uptime حفظ شد). تست محلی: **215 passed, 9 skipped**؛ Ruff OK.
+- **شواهد پس از Restart:** `worker_started` سالم؛ همهٔ Jobها `executed successfully`؛ صفر خطا؛ اسکن 1d فعال (dry-run فقط-خواندنی روی BTC/ETH/SOL: فریم‌های ۴۰۰ باری ساخته شد، هیچ کاندیدایی امروز (سکوت طبیعی)؛ TON با ۱۵۸ بار 1d → `HTF_FRAME_UNAVAILABLE` طبق طراحی)؛ `short_term_signals` پس از deploy = ۰ ردیف جدید؛ تلگرام: **۰ ارسال** (هیچ راه‌اندازی BREAKOUT_RETEST LONG 1d هنوز بسته نشده).
+- **انتظار واقعی:** چند سیگنال در ماه — نه روزانه؛ روزهای ساکتِ طولانی رفتار صحیح است.
+- **Rollback:** `TITAN_IMAGE_TAG` در `.env` به `82fb3e6` (سایهٔ خاموش قبلی) یا `463595a` (pre-deploy) بازنشانی + `docker compose up -d worker`؛ برش 1d را می‌توان فقط با بازگرداندن `timeframes` (حذف `'1d'`) یا flip رجیستری به REJECTED هم غیرفعال کرد — هر سه مسیر در این لاگ مستند شده‌اند؛ داده‌ای حذف نشد.
+- **GitHub:** همچنان **پوش نشده** (credential در محیط در دسترس نیست)؛ `origin/main` = `02dfdba`. انتقال فقط از طریق bundle SSH انجام می‌شود.
