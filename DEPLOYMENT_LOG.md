@@ -129,3 +129,7 @@
 - **نکتهٔ انتقالی:** سیگنال‌های `NEW` قدیمی (19→27 در فاصلهٔ pre-restart تا cutover؛ همگی `interactive_gate_v1=true` و متعلق به موتور قدیمی، بدون ارسال) توسط sweepهای موجود پس از پایان مهلت ۱۵ دقیقه‌ای بسته می‌شوند؛ رفتاری مطابق نسخهٔ قبل.
 - **Rollback فوری:** `TITAN_IMAGE_TAG=463595a docker compose up -d worker` در `/opt/titan` (یا `git merge --ff-only 02dfdba` تنها برای کد)؛ هیچ Migration جدیدی اعمال نشد؛ داده‌ای حذف نشد؛ پس rollback کد/ایمیج است، نه داده.
 - **کارهای پسااستقرار:** (۱) پوش `main`/`research/...` به GitHub نیازمند credential معتبر؛ (۲) اعتبارسنجی واقعی ادامه دارد — هیچ نتیجه‌ای تا پاس‌شدن gateها برای ارسال live معتبر نیست؛ (۳) مانیتورینگ ۳۰ دقیقه‌ای اولیه OK بود؛ خطایی مشاهده نشد.
+
+#### [2026-12-07 16:55 UTC] پیوست deploy — پین `TITAN_IMAGE_TAG` و `:latest`
+- `titan-worker:latest` به `811b1b64fd67` (همان 82fb3e6) retag شد تا ری‌استارت‌های بعدی بدون env صریح هم نسخهٔ جدید را اجرا کنند.
+- `/opt/titan/.env` مقدار `TITAN_IMAGE_TAG=463595a` داشت که با ری‌استارت آیندهٔ `docker compose up` **تصویر قدیمی را برمی‌گرداند**؛ با بکاپ اولیه روی سرور (`/opt/titan-backups/env.pre_sniper_<ts>`, mode 600؛ دایرکتوری `/opt/titan-backups` به دلیل پاکسازی قبلی روی دیسک وجود نداشت و با mode 700 دوباره ساخته شد) به `TITAN_IMAGE_TAG=82fb3e6` اصلاح شد. `docker compose config` هر دو سرویس worker و migrate را `titan-worker:82fb3e6` رندر می‌کند. هیچ کانتینری در این مرحله recreate نشد.
