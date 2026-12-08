@@ -68,3 +68,9 @@ Toobit API ──► Snapshot/Ingest (موجود) ──► Pre-Move Hunter (م�
 2. ساخت Event Dataset 1d + 4h (next file: scripts/premove_event_dataset.py).
 3. اجرای retrospective فاز C روی 1d و 4h با foldهای زمانی → گزارش.
 4. هر کشف معتبر ⇒ جلسهٔ تصمیم با مالک (پروموشن هرگز بدون تأیید کتبی).
+
+## ۸. پیش‌ثبت دو برش کاندید برای باتری رسمی (2026-12-08 ثبت شد؛ قبل از دیدن نتیجهٔ نهایی باتری)
+**C-1 "Crash-Liquid SHORT" (از H3/H11):** شرط ورود (در زمان t، با دادهٔ ≤ t): `atr_ratio < Q25_1d` و `vol_ratio > 1.5` و `breadth_up در quintile پایین` و `qv_sma20 ≥ $10M/روز`؛ جهت SHORT؛ افق 1 روز (باز→بسته)؛ هزینه: taker 0.06% + slip 0.02%/سمت + funding 3×0.01%.
+**C-2 "Exhaustion SHORT" (از H9/H3):** شرط: `dist_sma20 > +8%` و `vol_ratio > 1.3` و `dist_lo20 > +30%` و `breadth_up < 0.4` و `btc_ret_20 < 0`؛ جهت SHORT؛ افق 1 روز؛ همان هزینه.
+**باتری هر دو (جداگانه):** foldهای زمانی (ثلث‌های 2024-2026 + همهٔ A/B/C)؛ funding stress؛ breadth per-fold (>50% قراردادهای قابل‌معامله مثبت یا بدون تمرکز شدید)؛ costs tiered؛ per-contract dispersion؛ مقایسه با baselineهای random/liquidity/regime-only؛ ablation (حذف breadth، حذف qv فیلتر، حذف vol_ratio). معیار قبول: PF>1.2 خالص در همهٔ era های A/B/C با n قابل‌قبول، یا حداقل دو era + fold3 باقی‌مانده؛ در غیر این‌صورت **رد و بسته**.
+**همین امروز صراحتاً ثبت می‌شود:** اعداد اکتشافی به‌خودیِ خود اثبات نیستند؛ اگر باتری رد کند، موتور ساخته نمی‌شود و مأموریت با نتیجهٔ منفی مستند بسته می‌شود.
