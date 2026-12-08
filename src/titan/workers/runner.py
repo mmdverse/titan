@@ -18,6 +18,7 @@ from titan.workers.jobs import (
     run_core_intelligence,
     run_day_hunt_signals,
     run_fast_short_term_lifecycle,
+    run_market_anomaly_digest,
     run_market_overview,
     run_paper_trading,
     run_short_term_outcomes,
@@ -51,6 +52,7 @@ class TitanWorker:
         *,
         cron_second: str | None = None,
         cron_minute: str = "*",
+        cron_hour: str = "*",
         default_seconds: int | None = None,
     ) -> None:
         """Register a job with deterministic wall-clock phase separation.
@@ -63,7 +65,9 @@ class TitanWorker:
         """
         use_cron = cron_second is not None and (default_seconds is None or seconds == default_seconds)
         trigger_kwargs: dict[str, Any] = (
-            {"minute": cron_minute, "second": cron_second} if use_cron else {"seconds": seconds}
+            {"hour": cron_hour, "minute": cron_minute, "second": cron_second}
+            if use_cron
+            else {"seconds": seconds}
         )
         self.scheduler.add_job(
             self._run,
@@ -138,6 +142,16 @@ class TitanWorker:
             300,
             cron_second="30",
             default_seconds=60,
+        )
+        self._add(
+            "market-anomalies-digest",
+            lambda: run_market_anomaly_digest(self.database, self.settings),
+            86400,
+            900,
+            cron_minute="0",
+            cron_hour="5",
+            cron_second="30",
+            default_seconds=86400,
         )
         self._add(
             "market-overview",

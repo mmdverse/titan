@@ -363,7 +363,7 @@ class TelegramCommandBot:
             "⚙️ تنظیمات ربات و اعلان‌ها\n\n"
             f"🔔 هشدارهای کف تاریخی (ATL): {icon(atl_on)}\n"
             f"🎯 سیگنال‌ها: {icon(trade_on)}\n"
-            f"⚠️ اتفاقای غیرعادی بازار: {icon(anom_on)}\n\n"
+            f"📋 خلاصهٔ روزانهٔ ناهنجاری‌ها: {icon(anom_on)}\n\n"
             f"⚡ موتور کوتاه‌مدت: {icon(short_on)}\n"
             f"🏹 موتور شکار روز: {icon(dayhunt_on)}"
         )
@@ -378,7 +378,7 @@ class TelegramCommandBot:
                 ],
                 [
                     {
-                        "text": f"⚠️ هشدار بازار: {icon(anom_on)}",
+                        "text": f"📋 خلاصهٔ روزانه: {icon(anom_on)}",
                         "callback_data": "cb:notify:MARKET_ANOMALIES",
                     }
                 ],

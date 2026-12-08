@@ -457,24 +457,22 @@ async def retry_telegram_notifications(
 
 
 async def run_anomaly_monitor(database: Database, settings: Settings) -> dict[str, Any]:
+    """Anomaly detection is telemetry-only; Telegram gets one curated daily digest instead."""
     from titan.modules.monitoring.anomalies import detect_market_anomalies
-    from titan.modules.notifications.telegram import dispatch_anomalies
 
     result = await detect_market_anomalies(database)
-    notifications: list[Any] = []
-    if result["anomaly_ids"]:
-        async with database.session() as session:
-            notifications = await dispatch_anomalies(session, settings, result["anomaly_ids"])
     return {
         **result,
-        "notifications": {
-            "attempted": len(notifications),
-            "statuses": {
-                status: sum(1 for item in notifications if item.get("status") == status)
-                for status in {item.get("status") for item in notifications}
-            },
-        },
+        "notifications": {"attempted": 0, "statuses": {}, "mode": "digest_only"},
     }
+
+
+async def run_market_anomaly_digest(database: Database, settings: Settings) -> dict[str, Any]:
+    from titan.modules.notifications.anomaly_digest import dispatch_market_anomaly_digest
+
+    now = datetime.now(tz=UTC)
+    async with database.session() as session:
+        return await dispatch_market_anomaly_digest(session, settings, now=now)
 
 
 async def run_fast_short_term_lifecycle(

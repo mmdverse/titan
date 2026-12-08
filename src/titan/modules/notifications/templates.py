@@ -291,6 +291,9 @@ def floor_message(
 
 def technical_name_fa(value: str) -> str:
     names = {
+        "VOLUME_SPIKE": "حجم غیرعادی معاملات",
+        "RAPID_5M_MOVE": "جهش سریع ۵ دقیقه‌ای",
+        "RAPID_15M_MOVE": "جهش سریع ۱۵ دقیقه‌ای",
         "STALE_MARKET_DATA": "داده بازار قدیمیه",
         "ABNORMAL_24H_MOVE": "تغییر غیرعادی قیمت در ۲۴ ساعت",
         "ABNORMAL_SPREAD": "اختلاف غیرعادی قیمت خرید و فروش",
