@@ -187,3 +187,15 @@
 - **تست محلی:** ۱۵/۱۵ تست ATL؛ ۲۳۰ passed/۹ skipped کل suite (baseline ۲۲۲/۹)؛ ruff صرفاً روی فایل‌های تغییرکرده سبز.
 - **بدون anti-spam طبق تصمیم مالک:** زنجیرهٔ تأیید ۰.۲۵٪ باقی است (تا ~۱۴ پیام/قرارداد/ساعت در ریزش‌ها ممکن است).
 - **بازگشت سریع:** `TITAN_IMAGE_TAG=dbe67df` + `docker compose up -d worker` (rollback کد/ایمیج است؛ migration اجرا نشده)؛ بازگردانی env از بکاپ‌های بالا.
+
+## 2026-12-08 — خلاصهٔ روزانهٔ ناهنجاری‌های بازار + پاکسازی ردیف‌های ارسال‌نشده (به تصمیم مالک)
+
+- **دستور مالک (۲۰۲۶-۱۲-۰۷):** جایگزینی هشدارهای لحظه‌ای `MARKET_ANOMALIES` با **یک digest روزانه** (گزینه C) و **حذف ردیف‌های هرگز-اعلان‌نشده** از `market_anomalies`.
+- **وضعیت قبل:** ۱۸ ارسال لحظه‌ای `MARKET_ANOMALY` طی ~۲۴ ساعت («رویداد بازار … شدت: بحرانی» — بدون هیچ گیت اعتبارسنجی؛ «بحرانی» فقط یعنی score≥85)؛ ~۱٬۱۵۰ ردیف/ساعت نوشته می‌شد؛ مالک toggle را در 2026-12-07 23:06:57Z خاموش کرد.
+- **تغییر کد (`29f440b`، main):** job روزانهٔ `market-anomalies-digest` (**05:30 UTC**، قلاب cron `hour=5,minute=0,second=30`)؛ تشخیص همچنان هر دقیقه اجرا می‌شود ولی **telemetry-only** (`notifications: {mode: "digest_only"}`)؛ digest فارسی، فقط وقتی چیزی قابل‌توجه است: پنجرهٔ ۲۴h؛ شمارش breadth برای ۸ نوع؛ تا ۶ مورد ⭐ (score≥۸۰، بهترین per contract+type)؛ یادداشت عملیاتی STALE در صورت ≥۲۵؛ سلب مسئولیت «صرفاً اطلاعاتی است؛ توصیهٔ معاملاتی نیست»؛ سکوت در روزهای ساکت. تحویل با `_deliver` و `dedupe_key=market-anomaly-digest:{date}`.
+- **گیت تحویل = همان toggle `MARKET_ANOMALIES`** — فعلاً **OFF** (تصمیم مالک): تا وقتی از داخل ربات روشنش نکند، **هیچ digest ارسال نمی‌شود**. این تعمدی است؛ realtime فعلاً خاموش می‌ماند. دکمهٔ ربات به «📋 خلاصهٔ روزانهٔ ناهنجاری‌ها» تغییر کرد.
+- **پاکسازی DB:** pg_dump تازه `/opt/backups/pre-digest-purge-20261208T000425Z.dump` (~۴۷۶MB؛ `pg_restore --list` معتبر و شامل `market_anomalies`)؛ هیچ FK به `market_anomalies` ارجاع نمی‌دهد؛ `DELETE … WHERE notified_at IS NULL` ⇒ **۲۴٬۶۷۴ ردیف حذف شد**؛ باقیمانده: **۱۸ ردیف notified** + deliveries مربوطه حفظ شدند.
+- **استقرار:** bundle SSH → `/opt/titan` main `dabc673 → 29f440b` (ff)؛ ایمیج `titan-worker:29f440b` (build موفق)؛ `.env` پین به همان tag (بکاپ `.env.bak-digest-*` در `/opt/titan`)؛ worker **healthy** (restartcount=0)؛ `market-anomalies-digest` در `worker_started` ثبت شد (junto با بقیهٔ jobها)؛ ATL / short-term / day-hunt بدون تغییر.
+- **تست محلی:** 248 passed / 9 skipped (شامل ۵ تست تازهٔ `test_anomaly_digest.py`)؛ ruff سبز روی همهٔ فایل‌های تغییرکرده.
+- **Rollback:** `TITAN_IMAGE_TAG=775a10c` + `docker compose up -d worker` (کد/ایمیج)؛ حذف داده با بکاپ کامل بالا قابل restore است (`pg_restore`)؛ migration اجرا نشده.
+- **GitHub:** همچنان **پوش نشده** (credential در محیط نیست)؛ `origin/main` = `02dfdba`. انتقال فقط bundle SSH.
