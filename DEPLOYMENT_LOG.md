@@ -199,3 +199,17 @@
 - **تست محلی:** 248 passed / 9 skipped (شامل ۵ تست تازهٔ `test_anomaly_digest.py`)؛ ruff سبز روی همهٔ فایل‌های تغییرکرده.
 - **Rollback:** `TITAN_IMAGE_TAG=775a10c` + `docker compose up -d worker` (کد/ایمیج)؛ حذف داده با بکاپ کامل بالا قابل restore است (`pg_restore`)؛ migration اجرا نشده.
 - **GitHub:** همچنان **پوش نشده** (credential در محیط نیست)؛ `origin/main` = `02dfdba`. انتقال فقط bundle SSH.
+
+## 2026-12-08 — Pre-Move Hunter: C-1 «Crash-Liquid SHORT» Shadow-log (فقط ثبت؛ بدون هیچ ارسال) — دستور صریح مالک
+
+- **دستور مالک (۲۰۲۶-۱۲-۰۸، ask_user):** گزینهٔ `shadow_c1` — سیگنال‌های C-1 (فقط tier $10–50M، SHORT) به‌صورت shadow-log مستقل پیاده شوند؛ **هیچ پیامی به کانال عمومی نمی‌رود**؛ ۸–۱۲ هفته دادهٔ forward جمع شود؛ تصمیم نهایی پروموشن فقط با شواهد واقعی + تأیید کتبی. C-2 همچنان رد است.
+- **تغییر کد:** `b4f564b` (main). ماژول `titan/modules/premove/c1_shadow.py`: ویژگی‌های causal (ATR10/ATR60 `atr_ratio`، `vol_ratio` vs SMA20 (شامل کندل فعلی، مطابق تعریف باتری)، `qv_sma20`)؛ breadth_up روی همهٔ قراردادهای فعال PERPETUAL کریپتو؛ thresholdهای فریزشده از کوانتیل‌های full-sample که در این session دوباره از `1d-export-20261208.csv` محاسبه شدند: `atr_ratio < 0.6852791878172587` (Q25)، `breadth_up < 0.189453125` (Q20)، `vol_ratio > 1.5`، `qv_sma20 ∈ [$10M, $50M)`. ورود فرضی در open کندل بعدی، خروج در close همان (افق 1 روزه)؛ ret_1d..5d + mfe/mae مخصوص SHORT در `backfill_c1_outcomes`.
+- **جدول:** `premove_shadow_signals` — migration `a5b6c7d8e9f0` (head؛ `alembic_version` روی prod = `a5b6c7d8e9f0`).
+- **جاب worker:** `premove-c1-shadow` (daily **00:40:20 UTC**، بعد از بسته‌شدن 1d). گیت: `TITAN_PREMOVE_SHADOW_ENABLED` (پیش‌فرض false). **هیچ تماس با sniper pipeline / outbox / Telegram ندارد.**
+- **بکاپ:** `/opt/backups/pre-premove-shadow-20261208T022136Z.dump` (pg_dump -Fc -Z6, ۵۲۴MB، `pg_restore --list`=۴۶۵ entries، sha256 `50c5d377…`). `.env` بکاپ: `/opt/backups/env.pre-preshadow-*` (mode 600).
+- **استقرار:** bundle SSH → `/opt/titan` main `cafc8a1 → b4f564b` (ff)؛ image `titan-worker:b4f564b`؛ `.env` → `TITAN_IMAGE_TAG=b4f564b` و **`TITAN_PREMOVE_SHADOW_ENABLED=true`** (صریحاً طبق دستور مالک برای شروع جمع‌آوری ۸–۱۲ هفته شواهد forward؛ برای توقف: مقدار را `false` کنید و worker را recreate کنید)؛ alembic upgrade قبل از restart اجرا شد؛ worker healthy (restartcount=0)؛ `premove-c1-shadow` در `worker_started` دیده شد (جاب ۲۰ عددی).
+- **راستی‌آزمایی زنده (کانتینر یک‌باره، application_name=titan-shadow-verify):** `{"signals": {"status": "OK", "signal_time": "2026-12-07T00:00:00+00:00", "universe": 513, "breadth_up": 0.6218, "candidates": 0, "inserted": 0}, "outcomes": {"filled": 0, "pending": 0}}` — مسیر کامل خوانش→ویژگی→انتخاب→flush سالم؛ ۰ ردیف (breadth امروز 0.62 ≫ آستانهٔ 0.189 ⇒ سکوت صحیح)؛ ۰ خطا در ۱۵ دقیقهٔ بعدی؛ ATL/short-term/day-hunt بدون تغییر.
+- **تست محلی:** 256 passed / 9 skipped (پایه 248 + ۸ تست تازه)؛ ruff سبز روی فایل‌های تغییرکرده؛ `alembic heads` = `a5b6c7d8e9f0` (single head).
+- **Rollback:** `TITAN_PREMOVE_SHADOW_ENABLED=false` + `docker compose up -d worker` (دادهٔ ثبت‌شده دست‌نخورده می‌ماند)؛ image قبلی `titan-worker:29f440b`؛ schema rollback فقط با `alembic downgrade a5b6c7d8e9f0` بعد از بکاپ (وارونگی: DROP TABLE). هیچ داده‌ای حذف نشد.
+- **GitHub:** همچنان **پوش نشده** (credential در محیط نیست)؛ انتقال فقط bundle SSH.
+- **قرارداد سنجش forward (binding):** تصمیم پروموشن C-1 فقط بعد از ۸–۱۲ هفته (یا n ≥ ~۶۰ کاندید) با ret_1d..5d/mfe/mae تجمیعی؛ اگر PF forward < 1.1 یا پیوستگی تاریخی نداشت ⇒ رد قطعی. هیچ پروکشنی بدون تأیید کتبی مالک.
