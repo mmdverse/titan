@@ -21,6 +21,7 @@ from titan.workers.jobs import (
     run_market_anomaly_digest,
     run_market_overview,
     run_paper_trading,
+    run_premove_c1_shadow,
     run_short_term_outcomes,
     run_short_term_signals,
     run_strategy_signals,
@@ -151,6 +152,16 @@ class TitanWorker:
             cron_minute="0",
             cron_hour="5",
             cron_second="30",
+            default_seconds=86400,
+        )
+        self._add(
+            "premove-c1-shadow",
+            lambda: run_premove_c1_shadow(self.database, self.settings),
+            86400,
+            900,
+            cron_minute="40",
+            cron_hour="0",
+            cron_second="20",
             default_seconds=86400,
         )
         self._add(

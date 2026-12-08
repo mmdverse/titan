@@ -979,3 +979,36 @@ class ShortTermSelectionCandidate(Base):
     state: Mapped[str] = mapped_column(String(16), default="PENDING", nullable=False)
     dispatch_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PremoveShadowSignal(Base):
+    """C-1 «Crash-Liquid SHORT» shadow observations — informational only, never dispatched.
+
+    Research-shadow for the pre-move hunter battery; NOT a validated strategy.
+    Every row is a hypothetical 1-day short (enter at next 1d open, exit at next 1d close).
+    """
+
+    __tablename__ = "premove_shadow_signals"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_premove_shadow_dedupe"),
+        Index("ix_premove_shadow_time", "signal_time"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    signal_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False, default="1d")
+    direction: Mapped[str] = mapped_column(String(10), nullable=False, default="SHORT")
+    thresholds_version: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="battery-full-sample-v1"
+    )
+    features: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    entry_open: Mapped[Decimal | None] = mapped_column(Price)
+    exit_close: Mapped[Decimal | None] = mapped_column(Price)
+    ret_1d: Mapped[Decimal | None] = mapped_column(Price)
+    ret_2d: Mapped[Decimal | None] = mapped_column(Price)
+    ret_3d: Mapped[Decimal | None] = mapped_column(Price)
+    ret_5d: Mapped[Decimal | None] = mapped_column(Price)
+    mfe_1d: Mapped[Decimal | None] = mapped_column(Price)
+    mae_1d: Mapped[Decimal | None] = mapped_column(Price)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

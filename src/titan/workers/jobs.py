@@ -475,6 +475,15 @@ async def run_market_anomaly_digest(database: Database, settings: Settings) -> d
         return await dispatch_market_anomaly_digest(session, settings, now=now)
 
 
+async def run_premove_c1_shadow(database: Database, settings: Settings) -> dict[str, Any]:
+    if not settings.premove_shadow_enabled:
+        return {"status": "DISABLED"}
+    from titan.modules.premove.c1_shadow import run_c1_shadow
+
+    async with database.session() as session:
+        return await run_c1_shadow(session)
+
+
 async def run_fast_short_term_lifecycle(
     database: Database, settings: Settings, client: ToobitPublicClient
 ) -> dict[str, Any]:

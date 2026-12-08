@@ -49,3 +49,16 @@
 ## ۵. تبدیل به ação
 - اگر مالک تأیید کند: C-1 به‌عنوان **Shadow بدون ارسال به کانال عمومی** (signal log / paper engine موجود) فعال شود با tier $10–50M؛ n طی ۸–۱۲ هفته جمع شود؛ بعد تصمیم نهایی.
 - فعلاً هیچ ارسالی راه نمی‌اندازیم.
+
+## ۶. وضعیت Shadow C-1 (به‌روزرسانی ۲۰۲۶-۱۲-۰۸ — تأیید مالک: فقط Shadow، بدون ارسال)
+**تصمیم مالک (۲۰۲۶-۱۲-۰۸):** گزینهٔ `shadow_c1` — پیاده‌سازی فقط-ثبت (logging-only) برای C-1 «Crash-Liquid SHORT»، **فقط tier $10–50M**، بدون هیچ پیام Telegram/کانال عمومی، بدون هیچ sizing. ۸–۱۲ هفته دادهٔ forward جمع می‌شود؛ تصمیم نهایی پروموشن فقط با شواهد واقعی + تأیید کتبی مالک. C-2 همچنان رد است.
+
+**پیاده‌سازی شده (این commit):**
+- جدول `premove_shadow_signals` (migration `a5b6c7d8e9f0`, head): کلید dedupe `c1:{symbol}:{date}`؛ ستون‌های features (JSON)، entry_open/exit_close، ret_1d..5d، mfe_1d/mae_1d (MFE/MAE مخصوص SHORT).
+- ماژول `titan/modules/premove/c1_shadow.py`: ویژگی‌های causal (ATR10/ATR60 `atr_ratio`، `vol_ratio` vs SMA20، `qv_sma20`)؛ breadth_up روی همهٔ قراردادهای فعال PERPETUAL کریپتو (≥۱۰۰)؛ thresholdهای فریزشدهٔ Full-sample: `atr_ratio < 0.6852791878172587` (Q25)، `breadth_up < 0.189453125` (Q20)، `vol_ratio > 1.5`، `qv_sma20 ∈ [$10M, $50M)`.
+- جاب worker `premove-c1-shadow` (daily 00:40:20 UTC، بعد از بسته‌شدن 1d): ورود به‌عنوان فرضی در open کندل بعدی، خروج در close همان؛ فقط وقتی `PREMOVE_SHADOW_ENABLED=true` (پیش‌فرض **false**).
+- **هیچ تماسی با sniper pipeline / outbox / Telegram ندارد.**
+
+**روش‌شناسی ارزیابی forward (binding):** پس از ۸–۱۲ هفته (یا وقتی n ≥ ~۶۰ کاندید shadow ثبت شد)، ret_1d..5d و mfe/mae aggregated می‌شوند؛ شکست بالقوهٔ قاعده: PF forward < 1.1 یا پیوستگی روندهای تاریخی ندارد ⇒ رد قطعی. هرگونه پروموشن مستلزم مرور کتبی و تأیید مالک است.
+
+**صادقانه:** تا امروز هیچ نمونهٔ forward وجود ندارد؛ هر چیزی که در این گزارش آمده backtest است. Shadow فقط شواهد واقعی می‌سازد.
