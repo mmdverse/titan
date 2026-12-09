@@ -15,7 +15,7 @@ from titan.core.config import Settings
 from titan.db.models import Contract, Exchange, MarketCandle, ShortTermLifecycleEvent
 from titan.db.session import Database
 from titan.modules.notifications import lifecycle_outbox
-from titan.modules.short_term.service import _persist_candidate, update_short_term_lifecycle
+from titan.modules.short_term.service import SetupCandidate, _persist_candidate, update_short_term_lifecycle
 
 
 @pytest.mark.asyncio

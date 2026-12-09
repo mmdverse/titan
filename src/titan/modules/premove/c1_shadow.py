@@ -12,11 +12,11 @@ requires the owner's written approval after forward evidence accumulates.
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from titan.db.models import Contract, MarketCandle, PremoveShadowSignal
@@ -105,17 +105,21 @@ async def _load_bars(
     session: AsyncSession, contract_id: int, limit: int = FETCH_BARS
 ) -> list[dict[str, Any]]:
     rows = (
-        await session.execute(
-            select(MarketCandle)
-            .where(
-                MarketCandle.contract_id == contract_id,
-                MarketCandle.timeframe == "1d",
-                MarketCandle.is_closed.is_(True),
+        (
+            await session.execute(
+                select(MarketCandle)
+                .where(
+                    MarketCandle.contract_id == contract_id,
+                    MarketCandle.timeframe == "1d",
+                    MarketCandle.is_closed.is_(True),
+                )
+                .order_by(MarketCandle.open_time.desc())
+                .limit(limit)
             )
-            .order_by(MarketCandle.open_time.desc())
-            .limit(limit)
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     return [
         {
             "open_time": row.open_time,
@@ -131,9 +135,7 @@ async def _load_bars(
 
 
 async def compute_c1_signals(session: AsyncSession) -> dict[str, Any]:
-    contracts = (
-        await session.execute(select(Contract.id, Contract.symbol).where(*ELIGIBLE_FILTER))
-    ).all()
+    contracts = (await session.execute(select(Contract.id, Contract.symbol).where(*ELIGIBLE_FILTER))).all()
     feature_rows: list[dict[str, Any]] = []
     ret_1d_values: list[float] = []
     for contract_id, symbol in contracts:
@@ -192,47 +194,91 @@ async def compute_c1_signals(session: AsyncSession) -> dict[str, Any]:
 
 
 async def backfill_c1_outcomes(session: AsyncSession) -> dict[str, Any]:
+    """Fill missing legacy hypothetical outcomes using only contiguous closed daily bars.
+
+    These remain historical next-open marks, NOT executable forward returns:
+    the C-1 job runs after that open. Existing values are never overwritten.
+    Most recent incomplete observations are processed first, with bounded work;
+    old unresolved gaps require a separate reconciliation run.
+    """
     rows = (
         await session.scalars(
-            select(PremoveShadowSignal).where(PremoveShadowSignal.ret_1d.is_(None))
+            select(PremoveShadowSignal)
+            .where(
+                or_(
+                    PremoveShadowSignal.exit_close.is_(None),
+                    PremoveShadowSignal.ret_1d.is_(None),
+                    PremoveShadowSignal.ret_2d.is_(None),
+                    PremoveShadowSignal.ret_3d.is_(None),
+                    PremoveShadowSignal.ret_5d.is_(None),
+                    PremoveShadowSignal.mfe_1d.is_(None),
+                    PremoveShadowSignal.mae_1d.is_(None),
+                )
+            )
+            .order_by(PremoveShadowSignal.signal_time.desc(), PremoveShadowSignal.id.desc())
+            .limit(500)
         )
     ).all()
     filled = 0
     now = datetime.now(tz=UTC)
     for row in rows:
         bars = (
-            await session.execute(
-                select(MarketCandle)
-                .where(
-                    MarketCandle.contract_id == row.contract_id,
-                    MarketCandle.timeframe == "1d",
-                    MarketCandle.is_closed.is_(True),
-                    MarketCandle.open_time > row.signal_time,
+            (
+                await session.execute(
+                    select(MarketCandle)
+                    .where(
+                        MarketCandle.contract_id == row.contract_id,
+                        MarketCandle.timeframe == "1d",
+                        MarketCandle.is_closed.is_(True),
+                        MarketCandle.open_time > row.signal_time,
+                    )
+                    .order_by(MarketCandle.open_time.asc())
+                    .limit(5)
                 )
-                .order_by(MarketCandle.open_time.asc())
-                .limit(5)
             )
-        ).scalars().all()
-        if not bars:
+            .scalars()
+            .all()
+        )
+        signal_time = row.signal_time
+        if signal_time.tzinfo is None:
+            signal_time = signal_time.replace(tzinfo=UTC)  # SQLite test DB
+        contiguous: list[MarketCandle] = []
+        for bar in bars:
+            bar_time = bar.open_time
+            if bar_time.tzinfo is None:
+                bar_time = bar_time.replace(tzinfo=UTC)
+            if bar_time != signal_time + timedelta(days=len(contiguous) + 1):
+                break
+            values = [_to_float(v) for v in (bar.open, bar.high, bar.low, bar.close)]
+            if not all(math.isfinite(v) and v > 0 for v in values):
+                break
+            if values[2] > min(values[0], values[3]) or values[1] < max(values[0], values[3]):
+                break
+            contiguous.append(bar)
+        if not contiguous:
             continue
+        if row.entry_open is not None and row.entry_open != contiguous[0].open:
+            continue  # changed historical entry; never mix incompatible labels
+        changed = False
         if row.entry_open is None:
-            row.entry_open = bars[0].open
+            row.entry_open = contiguous[0].open
+            changed = True
         entry = _to_float(row.entry_open)
-        if entry <= 0:
-            continue
-        closes = [_to_float(b.close) for b in bars]
-        highs = [_to_float(b.high) for b in bars]
-        lows = [_to_float(b.low) for b in bars]
-        if len(bars) >= 1:
-            row.exit_close = bars[0].close
-            row.ret_1d = Decimal(str(closes[0] / entry - 1))
-            # SHORT: favorable = price falls, adverse = price rises
-            row.mfe_1d = Decimal(str(1 - lows[0] / entry))
-            row.mae_1d = Decimal(str(highs[0] / entry - 1))
-        for idx, name in ((1, "2d"), (2, "3d"), (4, "5d")):
-            if len(bars) > idx:
-                setattr(row, f"ret_{name}", Decimal(str(closes[idx] / entry - 1)))
-        filled += 1
+        first = contiguous[0]
+        for name, value in (
+            ("exit_close", first.close),
+            ("ret_1d", Decimal(str(_to_float(first.close) / entry - 1))),
+            ("mfe_1d", Decimal(str(1 - _to_float(first.low) / entry))),
+            ("mae_1d", Decimal(str(_to_float(first.high) / entry - 1))),
+        ):
+            if getattr(row, name) is None:
+                setattr(row, name, value)
+                changed = True
+        for idx, name in ((1, "ret_2d"), (2, "ret_3d"), (4, "ret_5d")):
+            if len(contiguous) > idx and getattr(row, name) is None:
+                setattr(row, name, Decimal(str(_to_float(contiguous[idx].close) / entry - 1)))
+                changed = True
+        filled += int(changed)
     await session.flush()
     return {"filled": filled, "pending": len(rows) - filled, "checked_at": now.isoformat()}
 
