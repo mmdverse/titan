@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import Any
 
@@ -483,8 +484,45 @@ async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: 
     return result
 
 
-def _short_term_text(signal: ShortTermSignal, symbol: str, tick_size: Any = None) -> str:
-    return signal_message(
+def _is_sniper(signal: ShortTermSignal) -> bool:
+    return (signal.context or {}).get("engine") == "sniper"
+
+
+def _sniper_delivery_rejection(signal: ShortTermSignal, now: datetime) -> str | None:
+    """Fail closed on stale or inconsistent Sniper signals without using score/100."""
+    from titan.modules.sniper.validation import family_verdict
+
+    context = signal.context or {}
+    indicators = signal.indicators or {}
+    if (
+        context.get("validation_verdict") != "VALIDATED"
+        or indicators.get("engine") != "sniper"
+        or family_verdict(signal.setup, signal.direction, signal.timeframe) != "VALIDATED"
+    ):
+        return "sniper_not_validated"
+    try:
+        rr = Decimal(str(signal.risk_reward))
+        model_rr = Decimal(str(indicators.get("net_rr")))
+    except (InvalidOperation, ValueError, TypeError):
+        return "sniper_invalid_rr"
+    if not rr.is_finite() or not model_rr.is_finite() or rr < 4 or model_rr < 4:
+        return "sniper_invalid_rr"
+    if abs(rr - model_rr) > Decimal("0.000001"):
+        return "sniper_rr_mismatch"
+    signal_time = signal.signal_time
+    if signal_time.tzinfo is None:
+        signal_time = signal_time.replace(tzinfo=UTC)
+    age = now - signal_time
+    if age < timedelta(0) or age > timedelta(minutes=15):
+        return "sniper_candle_too_old_or_future"
+    return None
+
+
+def _short_term_text(
+    signal: ShortTermSignal, symbol: str, tick_size: Any = None, *, estimated_rr: Any = None
+) -> str:
+    sniper = _is_sniper(signal)
+    text = signal_message(
         direction=signal.direction,
         symbol=symbol,
         timeframe=signal.timeframe,
@@ -492,18 +530,27 @@ def _short_term_text(signal: ShortTermSignal, symbol: str, tick_size: Any = None
         entry_high=signal.entry_high,
         targets=[signal.tp1, signal.tp2, signal.tp3],
         stop=signal.stop_loss,
-        risk_reward=signal.risk_reward,
-        score=signal.score,
-        issued_at=signal.signal_time,
+        risk_reward=estimated_rr if sniper else signal.risk_reward,
+        score=None if sniper else signal.score,
+        issued_at=datetime.now(tz=UTC) if sniper else signal.signal_time,
         expires_at=signal.expires_at,
         tick_size=tick_size,
         score_scale=100.0,
-    ) + (
-        "\n\n⏳ مهلت بالا فقط برا وروده؛ بعد از ورود، تارگت‌ها و حد بگایی جداگونه پیگیری می‌شن."
-        " زمان صدور، زمان بسته‌شدن کندل مبنای سیگناله."
-        if (signal.context or {}).get("entry_policy") == "INVALIDATION_OR_24H_V1"
-        else ""
+        issued_label="زمان آماده‌سازی پیام" if sniper else "زمان صدور",
+        candle_close_at=signal.signal_time if sniper else None,
+        rr_label="نسبت سود به ضرر برآوردی (R:R)" if sniper else "نسبت سود به ضرر (R:R)",
     )
+    if sniper:
+        text += (
+            "\nاین نسبت برآوردیه: اسپرد فعلی، کارمزد و لغزش ثابت و بودجه فاندینگ ۲۴ ساعت لحاظ شده؛"
+            " هزینه و اجرای واقعی ممکنه متفاوت باشه."
+        )
+    if (signal.context or {}).get("entry_policy") == "INVALIDATION_OR_24H_V1":
+        text += (
+            "\n\n⏳ مهلت بالا فقط برا وروده؛ بعد از ورود، تارگت‌ها و حد بگایی جداگونه پیگیری می‌شن."
+            " زمان صدور، زمان بسته‌شدن کندل مبنای سیگناله."
+        )
+    return text
 
 
 async def notify_market_condition(
@@ -693,7 +740,20 @@ async def notify_short_term_signal(
     category = categories["TRADE_SIGNALS"]
     if not category.enabled:
         return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
-    if float(row.score) < float(category.min_score):
+    cost_estimate = None
+    if _is_sniper(row):
+        now = datetime.now(tz=UTC)
+        rejection = _sniper_delivery_rejection(row, now)
+        if rejection is not None:
+            return {"status": "FILTERED", "reason": rejection}
+        from titan.modules.notifications.sniper_delivery_cost import check_costs
+
+        rejection, cost_estimate = await check_costs(session, row, now)
+        if rejection is not None:
+            return {"status": "FILTERED", "reason": rejection}
+        if cost_estimate is None:
+            return {"status": "FILTERED", "reason": "sniper_cost_input_missing"}
+    elif float(row.score) < float(category.min_score):
         return {"status": "FILTERED", "reason": "score"}
     if category.timeframes and row.timeframe not in category.timeframes:
         return {"status": "FILTERED", "reason": "timeframe"}
@@ -718,7 +778,12 @@ async def notify_short_term_signal(
                 await _send_opposite_warning(session, settings, row, previous, delivery, contract.symbol)
             )
             suppressed.append({"chat_id": chat_id, "status": "OPPOSITE_WARNING"})
-    base_text = _short_term_text(row, contract.symbol, contract.tick_size)
+    base_text = _short_term_text(
+        row,
+        contract.symbol,
+        contract.tick_size,
+        estimated_rr=cost_estimate.rr if cost_estimate is not None else None,
+    )
     if interactive:
         base_text = offer_text(
             base_text,
@@ -738,6 +803,16 @@ async def notify_short_term_signal(
                 "timeframe": row.timeframe,
                 "setup": row.setup,
                 "score": float(row.score),
+                **(
+                    {
+                        "rr_cost_estimate": str(cost_estimate.rr),
+                        "spread_at_decision": str(cost_estimate.spread),
+                        "funding_budget_24h": str(cost_estimate.funding_budget),
+                        "funding_period_hours": cost_estimate.funding_period_hours,
+                    }
+                    if cost_estimate is not None
+                    else {}
+                ),
             },
             chat_ids=new_targets,
             reply_markup=markup,
@@ -1012,6 +1087,33 @@ async def retry_failed_deliveries(
                 delivery.status = "CANCELLED"
                 delivery.error = "Entry opportunity expired or no longer new"
                 continue
+            if _is_sniper(signal):
+                rejection = _sniper_delivery_rejection(signal, now_utc)
+                if rejection is None:
+                    from titan.modules.notifications.sniper_delivery_cost import check_costs
+
+                    rejection, estimate = await check_costs(session, signal, now_utc)
+                else:
+                    estimate = None
+                if rejection is not None or estimate is None:
+                    delivery.status = "CANCELLED"
+                    delivery.error = rejection or "sniper_cost_input_missing"
+                    continue
+                contract = await session.get(Contract, signal.contract_id)
+                if contract is None:
+                    delivery.status = "CANCELLED"
+                    delivery.error = "sniper_contract_missing"
+                    continue
+                delivery.payload = {
+                    **(delivery.payload or {}),
+                    "_text": _short_term_text(
+                        signal, contract.symbol, contract.tick_size, estimated_rr=estimate.rr
+                    ),
+                    "rr_cost_estimate": str(estimate.rr),
+                    "spread_at_decision": str(estimate.spread),
+                    "funding_budget_24h": str(estimate.funding_budget),
+                    "funding_period_hours": estimate.funding_period_hours,
+                }
             existing = await _existing_signal_deliveries(session, signal, [int(delivery.chat_id)], wait=False)
             if existing is None:
                 continue  # another transaction owns this contract; retry on the next run

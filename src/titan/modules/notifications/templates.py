@@ -114,6 +114,9 @@ def signal_message(
     expires_at: Any,
     tick_size: Any = None,
     score_scale: float = 100.0,
+    issued_label: str = "زمان صدور",
+    candle_close_at: Any = None,
+    rr_label: str = "نسبت سود به ضرر (R:R)",
 ) -> str:
     long = direction.upper() in {"LONG", "BUY"}
     title = "🟢 لانگ بگیر" if long else "🔴 شورت بگیر"
@@ -140,13 +143,15 @@ def signal_message(
         try:
             rr = Decimal(str(risk_reward))
             if rr.is_finite() and rr > 0:
-                lines.append(f"نسبت سود به ضرر (R:R): <b>۱:{price(rr)}</b>")
+                lines.append(f"{escape(rr_label)}: <b>۱:{price(rr)}</b>")
         except (InvalidOperation, ValueError):
             pass
     if score is not None:
         lines.append(f"امتیاز سیگنال: <b>{score_out_of_ten(score, source_scale=score_scale)} از ۱۰</b>")
     if issued_at is not None:
-        lines.append(f"زمان صدور: {timestamp_fa(issued_at)}")
+        lines.append(f"{escape(issued_label)}: {timestamp_fa(issued_at)}")
+    if candle_close_at is not None:
+        lines.append(f"زمان بسته‌شدن کندل مبنا: {timestamp_fa(candle_close_at)}")
     if expires_at is not None:
         lines.append(f"مهلت ورود تا: {timestamp_fa(expires_at)}")
     return "\n".join(lines)
