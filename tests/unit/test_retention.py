@@ -74,13 +74,14 @@ async def test_retention_preserves_historical_candles(database) -> None:
 
 
 @pytest.mark.asyncio
-async def test_retention_keeps_newest_2200_closed_1h_bars_and_prunes_older(database) -> None:
+async def test_retention_keeps_newest_2200_closed_4h_bars_and_prunes_older(database) -> None:
     now = datetime(2026, 12, 2, tzinfo=UTC)
     keep = 2200
     async with database.session() as session:
         contract = await _contract(session)
-        # 2,260 hourly bars ending 1h ago: oldest 60 exceed the 2,200-bar bound (and 94d > 60d floor).
-        rows = [_candle(contract.id, "1h", now - timedelta(hours=i)) for i in range(1, keep + 61)]
+        # 2,260 4h bars ending 4h ago: oldest 60 exceed the 2,200-bar bound (376.7d > 270d floor,
+        # so the bar bound dominates for 4h — the 1h floor of 240d now dominates its own bar bound).
+        rows = [_candle(contract.id, "4h", now - timedelta(hours=4 * i)) for i in range(1, keep + 61)]
         session.add_all(rows)
 
     deleted = await apply_retention(database, now=now, policy=RetentionPolicy(batch_size=500))
@@ -89,13 +90,13 @@ async def test_retention_keeps_newest_2200_closed_1h_bars_and_prunes_older(datab
         remaining = (
             await session.scalars(
                 select(MarketCandle.open_time)
-                .where(MarketCandle.timeframe == "1h")
+                .where(MarketCandle.timeframe == "4h")
                 .order_by(MarketCandle.open_time)
             )
         ).all()
     assert deleted["candles"] == 60
     assert len(remaining) == keep
-    assert min(remaining).replace(tzinfo=UTC) == now - timedelta(hours=keep)
+    assert min(remaining).replace(tzinfo=UTC) == now - timedelta(hours=4 * keep)
 
 
 @pytest.mark.asyncio
@@ -115,9 +116,44 @@ async def test_retention_never_deletes_below_bar_floor_even_past_day_floor(datab
 
 
 @pytest.mark.asyncio
+async def test_retention_keeps_intraday_research_depth_within_day_floor(database) -> None:
+    """Bars newer than the (research-depth) day floor survive even past the 2,200-bar bound.
+
+    Intraday bars cannot be re-fetched from Toobit REST (shallow kline history), so the
+    1m day floor (21d) must win over the bar floor for recent data while bars older
+    than the floor are still pruned.
+    """
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    async with database.session() as session:
+        contract = await _contract(session)
+        # Cluster A: 2,400 recent 1m bars (now-40h .. now) — all inside the 21d floor.
+        session.add_all(
+            [_candle(contract.id, "1m", now - timedelta(minutes=i)) for i in range(1, 2401)]
+        )
+        # Cluster B: 200 bars at ~22 days old — beyond the 21d floor.
+        session.add_all(
+            [
+                _candle(contract.id, "1m", now - timedelta(days=22, minutes=i))
+                for i in range(200)
+            ]
+        )
+
+    deleted = await apply_retention(database, now=now, policy=RetentionPolicy(batch_size=500))
+
+    async with database.session() as session:
+        count = await session.scalar(select(func.count()).select_from(MarketCandle))
+        oldest = await session.scalar(
+            select(func.min(MarketCandle.open_time)).where(MarketCandle.timeframe == "1m")
+        )
+    assert deleted["candles"] == 200  # only the beyond-floor cluster is pruned
+    assert count == 2400
+    assert oldest is not None and oldest.replace(tzinfo=UTC) >= now - timedelta(days=21)
+
+
+@pytest.mark.asyncio
 async def test_retention_protects_open_paper_trade_window(database) -> None:
     now = datetime(2026, 12, 2, tzinfo=UTC)
-    entry_time = now - timedelta(days=200)
+    entry_time = now - timedelta(days=25)
     async with database.session() as session:
         contract = await _contract(session)
         account = PaperAccount(
@@ -143,10 +179,11 @@ async def test_retention_protects_open_paper_trade_window(database) -> None:
                 take_profits=[110],
             )
         )
-        # 2,300 bars ending now + 199d bar (inside protected window) + 210d bar (before entry - 2d).
-        session.add_all([_candle(contract.id, "1h", now - timedelta(hours=i)) for i in range(1, 2301)])
-        session.add(_candle(contract.id, "1h", now - timedelta(days=199)))
-        session.add(_candle(contract.id, "1h", now - timedelta(days=210)))
+        # 2,400 recent 1m bars + a 26d bar INSIDE the protected window (entry - 2d = 27d ago)
+        # + a 28d bar before it. Without protection the 21d 1m floor would prune the 26d bar too.
+        session.add_all([_candle(contract.id, "1m", now - timedelta(minutes=i)) for i in range(1, 2401)])
+        session.add(_candle(contract.id, "1m", now - timedelta(days=26)))
+        session.add(_candle(contract.id, "1m", now - timedelta(days=28)))
         protect = await protected_candle_since(session)
 
     assert protect == entry_time - timedelta(days=2)
@@ -155,11 +192,11 @@ async def test_retention_protects_open_paper_trade_window(database) -> None:
     async with database.session() as session:
         oldest = await session.scalar(select(func.min(MarketCandle.open_time)))
         count = await session.scalar(select(func.count()).select_from(MarketCandle))
-    # Open-trade protection keeps the ENTIRE window since entry - 2d (incl. all 2,300 recent bars
-    # and the 199d bar); only the 210d bar before the protected window is eligible for deletion.
+    # Open-trade protection keeps everything since entry - 2d (incl. the 26d bar that the
+    # research-depth floor alone would have pruned); only the 28d bar is eligible.
     assert deleted["candles"] == 1
-    assert count == 2301
-    assert oldest is not None and oldest.replace(tzinfo=UTC) == now - timedelta(days=199)
+    assert count == 2401
+    assert oldest is not None and oldest.replace(tzinfo=UTC) == now - timedelta(days=26)
 
 
 @pytest.mark.asyncio

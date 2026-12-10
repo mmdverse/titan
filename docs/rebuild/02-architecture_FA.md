@@ -106,7 +106,7 @@ State افزایشی به‌جای محاسبهٔ مجدد؛ صف‌های bound
 
 | واحد | محتوا |
 |---|---|
-| **P0** | اسکلت `hunter/` + Event Bus + WS `trade`/`depth` + سازندهٔ کندل زنده + ثبت‌کنندهٔ quality-metrics + backfill عمقی 1m |
+| **P0** | اسکلت `hunter/` + Event Bus + WS `trade`/`depth` + سازندهٔ کندل زنده + ثبت‌کنندهٔ quality-metrics + sweep پوشش کندل (حداکثر عمق موجود REST؛ تاریخچهٔ عمیق‌تر از REST ممکن نیست — نگاه کنید به ممیزی) |
 | **P1** | فیچرهای pre-move + لایهٔ Prediction (فقط shadow/DB، بدون ارسال) |
 | **P2** | Price Action + Entry Trigger + ریسک + صدور سیگنال (shadow) |
 | **P3** | بک‌تستر + Replay + باتری اعتبارسنجی (گیت ورود به production) |

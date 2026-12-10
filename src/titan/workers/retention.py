@@ -4,7 +4,12 @@ Every cutoff is strictly above the maximum lookback verified across ``src/``:
 - Max bar-count lookback: 1,500 closed bars (``intelligence/features.py``, ``short_term``).
   We keep BOTH a per-timeframe day floor AND the newest 2,200 closed bars per (contract, TF),
   plus any candle newer than an open paper trade / active signal start (minus 2 days).
-- ``1h``: 60d floor AND >= 2,200 closed bars (= 91.7d) >> 45d scoring lookback.
+- Intraday bars are NOT re-fetchable: Toobit REST kline history is shallow (measured
+  2026-12-10: 1m ≈ 2.5d, 3m/5m ≈ 7-14d, 15m ≈ 30-60d, 30m ≈ 60-120d, 1h ≈ 120-240d,
+  4h ≈ 500-730d; 12h/1d deep). Deleting them destroys irreplaceable research data for
+  the Hunter validation battery (mission section 14), so intraday floors are sized to
+  keep research depth: 1m/3m: 21d, 5m: 45d, 15m: 60d, 30m: 120d, 1h: 240d.
+- ``1h``: 240d floor AND >= 2,200 closed bars (= 91.7d) — floor dominates.
 - ``4h``: 270d floor AND >= 2,200 closed bars (= 366.7d) >> 250d (1,500-bar) feature lookback.
 - ``1d``/``1w`` and ``atl_historical_candles`` and ``funding_history``: never pruned.
 - ``market_tickers``: every reader is latest-only; 24h retention (was unbounded in practice).
@@ -50,12 +55,15 @@ from titan.modules.short_term.service import ACTIVE_STATUSES as ST_ACTIVE_STATUS
 ACTIVE_SIGNAL_STATUSES = ("NEW", "PENDING", "ACTIVE", "TP1_HIT", "TP2_HIT")
 
 CANDLE_MIN_RETENTION_DAYS: dict[str, int] = {
-    "1m": 3,
-    "3m": 7,
-    "5m": 10,
-    "15m": 25,
-    "30m": 50,
-    "1h": 60,
+    # Intraday floors keep Hunter research depth: Toobit cannot re-fetch these bars
+    # (REST kline depth is measured shallow — see module docstring). Do not lower
+    # without checking that the data is re-obtainable.
+    "1m": 21,
+    "3m": 21,
+    "5m": 45,
+    "15m": 60,
+    "30m": 120,
+    "1h": 240,
     "4h": 270,
 }
 DEFAULT_KEEP_CLOSED_BARS = 2_200
