@@ -106,7 +106,7 @@ State افزایشی به‌جای محاسبهٔ مجدد؛ صف‌های bound
 
 | واحد | محتوا |
 |---|---|
-| **P0** | اسکلت `hunter/` + Event Bus + WS `trade`/`depth` + سازندهٔ کندل زنده + ثبت‌کنندهٔ quality-metrics + sweep پوشش کندل (حداکثر عمق موجود REST؛ تاریخچهٔ عمیق‌تر از REST ممکن نیست — نگاه کنید به ممیزی) |
+| **P0** | ✅ **تحویل‌شده**: اسکلت `hunter/` + Event Bus + WS `trade`/`depth` + سازندهٔ کندل زنده + ثبت‌کنندهٔ quality-metrics + sweep پوشش کندل (حداکثر عمق موجود REST؛ تاریخچهٔ عمیق‌تر از REST ممکن نیست — نگاه کنید به ممیزی) + سرویس داده‌های زنده (`HunterDataService`: WS ترید+BBO با ۵۱۳ نماد × ۹ تایم‌فریم، جدول `hunter_tick_stats` برای جریان سفارش ۱ دقیقه‌ای forward-only، صف‌های bounded، flush ردیابی‌شدهٔ ۶۰ثانیه‌ای) |
 | **P1** | فیچرهای pre-move + لایهٔ Prediction (فقط shadow/DB، بدون ارسال) |
 | **P2** | Price Action + Entry Trigger + ریسک + صدور سیگنال (shadow) |
 | **P3** | بک‌تستر + Replay + باتری اعتبارسنجی (گیت ورود به production) |
