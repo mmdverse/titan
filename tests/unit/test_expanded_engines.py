@@ -14,7 +14,6 @@ from titan.db.models import (
     MarketCondition,
     MarketOverviewSnapshot,
     MarketTicker,
-    ShortTermSignal,
 )
 from titan.exchange.toobit.schemas import Candle
 from titan.modules.market_data.collector import derive_candles
@@ -330,8 +329,7 @@ async def test_market_overview_is_market_wide_and_excludes_non_crypto(database) 
 
 @pytest.mark.asyncio
 async def test_short_term_same_bar_dedupe_and_zero_cooldown(database) -> None:
-    from titan.modules.short_term.service import SetupCandidate
-    from titan.modules.short_term.service import _cooldown_active, _persist_candidate
+    from titan.modules.short_term.service import SetupCandidate, _cooldown_active, _persist_candidate
 
     now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
     async with database.session() as session:
@@ -365,8 +363,7 @@ async def test_short_term_same_bar_dedupe_and_zero_cooldown(database) -> None:
 
 @pytest.mark.asyncio
 async def test_short_term_gap_through_entry_does_not_count_as_fill(database) -> None:
-    from titan.modules.short_term.service import SetupCandidate
-    from titan.modules.short_term.service import _persist_candidate
+    from titan.modules.short_term.service import SetupCandidate, _persist_candidate
 
     now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
     async with database.session() as session:

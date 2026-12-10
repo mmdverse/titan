@@ -34,6 +34,9 @@ class Subscription:
     params: dict[str, Any] | None = None
 
     def messages(self, chunk_size: int = 50) -> list[dict[str, Any]]:
+        if not self.symbols:
+            # Whole-market topics (e.g. wholeBookTicker) carry no symbol field.
+            return [{"topic": self.topic, "event": "sub", "params": self.params or {"binary": False}}]
         messages: list[dict[str, Any]] = []
         for index in range(0, len(self.symbols), chunk_size):
             messages.append(

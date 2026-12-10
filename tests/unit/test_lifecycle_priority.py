@@ -7,7 +7,7 @@ from tests.unit.test_entry_policy_24h import _candidate
 from tests.unit.test_expanded_engines import _contract
 from titan.db.models import ShortTermLifecycleEvent, TelegramDelivery
 from titan.modules.notifications import lifecycle_outbox
-from titan.modules.short_term.service import SetupCandidate, _persist_candidate
+from titan.modules.short_term.service import _persist_candidate
 
 
 @pytest.mark.asyncio
