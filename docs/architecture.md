@@ -1,21 +1,30 @@
-# Architecture
+# معماری و رفتار سیستم
 
-Code baseline `67d3dd1`, reviewed 2026-12-06. See [dated production status](CURRENT_STATUS_FA.md); do not infer live health from a document.
+## هدف و حدود
 
-```text
-Toobit public REST → universe + shared collector → PostgreSQL
-  ├─ short-term scenarios/selection/lifecycle ─┐
-  ├─ full eligible-universe historical ATL ───┤→ notification delivery → Telegram
-  ├─ market anomalies and overview ───────────┘
-  └─ intelligence → research/backtest/validation → assignments → strategy signals/paper
-```
+TITAN یک سامانهٔ پایش و تحلیل برای قراردادهای فیوچرز کریپتویی Toobit است. هدف نهایی، ارائهٔ اطلاعات بازار و فرصت‌های قابل‌ارزیابی، از جمله کشف زودهنگام حرکت، با کنترل کیفیت داده و ریسک است. **وضعیت فعلی را نباید با هدف نهایی یکسان دانست:** سیگنال عملیاتی فعلی الگوی ادامهٔ روند روزانه است و پیش‌بینی حرکت یا سود را تضمین نمی‌کند. برنامه مسیر ارسال سفارش واقعی ندارد و تنظیم `TITAN_TRADING_ENABLED=true` را رد می‌کند.
 
-`market_candles` is shared. ATL bootstraps its separate daily historical low records, then monitors shared 1m candles and tickers. Its eligible universe is not bounded by Core/Watchlist. Former `modules/floors` and its endpoints were retired in `b998be7`; retained schema and old reports are historical, not an active engine.
+## اجزا و جریان داده
 
-`TitanWorker` schedules jobs with APScheduler, job tracking and cross-process locks. PostgreSQL uses a dedicated session advisory lock for job leases; same-job overlap is guarded, but there is no global CPU isolation for different jobs. The Telegram polling bot runs in a dedicated thread/event loop with a separate database pool. Redis supplies a shared rate limiter when configured; see client fallback behavior before relying on it during outages. WebSocket support exists, but live all-market trade streaming, end-to-end replay, bounded backpressure and separate live/analytics/notifier roles are not established as deployed capabilities.
+1. **Toobit public API:** کشف قراردادها، دادهٔ بازار و کندل؛ client فقط endpointهای عمومی را فراخوانی می‌کند.
+2. **Worker:** زمان‌بندی jobها، بررسی بازار، ارزیابی موتور، چرخهٔ عمر سیگنال و ارسال اعلان. jobها با قفل و ثبت وضعیت اجرا می‌شوند.
+3. **PostgreSQL:** قراردادها، کندل‌ها، snapshotهای بازار، تنظیمات، رویدادها، سیگنال‌ها و وضعیت ارسال را نگه می‌دارد. سیاست retention بخشی از داده‌ها را طبق کد پاک‌سازی می‌کند؛ دیتابیس آرشیو نامحدود نیست.
+4. **Redis:** هماهنگی محدودکنندهٔ نرخ درخواست عمومی Toobit. نبود Redis یا خطای صرافی می‌تواند بر تازگی و پوشش داده اثر بگذارد.
+5. **Telegram:** اعلان‌های مجاز و کنترل‌های کاربر بر اساس پیکربندی؛ ارسال و retry در رکوردهای delivery ثبت می‌شوند. **SENT** به معنی پذیرش توسط Telegram است، نه مشاهدهٔ کاربر یا اجرای معامله.
+6. **API اختیاری:** پروفایل وب Compose جدا از worker است و در هر استقراری لزوماً روشن نیست.
 
-PostgreSQL is required in production; SQLite is for local development/tests. Compose defines worker, PostgreSQL and Redis; API is optional profile `web`. Historical data is subject to the implemented retention policy, not indefinite retention; see [data model](data-model.md). No order router or live execution is implemented.
+## موتور سیگنال فعلی
 
-## Signal selection and research boundary
+مسیر `src/titan/modules/short_term/service.py` قراردادهای perpetual کریپتویی فعال را بر اساس حجم ۲۴ساعته مرتب کرده و تا سقف تنظیم‌شده اسکن می‌کند؛ این اسکن الزاماً کل قراردادها را پوشش نمی‌دهد. در مشاهدهٔ ۱۰ دسامبر ۲۰۲۶ سقف تنظیم‌شده ۵۱۴ بود؛ این عدد پیکربندی است و بعداً ممکن است عوض شود. دادهٔ کندل بسته، کیفیت و تازگی پیش از تحلیل بررسی می‌شوند.
 
-Short-term BEST selects up to three combined-direction candidates only after window closure; notification dispatch and retries remain scheduled and not a proven event-driven delivery guarantee. Dedup and durable records do not eliminate ambiguous Telegram acknowledgements. `research/experimental/brooks.py` is isolated from the operational registry. The active backtest model and known causality, funding and execution gaps are documented in [research methodology](research-methodology.md).
+رجیستری `src/titan/modules/sniper/validation.py` در این نسخه فقط **BREAKOUT_RETEST / LONG / 1d** را برای این مسیر مجاز می‌داند. تشخیص بر کندل روزانهٔ بسته و جهت ساختار هفتگی تکیه دارد؛ بنابراین سیگنال‌های این مسیر غالباً پس از بسته‌شدن روز UTC، حدود ۰۳:۳۰ تهران، و در اسکن بعدی ظاهر می‌شوند. این الگو یک سناریوی ادامهٔ روند است؛ ممکن است پس از رشد قابل‌توجه صادر شود و به معنی شکار پیش از حرکت نیست. سایر تایم‌فریم‌ها ممکن است بررسی شوند اما این به معنی مجاز بودن صدور سیگنال از آنها نیست.
+
+پس از ثبت سیگنال، ارسال به تنظیمات فعال اعلان و گیت‌های زمان و هزینه وابسته است. برای Sniper، نسخهٔ فعلی سن کندل سیگنال را حداکثر ۱۵ دقیقه، عمر quote را ۹۰ ثانیه و وجود funding معتبر را بررسی می‌کند و نسبت ریسک‌به‌بازده برآوردی پس از هزینه را حداقل ۴ می‌خواهد. این محاسبه یک تخمین است؛ هزینه، funding آینده، عمق بازار و قیمت اجرای واقعی تضمین نمی‌شوند. ثبت سیگنال در DB به معنی ارسال موفق نیست.
+
+## پایش کف تاریخی ATL
+
+`src/titan/modules/atl/engine.py` تاریخچه را به‌صورت صفحه‌ای بررسی کرده و با دادهٔ قیمت و کندل، رویدادهای نزدیک کف، شکست احتمالی و شکست تأییدشده را تولید می‌کند. تاریخچهٔ ناقص از کامل متمایز گزارش می‌شود. job فعلی قراردادها را به‌صورت گردشی در batchهای ۶۰تایی بررسی می‌کند؛ با افزایش تعداد نمادها بررسی همه ممکن است چند دقیقه طول بکشد و گزارش آنی یا پوشش بدون وقفه تضمین نمی‌شود. ATL مستقل از مجوز ارسال سیگنال معاملاتی است.
+
+## سایر وظایف
+
+پایش وضعیت بازار، داده‌های مشترک، funding، lifecycle، اعلان‌های مجدد و Paper Trading در worker وجود دارند و فعال بودن هر مسیر به پیکربندی و داده وابسته است. محدودیت‌ها، وضعیت jobها و نتیجهٔ ارسال باید از سرویس و دیتابیس زنده مشاهده شوند، نه صرفاً از متن پیام یا وجود کد استنتاج شوند.

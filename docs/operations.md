@@ -1,32 +1,36 @@
-# Operations and CLI
+# عملیات، استقرار و امنیت
 
-Reviewed against `67d3dd1`; schedules and flags on a running server may differ. Follow the owner’s current authorization and operational safety constraints.
+## اجزای استقرار
 
-## Process and jobs
+Compose سرویس‌های PostgreSQL 17، Redis 7 و worker را تعریف می‌کند؛ API در پروفایل اختیاری `web` است. در استقرار معمول سرور، checkout پروژه در `/opt/titan` است. دادهٔ پایدار PostgreSQL در volume اختصاصی Compose قرار دارد. حذف container با حذف volume یا دادهٔ آن یکسان نیست؛ از دستورات حذف volume و پاک‌سازی داده بدون مجوز صریح استفاده نکنید.
 
-Reference deployment uses worker, PostgreSQL and Redis. Telegram long polling runs in the worker's dedicated thread when enabled. API is optional Compose profile `web`, not a requirement for Telegram-only operation.
+## مشاهدهٔ وضعیت بدون نمایش secret
 
-| Job | Default period | Notes |
-|---|---:|---|
-| universe discovery | 6h | metadata/classification |
-| market snapshot / shared market data | 60s | scheduler phases :18/:02 |
-| ATL monitor | 60s | rotating 60-contract batches |
-| market anomalies / overview | 60s / 5min | stale data excluded |
-| short-term scan | 120s | scenario creation |
-| short-term live lifecycle / outcomes / selection | 15s / 10s / 30s | interactive tracking, outbox and selection |
-| asset scoring / core intelligence / strategy signals | 5min | phased separately |
-| paper / funding / retention / notification retry | 60s / 8h / 6h / 60s | retention deletes old data; see data-model |
+در دایرکتوری پروژه:
 
-Cron phase is used at default periods; custom settings can switch corresponding jobs to interval triggers. See `workers/runner.py` for exact phases. Locks avoid overlap of the same job, not competition among different jobs.
+```bash
+git status -sb
+git rev-parse HEAD
+docker compose ps
+docker compose logs --tail=100 worker
+```
 
-## CLI
+پیش از اشتراک لاگ، آن را از نظر اطلاعات محرمانه بررسی کنید. سالم بودن container فقط نشانهٔ liveness است و به‌تنهایی ثابت نمی‌کند داده به‌روز است یا Telegram پیام جدیدی پذیرفته است. وضعیت jobها، تازگی داده و رکوردهای delivery باید جداگانه پایش شوند.
 
-Use `python -m titan.cli --help` and `<command> --help` as authoritative. Commands: `scan`, `score`, `backfill`, `bootstrap`, `intelligence`, `research`, `strategy-scan`, `paper`, `funding`, `universe-report`, `shared-sync`, `short-term-scan`, `anomaly-scan`, `market-overview`, `retention`, `worker`, `bot`. Many write to DB or contact external services; `retention` deletes data and `worker` may send notifications according to settings. Run them against production only within the owner’s current authorization and after checking their effects. `floor-scan`, `floor-evaluate` and `scheduled-floor-evaluation` were removed with the retired structural floor engine. ATL runs as a scheduled job; inspect `run_atl_monitor` and inventory rather than using those commands.
+## استقرار کنترل‌شده
 
-## Read-only operational checks
+1. مشخص کنید commit موردنظر واقعاً روی شاخهٔ مرجع است و checkout تمیز است. تغییرات، نیاز migration و سازگاری را بررسی کنید.
+2. تست‌ها را روی PostgreSQL و Redis **ایزوله و یک‌بارمصرف** اجرا کنید؛ تست‌های پاک‌کننده هرگز به DB تولید وصل نشوند.
+3. image مرتبط با commit را بسازید یا، اگر فقط مستندات تغییر کرده و تطابق فایل‌های اجرایی اثبات شده، image اجرایی یکسان را با tag جدید مشخص کنید.
+4. فقط سرویس نیازمند تغییر را با روش Compose و تنظیم image tag مناسب به‌روزرسانی کنید؛ برای تغییر صرف مستندات نیازی به migration یا تعویض PostgreSQL و Redis نیست.
+5. پس از اجرا، commit checkout، image/tag، سلامت و restart سرویس‌ها، لاگ خطا و وضعیت jobها را بررسی کنید. بازگشت به image قبلی را پیش از تعویض آماده نگه دارید.
 
-Confirm actual deployed revision and migration state, notification category flags, job failure/skip rates and duration, candle/ticker freshness and gaps, ATL inventory by status and earliest history, DB pool/locks, CPU/RAM/disk, Redis limiter degradation, outbox failures and backup age. Ensure monitoring queries are bounded and do not reveal secrets. Latest historical measurements are in `TEST_RESULTS.md` and `DEPLOYMENT_LOG.md`, not proof of current health.
+از ارسال پیام آزمایشی واقعی، معامله، تغییر دادهٔ تاریخی، secret یا سرمایهٔ در معرض ریسک بدون مجوز جداگانه خودداری کنید. پشتیبان معتبر پیش از تغییر مخرب و غیرقابل‌بازگشت ضروری است؛ برای هر تغییر عادی نباید بی‌دلیل نسخهٔ تکراری ساخته شود.
 
-## Backup, migration, rollback
+## امنیت
 
-For ordinary reversible code deployments, record the active commit/image and retain a rollback image; do not create repetitive full database backups. For destructive schema changes, historical deletion/conversion or other irreversible operations, inspect disk and existing backups, then make one appropriate backup if needed, check integrity and catalog, and document scope and retention. A catalog check is not a restore test. Never restore over production casually. Use [ROLLBACK_GUIDE.md](../ROLLBACK_GUIDE.md); follow current owner authorization and never expose secrets.
+فایل `.env`، token تلگرام، رمز پایگاه داده، کلید API و اعتبارنامهٔ Git هرگز در Git، مستندات یا لاگ قرار نمی‌گیرند. از دسترسی حداقلی، SSH key و رمزهای قوی استفاده کنید. اگر secret افشا شده است، مالک باید آن را در ارائه‌دهندهٔ مربوطه تعویض کند. مقادیر لازم را از محیط امن تأمین کنید؛ آن‌ها را در مثال‌ها یا اسکرین‌شات‌ها ننویسید.
+
+## زمان‌ها و کیفیت داده
+
+زمان‌های کندل و ذخیره‌سازی معمولاً UTC هستند؛ هنگام نمایش به وقت محلی اختلاف زمانی را در نظر بگیرید. برچسب‌های رویداد، زمان ثبت سیگنال و زمان پذیرش Telegram معانی متفاوت دارند. فقدان داده، تأخیر، کندل ناقص و قیمت‌های ناهم‌زمان نباید با مقدار ساختگی جایگزین شوند.
