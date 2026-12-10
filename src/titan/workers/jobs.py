@@ -484,6 +484,16 @@ async def run_premove_c1_shadow(database: Database, settings: Settings) -> dict[
         return await run_c1_shadow(session)
 
 
+async def run_hunter_data_flush(database: Database, settings: Settings) -> dict[str, Any]:
+    """Drain the live Hunter data plane into hunter_tick_stats (no-op when disabled)."""
+    from titan.hunter.data.service import get_hunter_service
+
+    service = get_hunter_service()
+    if service is None or not settings.hunter_data_enabled:
+        return {"status": "SKIPPED", "reason": "hunter data plane disabled"}
+    return await service.flush(database)
+
+
 async def run_fast_short_term_lifecycle(
     database: Database, settings: Settings, client: ToobitPublicClient
 ) -> dict[str, Any]:

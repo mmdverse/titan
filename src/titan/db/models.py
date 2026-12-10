@@ -1012,3 +1012,34 @@ class PremoveShadowSignal(Base):
     mfe_1d: Mapped[Decimal | None] = mapped_column(Price)
     mae_1d: Mapped[Decimal | None] = mapped_column(Price)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class HunterTickStat(Base):
+    """Per-minute trade-flow aggregates captured from the live Hunter tick stream.
+
+    Historical tick/trade data cannot be re-fetched from Toobit, so these rows are the
+    forward-only research substrate for order-flow pre-move features (mission sections 4/9):
+    buy vs sell taker pressure, speed (trade count), and VWAP at 1m granularity.
+    """
+
+    __tablename__ = "hunter_tick_stats"
+    __table_args__ = (
+        UniqueConstraint("contract_id", "bucket_time", name="uq_hunter_tickstat_bucket"),
+        Index("ix_hunter_tickstat_bucket", "bucket_time"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
+    bucket_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    buy_trades: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sell_trades: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    base_volume: Mapped[Decimal] = mapped_column(Price, nullable=False, default=0)
+    quote_volume: Mapped[Decimal] = mapped_column(Price, nullable=False, default=0)
+    taker_buy_quote_volume: Mapped[Decimal] = mapped_column(Price, nullable=False, default=0)
+    vwap: Mapped[Decimal | None] = mapped_column(Price)
+    open: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    close: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    source: Mapped[str] = mapped_column(String(30), default="hunter-ws", nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

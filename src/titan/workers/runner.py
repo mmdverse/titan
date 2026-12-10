@@ -18,6 +18,7 @@ from titan.workers.jobs import (
     run_core_intelligence,
     run_day_hunt_signals,
     run_fast_short_term_lifecycle,
+    run_hunter_data_flush,
     run_market_anomaly_digest,
     run_market_overview,
     run_paper_trading,
@@ -165,6 +166,14 @@ class TitanWorker:
             default_seconds=86400,
         )
         self._add(
+            "hunter-data-flush",
+            lambda: run_hunter_data_flush(self.database, self.settings),
+            60,
+            180,
+            cron_second="12",
+            default_seconds=60,
+        )
+        self._add(
             "market-overview",
             lambda: run_market_overview(self.database, self.settings),
             self.settings.market_overview_interval_seconds,
@@ -285,6 +294,24 @@ class TitanWorker:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
+    async def _run_hunter_data_plane(self) -> None:
+        """Host the live Hunter data plane (WS ingest) with restart-on-failure."""
+        from titan.hunter.data.service import HunterDataService, set_hunter_service
+
+        service = HunterDataService(self.settings)
+        set_hunter_service(service)
+        while not self._stopping:
+            try:
+                await service.run(self.database)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.log.error("hunter_data_plane_failed", error=str(exc))
+            if self._stopping:
+                break
+            await asyncio.sleep(5)
+        set_hunter_service(None)
+
     async def _heartbeat_loop(self) -> None:
         """Touch an event-loop liveness file (tmpfs) so Docker detects a wedged loop."""
         import os
@@ -333,6 +360,8 @@ class TitanWorker:
             thread.start()
             self.log.info("telegram_control_plane_enabled", mode="long-polling-dedicated-thread")
         self._start_background(self._bootstrap())
+        if self.settings.hunter_data_enabled:
+            self._start_background(self._run_hunter_data_plane())
         self.log.info("worker_started", jobs=[job.id for job in self.scheduler.get_jobs()])
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()

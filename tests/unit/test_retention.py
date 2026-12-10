@@ -8,6 +8,7 @@ from titan.db.models import (
     ATLHistoricalCandle,
     Contract,
     FundingHistory,
+    HunterTickStat,
     JobRun,
     MarketCandle,
     MarketTicker,
@@ -303,3 +304,34 @@ async def test_retention_prunes_expired_ops_and_preserves_active_and_audit_rows(
 
     async with database.session() as session:
         assert await session.scalar(select(func.count()).select_from(RuntimeState)) == 1
+
+
+async def test_tick_stats_get_their_own_retention(database) -> None:
+    """hunter_tick_stats (forward-only flow rows) is pruned at tick_stats_retention_days."""
+    from titan.workers.retention import RetentionPolicy
+
+    policy = RetentionPolicy()
+    now = datetime.now(tz=UTC)
+    old_time = now - timedelta(days=policy.tick_stats_retention_days + 1)
+    keep_time = now - timedelta(days=policy.tick_stats_retention_days - 5)
+    async with database.session() as session:
+        session.add(
+            HunterTickStat(
+                contract_id=1, bucket_time=old_time, trade_count=1,
+                open=Decimal("1"), high=Decimal("2"), low=Decimal("1"), close=Decimal("1.5"),
+            )
+        )
+        session.add(
+            HunterTickStat(
+                contract_id=1, bucket_time=keep_time, trade_count=1,
+                open=Decimal("1"), high=Decimal("2"), low=Decimal("1"), close=Decimal("1.5"),
+            )
+        )
+        await session.commit()
+
+    deleted = await apply_retention(database, now=now)
+    assert deleted["hunter_tick_stats"] == 1
+
+    async with database.session() as session:
+        remaining = (await session.scalars(select(HunterTickStat))).all()
+        assert len(remaining) == 1

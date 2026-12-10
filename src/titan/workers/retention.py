@@ -31,6 +31,7 @@ from titan.db.models import (
     AssetRotationHistory,
     AssetScore,
     DataQualityReport,
+    HunterTickStat,
     JobRun,
     MarketAnomaly,
     MarketCandle,
@@ -90,6 +91,8 @@ class RetentionPolicy:
     portfolio_risk_retention_days: int = 30
     telegram_terminal_retention_days: int = 30
     st_subscription_terminal_retention_days: int = 14
+    # hunter_tick_stats: forward-only flow data (not re-fetchable) — keep research depth.
+    tick_stats_retention_days: int = 21
     candle_keep_closed_bars: int = DEFAULT_KEEP_CLOSED_BARS
     batch_size: int = DEFAULT_BATCH_SIZE
 
@@ -432,6 +435,12 @@ async def apply_retention(
             PortfolioRiskSnapshot,
             PortfolioRiskSnapshot.observed_at < now - timedelta(days=base.portfolio_risk_retention_days),
             now - timedelta(days=base.portfolio_risk_retention_days),
+        ),
+        (
+            "hunter_tick_stats",
+            HunterTickStat,
+            HunterTickStat.bucket_time < now - timedelta(days=base.tick_stats_retention_days),
+            now - timedelta(days=base.tick_stats_retention_days),
         ),
         (
             "telegram_terminal",
