@@ -174,7 +174,7 @@ def chunk_rows(
             continue  # forming bar: not settled
         seen.add(open_ms)
 
-        def cell(index: int) -> str:
+        def cell(index: int, row=row) -> str:  # noqa: B023 — invoked synchronously; bound anyway
             value = row[index] if len(row) > index else None
             return "" if value in (None, "") else str(value)
 
@@ -202,7 +202,7 @@ def staging_insert(contract_id: int, tf: str, rows: list[tuple[int, list[str]]])
         return
     lines = [f"\\copy hunter_candle_staging ({COPY_COLS}) FROM STDIN CSV"]
     for open_ms, fields in rows:
-        o, h, l, c, v, quote, trades, tbb, tbq = fields
+        o, h, lo, c, v, quote, trades, tbb, tbq = fields
         lines.append(
             ",".join(
                 [
@@ -212,7 +212,7 @@ def staging_insert(contract_id: int, tf: str, rows: list[tuple[int, list[str]]])
                     iso_ms(open_ms + TF_MS[tf]),
                     o,
                     h,
-                    l,
+                    lo,
                     c,
                     v,
                     quote,
