@@ -1043,3 +1043,38 @@ class HunterTickStat(Base):
     close: Mapped[Decimal] = mapped_column(Price, nullable=False)
     source: Mapped[str] = mapped_column(String(30), default="hunter-ws", nullable=False)
     ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class HunterPremoveWatch(Base):
+    """Pre-move prediction watchlist episodes (shadow/DB only — NEVER a trade signal).
+
+    One row per (contract, direction, timeframe, episode): an internal watchlist
+    entry that evolves (WATCHING → PREDICTED when readiness qualifies) and is then
+    resolved against real price action (RESOLVED_WIN / RESOLVED_LOSS / RESOLVED_EXPIRED)
+    for out-of-sample validation of the P0-3 research rules. Historical rows are kept
+    as research data (no retention pruning without explicit owner approval).
+    """
+
+    __tablename__ = "hunter_premove_watch"
+    __table_args__ = (
+        Index("ix_hunter_premove_status_pred", "status", "predicted_at"),
+        Index("ix_hunter_premove_contract", "contract_id", "direction", "timeframe"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(4), nullable=False)
+    direction: Mapped[str] = mapped_column(String(5), nullable=False)  # up | down
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="WATCHING")
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    predicted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    predicted_price: Mapped[Decimal | None] = mapped_column(Price)
+    start_zone_low: Mapped[Decimal | None] = mapped_column(Price)
+    start_zone_high: Mapped[Decimal | None] = mapped_column(Price)
+    readiness: Mapped[Decimal] = mapped_column(Numeric(5, 4), nullable=False, default=0)
+    signs: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    features: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    horizon_hours: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
+    favorable_pct: Mapped[Decimal | None] = mapped_column(Numeric(10, 3))
+    adverse_pct: Mapped[Decimal | None] = mapped_column(Numeric(10, 3))

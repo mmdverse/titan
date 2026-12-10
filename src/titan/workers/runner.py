@@ -19,6 +19,7 @@ from titan.workers.jobs import (
     run_day_hunt_signals,
     run_fast_short_term_lifecycle,
     run_hunter_data_flush,
+    run_hunter_premove_scan,
     run_market_anomaly_digest,
     run_market_overview,
     run_paper_trading,
@@ -171,6 +172,14 @@ class TitanWorker:
             60,
             180,
             cron_second="12",
+            default_seconds=60,
+        )
+        self._add(
+            "hunter-premove-scan",
+            lambda: run_hunter_premove_scan(self.database, self.settings),
+            60,
+            240,
+            cron_second="24",
             default_seconds=60,
         )
         self._add(

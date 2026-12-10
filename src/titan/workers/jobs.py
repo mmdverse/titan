@@ -494,6 +494,15 @@ async def run_hunter_data_flush(database: Database, settings: Settings) -> dict[
     return await service.flush(database)
 
 
+async def run_hunter_premove_scan(database: Database, settings: Settings) -> dict[str, Any]:
+    """Pre-move watchlist scan + prediction resolution (shadow/DB only)."""
+    if not settings.hunter_premove_enabled:
+        return {"status": "SKIPPED", "reason": "hunter premove disabled"}
+    from titan.hunter.premove.scanner import run_premove_scan
+
+    return await run_premove_scan(database, settings)
+
+
 async def run_fast_short_term_lifecycle(
     database: Database, settings: Settings, client: ToobitPublicClient
 ) -> dict[str, Any]:

@@ -68,6 +68,9 @@ class Settings(BaseSettings):
     # Hunter data plane (pre-move engine, docs/rebuild/02): live WS tick capture,
     # forming candles, and 1m trade-flow stats. Disabled = zero behavior change.
     hunter_data_enabled: bool = False
+    # Pre-move prediction layer (docs/rebuild/04): shadow/DB watchlist episodes only —
+    # never a trade signal, never Telegram. Requires hunter data for fresh features.
+    hunter_premove_enabled: bool = False
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;
     # this limit exists only as an operational ramp knob, default unlimited).
     hunter_data_symbol_limit: int = Field(default=0, ge=0, le=600)
