@@ -1,23 +1,28 @@
-"""Add hunter_premove_watch (pre-move prediction watchlist episodes, shadow-only)."""
+"""Add hunter_premove_watch (pre-move prediction watchlist episodes, shadow-only).
 
-from __future__ import annotations
+Revision ID: f9a0b1c2d3e4
+Revises: f7e8a9b0c1d2
+"""
+
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
-from titan.db.models import JSONType, Price
+revision: str = "f9a0b1c2d3e4"
+down_revision: str | None = "f7e8a9b0c1d2"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
-revision = "f9a0b1c2d3e4"
-down_revision = "f7e8a9b0c1d2"
-branch_labels = None
-depends_on = None
+JSON_COL = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
 
 
 def upgrade() -> None:
     op.create_table(
         "hunter_premove_watch",
-        sa.Column("id", sa.BigInteger(), sa.Identity(always=True), primary_key=True),
-        sa.Column("contract_id", sa.BigInteger(), sa.ForeignKey("contracts.id"), nullable=False),
+        sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
+        sa.Column("contract_id", sa.Integer(), sa.ForeignKey("contracts.id"), nullable=False),
         sa.Column("timeframe", sa.String(length=4), nullable=False),
         sa.Column("direction", sa.String(length=5), nullable=False),
         sa.Column("status", sa.String(length=20), nullable=False, server_default="WATCHING"),
@@ -25,12 +30,12 @@ def upgrade() -> None:
         sa.Column("last_seen_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("predicted_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("resolved_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("predicted_price", Price(), nullable=True),
-        sa.Column("start_zone_low", Price(), nullable=True),
-        sa.Column("start_zone_high", Price(), nullable=True),
+        sa.Column("predicted_price", sa.Numeric(24, 8), nullable=True),
+        sa.Column("start_zone_low", sa.Numeric(24, 8), nullable=True),
+        sa.Column("start_zone_high", sa.Numeric(24, 8), nullable=True),
         sa.Column("readiness", sa.Numeric(5, 4), nullable=False, server_default="0"),
-        sa.Column("signs", JSONType(), nullable=False),
-        sa.Column("features", JSONType(), nullable=False),
+        sa.Column("signs", JSON_COL, nullable=False),
+        sa.Column("features", JSON_COL, nullable=False),
         sa.Column("horizon_hours", sa.Numeric(6, 2), nullable=True),
         sa.Column("favorable_pct", sa.Numeric(10, 3), nullable=True),
         sa.Column("adverse_pct", sa.Numeric(10, 3), nullable=True),
