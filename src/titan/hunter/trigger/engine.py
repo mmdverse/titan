@@ -36,6 +36,10 @@ class TriggerInput:
     price: float
     pressure_ratio: float | None
     pa: PriceActionRead
+    # Battery-measured (2026-12): momentum-style entries lose (−0.4R..−0.65R per
+    # trade across TFs) — live signal creation requires a confirmed PA setup
+    # unless this is explicitly enabled for research/shadow experiments.
+    allow_momentum: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,14 +119,14 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         total = abs(plan.tp - inp.predicted_price)
         consumed = abs(inp.price - inp.predicted_price) / total if total > 0 else 1.0
         not_late_ok = consumed <= MAX_MOVE_CONSUMED
-    # 5. evidence valid: fresh episode + (confirmed setup OR a non-contradicting
-    #    chart for the momentum style: the trend must not point the other way)
+    # 5. evidence valid: fresh episode + (confirmed setup OR — only when
+    #    explicitly allowed — a non-contradicting chart for momentum style)
     contradicts = (
         (inp.direction == "up" and inp.pa.trend_state == "TREND_DOWN")
         or (inp.direction == "down" and inp.pa.trend_state == "TREND_UP")
     )
     evidence_ok = inp.episode_age_hours <= inp.horizon_hours and (
-        inp.pa.confirmed or not contradicts
+        inp.pa.confirmed or (not contradicts and inp.allow_momentum)
     )
     # 6. invalidation defined (always true when a plan exists; recorded for audit)
     invalidation_ok = plan is not None and plan.sl != plan.entry

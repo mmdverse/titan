@@ -275,6 +275,7 @@ class HunterTriggerService:
             price=price,
             pressure_ratio=self._pressure_ratio(ep.symbol, ep.features.get("base_vol_per_min")),
             pa=pa,
+            allow_momentum=self.settings.hunter_trigger_momentum_enabled,
         )
         decision = evaluate(inp)
         if decision is None:

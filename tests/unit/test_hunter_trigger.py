@@ -174,11 +174,22 @@ def test_engine_momentum_style_with_unconfirmed_but_aligned_chart() -> None:
     inp = _input(
         price=105.1,
         pa=PriceActionRead("TREND_UP", "NONE", False, None, True),
+        allow_momentum=True,
     )
     decision = evaluate(inp)
     assert decision is not None
     assert decision.evidence["style"] == "momentum"
     assert decision.evidence["sl_basis"] == "launch_zone"
+
+
+def test_engine_momentum_disabled_by_default_battery_justified() -> None:
+    from titan.hunter.trigger.price_action import PriceActionRead
+
+    inp = _input(
+        price=105.1,
+        pa=PriceActionRead("TREND_UP", "NONE", False, None, True),
+    )
+    assert evaluate(inp) is None  # momentum loses in the P3 battery -> silent
 
 
 @pytest.mark.parametrize(
