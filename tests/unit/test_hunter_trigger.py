@@ -179,6 +179,27 @@ def test_managed_monitor_breakeven_and_partial() -> None:
     assert status == "SL_HIT"
 
 
+def test_managed_monitor_without_time_expiry() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from titan.hunter.trigger.monitor import check_signal_managed
+
+    t0 = datetime.now(tz=UTC)
+    # owner policy: no time expiry — a chop that resolves nothing stays open
+    status, _note, *_ = check_signal_managed(
+        direction="up", entry_price=100.0, sl_price=98.0, tp_price=120.0,
+        price=100.2, now=t0 + timedelta(days=30), detected_at=t0, expire_at=None,
+    )
+    assert status is None
+    # an explicit expire_at still expires (kept for research/replay parity)
+    status2, note2, *_ = check_signal_managed(
+        direction="up", entry_price=100.0, sl_price=98.0, tp_price=120.0,
+        price=100.2, now=t0 + timedelta(hours=5), detected_at=t0,
+        expire_at=t0 + timedelta(hours=4),
+    )
+    assert status2 == "EXPIRED" and "horizon_elapsed" in (note2 or "")
+
+
 def test_engine_fires_when_all_gates_pass() -> None:
     decision = evaluate(_input(price=105.5))  # above the retest level (104.65)
     assert decision is not None

@@ -139,6 +139,40 @@ async def test_no_episode_means_no_signal(database, settings, monkeypatch) -> No
 
 
 @pytest.mark.asyncio
+async def test_open_signals_survive_restart(database, settings) -> None:
+    """No time expiry => an ENTERED signal may live for days; a worker restart
+    must restore it into monitoring (owner policy 2026-12-11)."""
+    from titan.hunter.trigger.service import HunterTriggerService
+
+    await _seed(database)
+    now = datetime.now(tz=UTC)
+    async with database.session() as session:
+        session.add(HunterSignal(
+            contract_id=1, symbol="AAA-SWAP-USDT", direction="up", timeframe="5m",
+            status="SIGNALLED", detected_at=now - timedelta(days=2),
+            user_decision="ENTERED", decided_at=now - timedelta(days=2),
+            detected_price=Decimal("105.5"), entry_zone_low=Decimal("105.3"),
+            entry_zone_high=Decimal("105.8"), sl_price=Decimal("103.5"),
+            tp_price=Decimal("120.0"), target_basis="structure_high",
+            gross_rr=Decimal("7.5"), net_rr=Decimal("7.2"), risk_pct=Decimal("1"),
+        ))
+        await session.commit()
+    service = HunterTriggerService(settings)
+    service._database = database
+    await service._load_active_signals()
+    active = service._active.get(1)
+    assert active is not None
+    assert active.expire_at is None  # never times out
+    assert active.entry == pytest.approx(105.5)
+    # a TP tick closes it after the restart
+    await service._monitor_active(active, 121.0, now)
+    async with database.session() as session:
+        row = (await session.scalars(select(HunterSignal))).one()
+        assert row.status == "TP_HIT"
+    assert 1 not in service._active
+
+
+@pytest.mark.asyncio
 async def test_trigger_job_skips_when_disabled(database, settings) -> None:
     from titan.workers.jobs import run_hunter_trigger_status
 

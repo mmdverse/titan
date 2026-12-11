@@ -89,7 +89,7 @@ class _ActiveSignal:
     sl: float
     tp: float
     detected_at: datetime
-    expire_at: datetime
+    expire_at: datetime | None = None  # None = no time expiry (owner policy)
     entry: float = 0.0
     be_armed: bool = False
     partial_taken: bool = False
@@ -160,6 +160,34 @@ class HunterTriggerService:
                 by_symbol.setdefault(ep.symbol, {})[ep.direction] = ep
         self._by_symbol = by_symbol
         self._episodes_loaded_at = datetime.now(tz=UTC)
+
+    async def _load_active_signals(self) -> None:
+        """Restore open signals after a worker restart (no time expiry — an
+        entered signal may live for days and must keep being monitored)."""
+        assert self._database is not None
+        async with self._database.session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, contract_id, symbol, direction, sl_price, tp_price,
+                               detected_at, detected_price
+                        FROM hunter_signals
+                        WHERE status = 'SIGNALLED'
+                        ORDER BY id
+                        """
+                    )
+                )
+            ).all()
+        for r in rows:
+            self._active[int(r[1])] = _ActiveSignal(
+                signal_id=int(r[0]), contract_id=int(r[1]), symbol=str(r[2]),
+                direction=str(r[3]), sl=float(r[4]), tp=float(r[5]),
+                detected_at=_as_datetime(r[6]), expire_at=None,
+                entry=float(r[7]),
+            )
+        if rows:
+            self.log.info("hunter_signals_restored", count=len(rows))
 
     # ------------------------------------------------------------- tick path
 
@@ -359,17 +387,19 @@ class HunterTriggerService:
                     "episode_signs": dict(ep.signs),
                     "costs_pct": plan.costs_pct,
                     "predicted_price": ep.predicted_price,
+                    # informational only — there is no time expiry (owner policy);
+                    # the signal closes only when TP or SL resolves it.
+                    "planned_horizon_hours": ep.horizon_hours * 2.0,
                 },
             )
             session.add(row)
             await session.flush()
             signal_id = int(row.id)
             await session.commit()
-        horizon = ep.horizon_hours * 2.0
         self._active[ep.contract_id] = _ActiveSignal(
             signal_id=signal_id, contract_id=ep.contract_id, symbol=ep.symbol,
             direction=ep.direction, sl=plan.sl, tp=plan.tp, detected_at=ts,
-            expire_at=ts + timedelta(hours=horizon), entry=float(price),
+            expire_at=None, entry=float(price),
         )
         data_service = get_trigger_data_service()
         if data_service is not None:
@@ -404,12 +434,9 @@ class HunterTriggerService:
             or (now - self._episodes_loaded_at).total_seconds() >= EPISODE_RELOAD_SECONDS
         ):
             await self._load_episodes()
-        # expiry sweep for quiet symbols (ticks may never come)
-        for active in list(self._active.values()):
-            price = self._last_price.get(active.symbol)
-            if price is None or active.expire_at > now:
-                continue
-            await self._monitor_active(active, price, now)
+        # time expiry removed (owner policy): signals live until TP/SL resolves
+        # them; the tick path closes them and `_load_active_signals` restores
+        # them after a restart. `_decision_sweep` still handles message hygiene.
         await self._decision_sweep(now)
         # finalize due entry-quality records
         data_service = get_trigger_data_service()
@@ -514,6 +541,7 @@ class HunterTriggerService:
     async def run(self, database: Database) -> None:
         self._database = database
         await self._load_episodes()
+        await self._load_active_signals()
         from titan.hunter.data.service import get_hunter_service
 
         while True:

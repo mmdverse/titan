@@ -26,7 +26,7 @@ def check_signal_managed(
     price: float,
     now: datetime,
     detected_at: datetime,
-    expire_at: datetime,
+    expire_at: datetime | None = None,
     management: str = "none",
     be_armed: bool = False,
     partial_taken: bool = False,
@@ -36,6 +36,8 @@ def check_signal_managed(
     Returns ``(status, note, be_armed, partial_taken, event)``. The stop moves to
     breakeven after +1R; ``be_partial`` also books 50% at +2R. Stop-first is
     preserved: on one update touching both stop and target, the stop wins.
+    ``expire_at=None`` means no time expiry (owner policy): the signal lives
+    until TP or SL resolves it.
     """
     if direction not in ("up", "down"):
         raise ValueError("direction must be up or down")
@@ -63,7 +65,7 @@ def check_signal_managed(
     if (up and price >= tp_price) or (not up and price <= tp_price):
         gap_note = "price>=tp" if up else "price<=tp"
         return STATUS_TP, f"ref=last_price;{gap_note}", be_armed, partial_taken, event
-    if now >= expire_at:
+    if expire_at is not None and now >= expire_at:
         return STATUS_EXPIRED, "ref=last_price;horizon_elapsed", be_armed, partial_taken, event
     return None, None, be_armed, partial_taken, event
 

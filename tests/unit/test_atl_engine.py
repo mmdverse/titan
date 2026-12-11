@@ -112,11 +112,12 @@ async def test_bootstrap_from_daily_history_then_confirm_new_live_atl(database) 
                 .order_by(ATLAlert.id)
             )
         ).all()
-        assert len(events) == 2
-        assert [event.event_type for event in events] == ["ATL_POTENTIAL_BREAK", "ATL_CONFIRMED"]
-        assert Decimal(events[0].details["penetration_low"]) == Decimal("8.5")
-        assert events[1].previous_atl == Decimal("9")
-        assert abs(events[1].new_atl - Decimal("8.2")) < Decimal("0.000000000001")
+        # only the confirmed new low exists — the unconfirmed penetration (wick)
+        # records nothing (owner policy: near/probable chatter removed)
+        assert len(events) == 1
+        assert [event.event_type for event in events] == ["ATL_CONFIRMED"]
+        assert events[0].previous_atl == Decimal("9")
+        assert abs(events[0].new_atl - Decimal("8.2")) < Decimal("0.000000000001")
         assert events[0].history_is_complete is True
         inventory = await atl_history_inventory(session)
         assert inventory["eligible_contracts"] == 1
@@ -191,7 +192,7 @@ async def test_contract_metadata_change_resets_history_without_merging(database)
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_breach_is_distinct_and_deduplicated(database) -> None:
+async def test_unconfirmed_breach_records_nothing(database) -> None:
     from sqlalchemy import select
 
     from tests.unit.test_expanded_engines import _contract
@@ -207,14 +208,15 @@ async def test_unconfirmed_breach_is_distinct_and_deduplicated(database) -> None
         await scan_atl_contract(session, client, contract, now=now)
         first = await scan_atl_contract(session, client, contract, now=now)
         second = await scan_atl_contract(session, client, contract, now=now)
-        assert first["events"]
+        # an unconfirmed live penetration ("شاید") records nothing at all —
+        # no rows, no events (owner policy 2026-12-11)
+        assert first["events"] == []
         assert second["events"] == []
         event_rows = (await session.scalars(select(ATLAlert))).all()
-        assert len(event_rows) == 1
-        assert event_rows[0].event_type == "ATL_POTENTIAL_BREAK"
-        # combined READY rule: exhausted exchange history without listing date verifies the boundary
-        assert event_rows[0].history_is_complete is True
-        assert event_rows[0].details["history_completeness_reason"] == "EXCHANGE_HISTORY_EXHAUSTED"
+        assert event_rows == []
+        # the READY verdict still works (exhausted exchange history boundary)
+        assert first["status"] == "READY"
+        assert first["history_complete"] is True
 
 
 @pytest.mark.asyncio

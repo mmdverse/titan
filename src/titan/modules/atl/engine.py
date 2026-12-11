@@ -25,7 +25,7 @@ from titan.modules.market_data.validation import validate_candles
 BOOTSTRAP_TIMEFRAME = "1d"
 LIVE_TIMEFRAME = "1m"
 HISTORY_PAGE_SIZE = 500
-NEAR_ATL_PERCENT = Decimal("1.0")
+NEAR_ATL_PERCENT = Decimal("1.0")  # retained for historical rows; no new events use it
 MEANINGFUL_BREAK_PERCENT = Decimal("0.25")
 # Notification step (owner policy 2026-12-11): a "new low" message is sent for
 # the first touch and then only when the low is at least this percent deeper
@@ -490,22 +490,8 @@ async def scan_atl_contract(
                         event_details={"replay": is_replay},
                     )
                     _emit(event, is_replay)
-            else:
-                event = await _record_event(
-                    session,
-                    contract=contract,
-                    state=state,
-                    event_type="ATL_POTENTIAL_BREAK",
-                    observed_at=event_observed_at,
-                    current_price=candle.close,
-                    previous_atl=current_floor,
-                    candle_time=candle_time,
-                    event_details={
-                        "penetration_low": str(state.provisional_low),
-                        "replay": is_replay,
-                    },
-                )
-                _emit(event, is_replay)
+            # Unconfirmed penetrations record nothing (owner policy 2026-12-11:
+            # near/probable events removed — only confirmed new lows exist).
         if state.provisional_low is not None and current_floor is not None and candle.close >= current_floor:
             # Penetration episode ended without an ATL-confirming close; drop the stale low so a
             # much later confirmation can never resurrect a weeks-old wick.
@@ -515,33 +501,9 @@ async def scan_atl_contract(
         if live_price is None:
             live_price = candle.close
 
-    if state.atl_price is not None and live_price is not None and live_price > 0:
-        current_floor = state.atl_price
-        relative = (live_price - current_floor) / current_floor * Decimal(100)
-        if Decimal(0) <= relative <= NEAR_ATL_PERCENT:
-            event = await _record_event(
-                session,
-                contract=contract,
-                state=state,
-                event_type="ATL_NEAR",
-                observed_at=now,
-                current_price=live_price,
-                previous_atl=current_floor,
-            )
-            if event:
-                events.append(event.id)
-        elif live_price < current_floor:
-            event = await _record_event(
-                session,
-                contract=contract,
-                state=state,
-                event_type="ATL_POTENTIAL_BREAK",
-                observed_at=now,
-                current_price=live_price,
-                previous_atl=current_floor,
-            )
-            if event:
-                events.append(event.id)
+    # Near/probable events removed (owner policy 2026-12-11): the live ticker no
+    # longer records ATL_NEAR / ATL_POTENTIAL_BREAK — instant new-low alerts are
+    # the tick watcher's job (modules/atl/live.py).
     state.last_checked_at = now
     return {
         "status": state.status,
