@@ -27,7 +27,7 @@ from titan.db.models import HunterSignal
 from titan.db.session import Database
 from titan.hunter.data.events import TradeTick
 from titan.hunter.trigger.engine import TriggerInput, evaluate
-from titan.hunter.trigger.monitor import check_signal
+from titan.hunter.trigger.monitor import check_signal_managed
 from titan.hunter.trigger.price_action import analyze_price_action
 from titan.hunter.trigger.risk import MAX_ENTRY_DRIFT_PCT
 
@@ -90,6 +90,9 @@ class _ActiveSignal:
     tp: float
     detected_at: datetime
     expire_at: datetime
+    entry: float = 0.0
+    be_armed: bool = False
+    partial_taken: bool = False
 
 
 class HunterTriggerService:
@@ -212,10 +215,31 @@ class HunterTriggerService:
 
     async def _monitor_active(self, active: _ActiveSignal, price: float, ts: datetime) -> None:
         now = datetime.now(tz=UTC)
-        status, note = check_signal(
-            direction=active.direction, sl_price=active.sl, tp_price=active.tp,
-            price=price, now=now, detected_at=active.detected_at, expire_at=active.expire_at,
+        status, note, be_armed, partial_taken, event = check_signal_managed(
+            direction=active.direction, entry_price=active.entry, sl_price=active.sl,
+            tp_price=active.tp, price=price, now=now, detected_at=active.detected_at,
+            expire_at=active.expire_at,
+            management=self.settings.hunter_trigger_management,
+            be_armed=active.be_armed, partial_taken=active.partial_taken,
         )
+        active.be_armed, active.partial_taken = be_armed, partial_taken
+        if event is not None:
+            self.counters[{"BREAKEVEN_ARMED": "be_armed", "PARTIAL_2R": "partials"}[event]] += 1
+            self.log.info(
+                "hunter_signal_managed", signal_id=active.signal_id, symbol=active.symbol,
+                event=event, price=price,
+            )
+            if self.settings.hunter_telegram_enabled:
+                try:
+                    from titan.modules.notifications.telegram import notify_hunter_transition
+
+                    async with self._database.session() as session:
+                        await notify_hunter_transition(
+                            session, self.settings, signal_id=active.signal_id, status=event
+                        )
+                        await session.commit()
+                except Exception:  # noqa: BLE001 — notification must never break monitoring
+                    self.log.warning("hunter_telegram_send_failed", signal_id=active.signal_id)
         if status is None:
             return
         assert self._database is not None
@@ -334,7 +358,7 @@ class HunterTriggerService:
         self._active[ep.contract_id] = _ActiveSignal(
             signal_id=signal_id, contract_id=ep.contract_id, symbol=ep.symbol,
             direction=ep.direction, sl=plan.sl, tp=plan.tp, detected_at=ts,
-            expire_at=ts + timedelta(hours=horizon),
+            expire_at=ts + timedelta(hours=horizon), entry=float(price),
         )
         data_service = get_trigger_data_service()
         if data_service is not None:

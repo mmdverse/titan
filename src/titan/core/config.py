@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     hunter_trigger_enabled: bool = False
     hunter_trigger_momentum_enabled: bool = False
     hunter_trigger_entry_style: str = "retest"
+    hunter_trigger_management: str = "none"
     hunter_telegram_enabled: bool = False
     legacy_signals_enabled: bool = True
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;

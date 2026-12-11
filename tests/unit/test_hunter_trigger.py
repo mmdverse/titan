@@ -159,6 +159,26 @@ def _input(**overrides) -> TriggerInput:
     return TriggerInput(**base)
 
 
+def test_managed_monitor_breakeven_and_partial() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from titan.hunter.trigger.monitor import check_signal_managed
+
+    t0 = datetime.now(tz=UTC)
+    kw = dict(direction="up", entry_price=100.0, sl_price=98.0, tp_price=120.0,
+              detected_at=t0, expire_at=t0 + timedelta(hours=2), management="be_partial")
+    status, _note, be, part, ev = check_signal_managed(price=102.0, now=t0, **kw)  # +1R
+    assert status is None and be and ev == "BREAKEVEN_ARMED"
+    status, _note, _be, _part, _ev = check_signal_managed(
+        price=100.0, now=t0, be_armed=True, **kw
+    )
+    assert status == "SL_HIT"  # dip to the breakeven stop
+    status, _note, be3, part3, ev3 = check_signal_managed(price=104.0, now=t0, **kw)  # +2R
+    assert status is None and be3 and part3 and ev3 == "PARTIAL_2R"
+    status, *_ = check_signal_managed(price=98.0, now=t0, **kw)  # stop-first tie
+    assert status == "SL_HIT"
+
+
 def test_engine_fires_when_all_gates_pass() -> None:
     decision = evaluate(_input(price=105.5))  # above the retest level (104.65)
     assert decision is not None

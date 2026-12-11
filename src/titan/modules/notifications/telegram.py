@@ -952,6 +952,18 @@ def _hunter_text(row: HunterSignal, contract: Contract) -> str:
 
 
 def _hunter_outcome_text(row: HunterSignal, contract: Contract, status: str) -> str:
+    if status == "PARTIAL_2R":
+        return (
+            f"<b>💰 نصف سیگنال روی ۲R بسته شد</b>\n\n"
+            f"سیگنال: {'لانگ' if row.direction == 'up' else 'شورت'} <b>{symbol_fa(contract.symbol)}</b>\n"
+            f"حد بگایی حالا روی نقطهٔ وروده؛ بقیه‌اش داره تا تارگت اصلی دنبال می‌شه. 🎯"
+        )
+    if status == "BREAKEVEN_ARMED":
+        return (
+            f"<b>🛡 حد بگایی به نقطهٔ ورود منتقل شد</b>\n\n"
+            f"سیگنال: {'لانگ' if row.direction == 'up' else 'شورت'} <b>{symbol_fa(contract.symbol)}</b>\n"
+            f"دیگه ضرر نمی‌کنی؛ از اینجا به بعد یا سربه‌سره یا سود. 🤞"
+        )
     text = signal_outcome(
         direction="LONG" if row.direction == "up" else "SHORT",
         symbol=contract.symbol,
