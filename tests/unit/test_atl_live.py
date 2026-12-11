@@ -18,10 +18,14 @@ def test_meaningful_new_low_rule() -> None:
     assert is_meaningful_new_low(None, Decimal("99.9")) is True
     # equal level never repeats
     assert is_meaningful_new_low("100", Decimal("100")) is False
-    # shallower than 0.25% deepening is spam
+    # less than 2% deeper is not worth a message (owner: 2% step, no timing)
     assert is_meaningful_new_low("100", Decimal("99.8")) is False
-    # >= 0.25% deeper is a meaningful new low
-    assert is_meaningful_new_low("100", Decimal("99.7")) is True
+    assert is_meaningful_new_low("100", Decimal("99.7")) is False
+    # exactly 2% deeper or more announces
+    assert is_meaningful_new_low("100", Decimal("98.0")) is True
+    assert is_meaningful_new_low("100", Decimal("97.5")) is True
+    # a custom step is honoured
+    assert is_meaningful_new_low("100", Decimal("99.7"), step_pct="0.25") is True
     # garbage watermark falls back to alerting
     assert is_meaningful_new_low("not-a-number", Decimal("99.7")) is True
 
@@ -108,10 +112,10 @@ async def test_notify_atl_sends_only_new_low_with_watermark(database) -> None:
             timeframe="1m", details={},
         )
         deep = ATLAlert(
-            contract_id=contract_id, event_key="atl:1:fp1:ATL_CONFIRMED:100:99.5",
+            contract_id=contract_id, event_key="atl:1:fp1:ATL_CONFIRMED:100:97.5",
             event_type="ATL_CONFIRMED", observed_at=now,
-            current_price=Decimal("99.5"), previous_atl=Decimal("100"),
-            new_atl=Decimal("99.5"), history_is_complete=True,
+            current_price=Decimal("97.5"), previous_atl=Decimal("100"),
+            new_atl=Decimal("97.5"), history_is_complete=True,
             timeframe="1m", details={},
         )
         session.add_all([repeat, deep])
@@ -161,10 +165,10 @@ async def test_live_watcher_fires_on_touch_only(database) -> None:
     assert recorded == []
     await watcher._on_tick(tick("99.99", is_replay=True))  # replay backlog: silence
     assert recorded == []
-    await watcher._on_tick(tick("99.99"))  # instant touch -> alert at once
+    await watcher._on_tick(tick("99.99"))  # instant first touch -> alert at once
     assert recorded == [Decimal("99.99")]
-    await watcher._on_tick(tick("99.95"))  # <0.25% deeper: suppressed
+    await watcher._on_tick(tick("99.95"))  # <2% deeper: suppressed
     assert recorded == [Decimal("99.99")]
-    await watcher._on_tick(tick("99.70"))  # >=0.25% deeper: another new low
-    assert recorded == [Decimal("99.99"), Decimal("99.70")]
+    await watcher._on_tick(tick("97.50"))  # >=2% deeper: the next announced low
+    assert recorded == [Decimal("99.99"), Decimal("97.50")]
     assert watcher.counters["touches"] == 3

@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     # Signal-message decision window: no "enter/skip" choice within this many
     # minutes => the message is auto-deleted and the signal is never tracked.
     hunter_decision_timeout_minutes: int = Field(default=15, ge=1, le=240)
+    # ATL "new low" messages: first touch announces instantly; the next one only
+    # when the low is at least this percent deeper (owner: 2% step, no timing).
+    atl_notify_step_pct: float = Field(default=2.0, ge=0.0, le=50.0)
     hunter_telegram_enabled: bool = False
     legacy_signals_enabled: bool = True
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;

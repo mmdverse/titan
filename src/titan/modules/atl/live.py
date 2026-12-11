@@ -9,8 +9,8 @@ the scanner for audit).
 The watcher subscribes to the shared market-data bus (infra reuse; it shares
 nothing with the Hunter engine). Anti-duplication is triple-layered:
 1. identical ``event_key`` with the engine's close path (unique constraint),
-2. a per-contract notification watermark (0.25% meaningful deepening) checked
-   inside ``notify_atl_alert`` before any message is sent,
+    2. a per-contract notification watermark (2% step — owner policy: no timing
+   rules) checked inside ``notify_atl_alert`` before any message is sent,
 3. an in-memory gate mirroring the same rule so no redundant rows are created.
 """
 
@@ -26,25 +26,13 @@ from sqlalchemy.exc import IntegrityError
 from titan.core.config import Settings
 from titan.core.logging import get_logger
 from titan.db.session import Database
-from titan.modules.atl.engine import MEANINGFUL_BREAK_PERCENT, _record_event
+from titan.modules.atl.engine import (  # noqa: F401 — re-exported for callers/tests
+    _record_event,
+    is_meaningful_new_low,
+)
 from titan.modules.notifications.telegram import notify_atl_alert
 
 REFRESH_SECONDS = 120.0
-
-
-def is_meaningful_new_low(last_notified: str | Decimal | None, price: Decimal) -> bool:
-    """True when ``price`` is the first notified low or ≥0.25% deeper than the
-    last notified one — the single spam/dup guard shared with the notify layer."""
-    if last_notified is None:
-        return True
-    try:
-        baseline = Decimal(str(last_notified))
-    except (InvalidOperation, TypeError, ValueError):
-        return True
-    if baseline <= 0:
-        return True
-    threshold = baseline * (Decimal(1) - MEANINGFUL_BREAK_PERCENT / Decimal(100))
-    return price < threshold
 
 
 class _Floor:
@@ -137,7 +125,7 @@ class ATLiveWatcher:
         self.counters["touches"] += 1
         previous = floor.running_low
         floor.running_low = price  # track the running low silently
-        if not is_meaningful_new_low(floor.wm_level, price):
+        if not is_meaningful_new_low(floor.wm_level, price, self.settings.atl_notify_step_pct):
             self.counters["suppressed"] += 1
             return
         await self._record_touch(floor, previous, price, tick.ts)
@@ -168,18 +156,20 @@ class ATLiveWatcher:
                     new_atl=price,
                     event_details={"source": "live_touch", "previous_low": str(previous)},
                 )
+                # The low is part of the record now (new row or an already-known
+                # key). Advance the in-memory watermark BEFORE notifying so a
+                # transient send failure can never re-alert on every later tick.
+                floor.wm_level = format(price, "f")
                 if event is not None:
                     result = await notify_atl_alert(session, self.settings, event.id)
-                    if result.get("status") in {"PROCESSED", "DISABLED", "SUPPRESSED"}:
-                        floor.wm_level = format(price, "f")
-                        self.counters["alerts"] += 1
-                        self.log.info(
-                            "atl_new_low",
-                            symbol=floor.symbol,
-                            low=str(price),
-                            previous=str(floor.db_floor),
-                            notify=result.get("status"),
-                        )
+                    self.counters["alerts"] += 1
+                    self.log.info(
+                        "atl_new_low",
+                        symbol=floor.symbol,
+                        low=str(price),
+                        previous=str(floor.db_floor),
+                        notify=result.get("status"),
+                    )
                 await session.commit()
         except IntegrityError:
             # a concurrent engine-side insert won the unique key — same low,

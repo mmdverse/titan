@@ -22,6 +22,7 @@ from titan.db.models import (
     Signal,
     TelegramDelivery,
 )
+from titan.modules.atl.engine import is_meaningful_new_low
 from titan.modules.notifications.templates import (
     atl_message,
     market_message,
@@ -462,18 +463,26 @@ async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: 
     state = await session.scalar(
         select(ATLContractState).where(ATLContractState.contract_id == row.contract_id)
     )
-    # Watermark: never re-announce a level unless it is meaningfully (0.25%)
-    # deeper than the last announced low — kills cross-path duplicates too.
+    # Watermark (owner policy: 2% step, no timing rules): never re-announce a
+    # level unless it is at least `atl_notify_step_pct` deeper than the last
+    # announced low — this also kills cross-path duplicates.
     last_notified = (state.details or {}).get("last_notified_atl") if state else None
     if last_notified and row.new_atl is not None:
-        try:
-            if Decimal(str(row.new_atl)) >= Decimal(str(last_notified)) * Decimal("0.9975"):
-                return {"status": "SUPPRESSED", "reason": "not a meaningful new low"}
-        except (InvalidOperation, TypeError, ValueError):
-            pass
+        if not is_meaningful_new_low(last_notified, row.new_atl, settings.atl_notify_step_pct):
+            return {"status": "SUPPRESSED", "reason": "not a meaningful new low"}
     category = (await get_notification_settings(session, settings))["ATL_ALERTS"]
     if not category.enabled:
         return {"status": "DISABLED", "category": "ATL_ALERTS"}
+    # Commit to announcing this level BEFORE the HTTP call: the outbox retries
+    # failed deliveries, but the watermark must advance regardless — otherwise a
+    # transient send error re-opens the floodgate on every later tick.
+    if state is not None and row.new_atl is not None:
+        state.details = {
+            **(state.details or {}),
+            "last_notified_atl": format(Decimal(str(row.new_atl)), "f"),
+            "last_notified_alert_id": row.id,
+        }
+        await session.flush()
     text = atl_message(
         event_type=row.event_type,
         symbol=contract.symbol,
@@ -500,12 +509,6 @@ async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: 
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         row.notified_at = datetime.now(tz=UTC)
-        if state is not None and row.new_atl is not None:
-            state.details = {
-                **(state.details or {}),
-                "last_notified_atl": format(Decimal(str(row.new_atl)), "f"),
-                "last_notified_alert_id": row.id,
-            }
         await session.flush()
     return result
 

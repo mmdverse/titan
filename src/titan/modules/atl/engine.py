@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import select
@@ -27,6 +27,30 @@ LIVE_TIMEFRAME = "1m"
 HISTORY_PAGE_SIZE = 500
 NEAR_ATL_PERCENT = Decimal("1.0")
 MEANINGFUL_BREAK_PERCENT = Decimal("0.25")
+# Notification step (owner policy 2026-12-11): a "new low" message is sent for
+# the first touch and then only when the low is at least this percent deeper
+# than the last announced low. Time-based rules are explicitly excluded.
+NOTIFY_STEP_PERCENT = Decimal("2")
+
+
+def is_meaningful_new_low(
+    last_notified: str | Decimal | None,
+    price: str | Decimal,
+    step_pct: Decimal | float | str = NOTIFY_STEP_PERCENT,
+) -> bool:
+    """True when ``price`` deserves a new-low message: the first announced low
+    ever, or at least ``step_pct`` percent deeper than the last announced one."""
+    if last_notified is None:
+        return True
+    try:
+        baseline = Decimal(str(last_notified))
+        value = Decimal(str(price))
+        step = Decimal(str(step_pct))
+    except (InvalidOperation, TypeError, ValueError):
+        return True
+    if baseline <= 0 or step < 0:
+        return True
+    return value <= baseline * (Decimal(1) - step / Decimal(100))
 # Backlog candles older than this are recorded (audit) but never dispatched to Telegram.
 REPLAY_MAX_LAG = timedelta(minutes=30)
 
