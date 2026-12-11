@@ -415,34 +415,48 @@ class TelegramCommandBot:
             await self._handle_signal_decision(cq_id, chat_id, message_id, action, signal_id)
             return
 
-        if data.startswith("hunter-ack:") or data.startswith("hunter-status:"):
+        if data.startswith("hunter-enter:") or data.startswith("hunter-skip:"):
             action, _, raw_id = data.partition(":")
             if not raw_id.isdigit():
                 await self.answer_callback_query(cq_id, "سیگنال پیدا نشد.")
                 return
-            if action == "hunter-ack":
+            from titan.modules.notifications.telegram import (
+                confirm_hunter_entry,
+                dismiss_hunter_signal,
+            )
+
+            try:
+                async with self.database.session() as session:
+                    if action == "hunter-enter":
+                        result = await confirm_hunter_entry(session, self.settings, int(raw_id))
+                    else:
+                        result = await dismiss_hunter_signal(
+                            session, self.settings, int(raw_id), decision="SKIPPED"
+                        )
+                    await session.commit()
+            except Exception as exc:  # noqa: BLE001 — callback must never crash the bot
+                self.log.error("hunter_decision_failed", action=action, error=type(exc).__name__)
                 await self.answer_callback_query(
-                    cq_id, "✅ باشه، پیگیریش می‌کنم. هر اتفاقی بیفته همین‌جا خبرت می‌دم. 🎯"
+                    cq_id, "یه خطای موقت پیش اومد؛ چند ثانیه دیگه دوباره بزن."
                 )
                 return
-            from titan.db.models import HunterSignal
-
-            async with self.database.session() as session:
-                row = await session.get(HunterSignal, int(raw_id))
-            if row is None:
+            status = result.get("status")
+            if status == "ENTERED":
+                await self.answer_callback_query(
+                    cq_id, "✅ ثبت شد؛ هر اتفاقی بیفته همین‌جا خبرت می‌دم. 🎯"
+                )
+            elif status == "DISMISSED":
+                await self.answer_callback_query(cq_id, "👌 باشه، حذف شد؛ پیگیری نمی‌شه.")
+            elif status == "ALREADY_DECIDED":
+                await self.answer_callback_query(
+                    cq_id, "قبلاً انتخابش کردی.", show_alert=True
+                )
+            elif status == "ALREADY_CLOSED":
+                await self.answer_callback_query(
+                    cq_id, "این سیگنال بسته شده؛ دیگه قابل انتخاب نیست.", show_alert=True
+                )
+            else:
                 await self.answer_callback_query(cq_id, "سیگنال پیدا نشد.")
-                return
-            status_fa = {
-                "SIGNALLED": "در حال پیگیری 🟡",
-                "TP_HIT": "تارگت خورد ✅",
-                "SL_HIT": "حد بگایی خورد ❌",
-                "EXPIRED": "مهلت تموم شد ⌛",
-            }.get(row.status, row.status)
-            await self.answer_callback_query(
-                cq_id,
-                f"{row.symbol} ({row.timeframe}) — {status_fa}",
-                show_alert=True,
-            )
             return
 
         if data in {

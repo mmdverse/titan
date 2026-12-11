@@ -346,6 +346,22 @@ class TitanWorker:
                 break
             await asyncio.sleep(5)
 
+    async def _run_atl_live_watcher(self) -> None:
+        """Host the instant ATL new-low watcher (tick-driven, restart-on-failure)."""
+        from titan.modules.atl.live import ATLiveWatcher
+
+        service = ATLiveWatcher(self.settings)
+        while not self._stopping:
+            try:
+                await service.run(self.database)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.log.error("atl_live_watcher_failed", error=str(exc))
+            if self._stopping:
+                break
+            await asyncio.sleep(5)
+
     async def _heartbeat_loop(self) -> None:
         """Touch an event-loop liveness file (tmpfs) so Docker detects a wedged loop."""
         import os
@@ -396,6 +412,7 @@ class TitanWorker:
         self._start_background(self._bootstrap())
         if self.settings.hunter_data_enabled:
             self._start_background(self._run_hunter_data_plane())
+            self._start_background(self._run_atl_live_watcher())
         if self.settings.hunter_trigger_enabled:
             self._start_background(self._run_hunter_trigger_service())
         self.log.info("worker_started", jobs=[job.id for job in self.scheduler.get_jobs()])

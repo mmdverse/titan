@@ -1114,3 +1114,10 @@ class HunterSignal(Base):
     quality: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     close_price: Mapped[Decimal | None] = mapped_column(Price)
+    # Owner decision on the Telegram signal message (P5 notification policy):
+    #   NULL = awaiting (auto-dismissed after the decision timeout) |
+    #   ENTERED = message kept, TP/SL tracked with replies |
+    #   SKIPPED | TIMEOUT = message deleted, never tracked again.
+    user_decision: Mapped[str | None] = mapped_column(String(16))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    message_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

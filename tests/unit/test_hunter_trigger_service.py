@@ -95,6 +95,10 @@ async def test_trigger_creates_monitors_and_finalizes_quality(database, settings
         assert signal.evidence["trigger"]["sl_basis"] == "price_action"
         assert float(signal.sl_price) == pytest.approx(103.5)  # PA invalidation
         sid = str(signal.id)
+        # the owner pressed «وارد می‌شم» — only entered signals are tracked
+        signal.user_decision = "ENTERED"
+        signal.decided_at = NOW
+        await session.commit()
 
     # the quality tracker is registered on the shared recorder
     assert sid in data_service.quality.due(NOW + timedelta(hours=1))
@@ -141,3 +145,84 @@ async def test_trigger_job_skips_when_disabled(database, settings) -> None:
     assert settings.hunter_trigger_enabled is False
     result = await run_hunter_trigger_status(database, settings)
     assert result["status"] == "SKIPPED"
+
+
+@pytest.mark.asyncio
+async def test_decision_sweep_timeout_untrack_and_entered(database, settings) -> None:
+    from titan.hunter.trigger.service import _ActiveSignal
+
+    await _seed(database)
+    service = HunterTriggerService(settings)
+    service._database = database
+    await service._load_episodes()
+    now = datetime.now(tz=UTC)
+
+    def _signal(detected_at, user_decision=None, status="SIGNALLED") -> HunterSignal:
+        return HunterSignal(
+            contract_id=1, symbol="AAA-SWAP-USDT", direction="up", timeframe="5m",
+            status=status, detected_at=detected_at, user_decision=user_decision,
+            decided_at=None, detected_price=Decimal("105.5"),
+            entry_zone_low=Decimal("105.3"), entry_zone_high=Decimal("105.8"),
+            sl_price=Decimal("103.5"), tp_price=Decimal("120.0"),
+            target_basis="structure_high", gross_rr=Decimal("7.5"),
+            net_rr=Decimal("7.2"), risk_pct=Decimal("1"),
+        )
+
+    def _active(sid: int, contract_id: int = 1) -> _ActiveSignal:
+        return _ActiveSignal(
+            signal_id=sid, contract_id=contract_id, symbol="AAA-SWAP-USDT",
+            direction="up", sl=103.5, tp=120.0,
+            detected_at=now - timedelta(minutes=20),
+            expire_at=now + timedelta(hours=3), entry=105.5,
+        )
+
+    # 1) undecided past the window -> auto-deleted and never tracked
+    async with database.session() as session:
+        stale = _signal(now - timedelta(minutes=20))
+        session.add(stale)
+        await session.commit()
+        stale_id = stale.id
+    service._active[1] = _active(stale_id)
+    await service._decision_sweep(now)
+    async with database.session() as session:
+        row = await session.get(HunterSignal, stale_id)
+        assert row.status == "SKIPPED" and row.user_decision == "TIMEOUT"
+        assert row.message_deleted_at is not None
+    assert 1 not in service._active
+    assert service.counters["timeout_dismissed"] == 1
+
+    # 2) entered signals are never swept, even when old
+    async with database.session() as session:
+        entered = _signal(now - timedelta(hours=2), user_decision="ENTERED")
+        session.add(entered)
+        await session.commit()
+        entered_id = entered.id
+    service._active[1] = _active(entered_id)
+    await service._decision_sweep(now)
+    async with database.session() as session:
+        row = await session.get(HunterSignal, entered_id)
+        assert row.status == "SIGNALLED"
+    assert 1 in service._active
+
+    # 3) a bot-skipped signal is untracked within one sweep
+    async with database.session() as session:
+        row = await session.get(HunterSignal, entered_id)
+        row.status = "SKIPPED"
+        row.user_decision = "SKIPPED"
+        row.closed_at = now
+        await session.commit()
+    await service._decision_sweep(now)
+    assert 1 not in service._active
+
+    # 4) undecided within the window is left alone (message stays)
+    async with database.session() as session:
+        fresh = _signal(now - timedelta(minutes=5))
+        session.add(fresh)
+        await session.commit()
+        fresh_id = fresh.id
+    service._active[1] = _active(fresh_id)
+    await service._decision_sweep(now)
+    async with database.session() as session:
+        row = await session.get(HunterSignal, fresh_id)
+        assert row.status == "SIGNALLED" and row.user_decision is None
+    assert 1 in service._active

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from titan.core.config import Settings
 from titan.db.models import (
     ATLAlert,
+    ATLContractState,
     Contract,
     HunterSignal,
     MarketAnomaly,
@@ -167,6 +168,42 @@ async def edit_telegram_message(
     if response.status_code in {403, 404}:
         return "NOT_FOUND"
     return "RETRY" if response.status_code >= 500 else "NOT_FOUND"
+
+
+async def edit_telegram_reply_markup(
+    settings: Settings,
+    chat_id: int | str,
+    message_id: int | str,
+    reply_markup: dict[str, Any],
+) -> str:
+    """Edit only the inline keyboard of a bot message (text stays untouched)."""
+    if not settings.telegram_enabled or not settings.telegram_bot_token:
+        return "DISABLED"
+    payload: dict[str, Any] = {
+        "chat_id": int(chat_id),
+        "message_id": int(message_id),
+        "reply_markup": reply_markup,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
+            response = await client.post(
+                f"https://api.telegram.org/bot{settings.telegram_bot_token}/editMessageReplyMarkup",
+                json=payload,
+            )
+    except (httpx.HTTPError, ValueError):
+        return "RETRY"
+    if response.status_code == 200:
+        try:
+            if response.json().get("ok"):
+                return "EDITED"
+        except ValueError:
+            return "RETRY"
+    if response.status_code == 429:
+        return "RETRY"
+    description = _telegram_api_description(response)
+    if response.status_code == 400 and "message is not modified" in description:
+        return "UNCHANGED"
+    return "NOT_FOUND" if response.status_code in {400, 403, 404} else "RETRY"
 
 
 async def get_notification_settings(
@@ -415,9 +452,25 @@ async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: 
     row = await session.get(ATLAlert, alert_id)
     if row is None:
         return {"status": "NOT_FOUND"}
+    # Notification policy (owner, 2026-12-11): only the "new low" (کف جدید)
+    # message is sent — near/probable/broken chatter stays recorded but silent.
+    if row.event_type != "ATL_CONFIRMED":
+        return {"status": "SUPPRESSED", "reason": "only new-low messages are sent"}
     contract = await session.get(Contract, row.contract_id)
     if contract is None:
         return {"status": "NOT_FOUND"}
+    state = await session.scalar(
+        select(ATLContractState).where(ATLContractState.contract_id == row.contract_id)
+    )
+    # Watermark: never re-announce a level unless it is meaningfully (0.25%)
+    # deeper than the last announced low — kills cross-path duplicates too.
+    last_notified = (state.details or {}).get("last_notified_atl") if state else None
+    if last_notified and row.new_atl is not None:
+        try:
+            if Decimal(str(row.new_atl)) >= Decimal(str(last_notified)) * Decimal("0.9975"):
+                return {"status": "SUPPRESSED", "reason": "not a meaningful new low"}
+        except (InvalidOperation, TypeError, ValueError):
+            pass
     category = (await get_notification_settings(session, settings))["ATL_ALERTS"]
     if not category.enabled:
         return {"status": "DISABLED", "category": "ATL_ALERTS"}
@@ -447,6 +500,12 @@ async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: 
     )
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         row.notified_at = datetime.now(tz=UTC)
+        if state is not None and row.new_atl is not None:
+            state.details = {
+                **(state.details or {}),
+                "last_notified_atl": format(Decimal(str(row.new_atl)), "f"),
+                "last_notified_alert_id": row.id,
+            }
         await session.flush()
     return result
 
@@ -952,18 +1011,6 @@ def _hunter_text(row: HunterSignal, contract: Contract) -> str:
 
 
 def _hunter_outcome_text(row: HunterSignal, contract: Contract, status: str) -> str:
-    if status == "PARTIAL_2R":
-        return (
-            f"<b>💰 نصف سیگنال روی ۲R بسته شد</b>\n\n"
-            f"سیگنال: {'لانگ' if row.direction == 'up' else 'شورت'} <b>{symbol_fa(contract.symbol)}</b>\n"
-            f"حد بگایی حالا روی نقطهٔ وروده؛ بقیه‌اش داره تا تارگت اصلی دنبال می‌شه. 🎯"
-        )
-    if status == "BREAKEVEN_ARMED":
-        return (
-            f"<b>🛡 حد بگایی به نقطهٔ ورود منتقل شد</b>\n\n"
-            f"سیگنال: {'لانگ' if row.direction == 'up' else 'شورت'} <b>{symbol_fa(contract.symbol)}</b>\n"
-            f"دیگه ضرر نمی‌کنی؛ از اینجا به بعد یا سربه‌سره یا سود. 🤞"
-        )
     text = signal_outcome(
         direction="LONG" if row.direction == "up" else "SHORT",
         symbol=contract.symbol,
@@ -984,10 +1031,19 @@ def _hunter_outcome_text(row: HunterSignal, contract: Contract, status: str) -> 
 
 
 def _hunter_buttons(signal_id: int) -> dict[str, Any]:
+    """Two natural choices: enter the trade or pass (message gets deleted)."""
     return {
         "inline_keyboard": [
-            [{"text": "پیگیری می‌کنم 👍", "callback_data": f"hunter-ack:{signal_id}"}],
-            [{"text": "وضعیت فعلی 📊", "callback_data": f"hunter-status:{signal_id}"}],
+            [{"text": "وارد می‌شم ✅", "callback_data": f"hunter-enter:{signal_id}"}],
+            [{"text": "وارد نمی‌شم ❌", "callback_data": f"hunter-skip:{signal_id}"}],
+        ]
+    }
+
+
+def _hunter_entered_markup(signal_id: int) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "وارد شدی ✅", "callback_data": f"hunter-enter:{signal_id}"}],
         ]
     }
 
@@ -1029,12 +1085,18 @@ async def notify_hunter_signal(
 async def notify_hunter_transition(
     session: AsyncSession, settings: Settings, *, signal_id: int, status: str
 ) -> dict[str, Any]:
-    """TP/SL/expiry events — always a reply on the original signal message."""
+    """TP/SL/expiry replies — ONLY for signals the user entered, as a reply on
+    the original message. Deleted/skipped/pending signals are never followed up
+    and no extra notifications (management nudges, generic news) are ever sent."""
     if not settings.hunter_telegram_enabled:
         return {"status": "DISABLED", "reason": "hunter telegram disabled"}
+    if status not in {"TP_HIT", "SL_HIT", "EXPIRED"}:
+        return {"status": "SUPPRESSED", "reason": "extra notifications are disabled"}
     row = await session.get(HunterSignal, signal_id)
     if row is None:
         return {"status": "NOT_FOUND"}
+    if row.user_decision != "ENTERED":
+        return {"status": "NOT_TRACKED", "reason": "user did not enter this signal"}
     contract = await session.get(Contract, row.contract_id)
     if contract is None:
         return {"status": "NOT_FOUND"}
@@ -1074,6 +1136,96 @@ async def notify_hunter_transition(
         chat_ids=list(reply_map),
         reply_to_by_chat=reply_map,
     )
+
+
+async def confirm_hunter_entry(
+    session: AsyncSession, settings: Settings, signal_id: int
+) -> dict[str, Any]:
+    """User pressed «وارد می‌شم»: keep the message, track the trade with replies."""
+    row = await session.get(HunterSignal, signal_id)
+    if row is None:
+        return {"status": "NOT_FOUND"}
+    if row.status != "SIGNALLED":
+        return {"status": "ALREADY_CLOSED"}
+    if row.user_decision is not None:
+        return {"status": "ALREADY_DECIDED", "decision": row.user_decision}
+    row.user_decision = "ENTERED"
+    row.decided_at = datetime.now(tz=UTC)
+    await session.flush()
+    # Replace the choice buttons with a resolved state marker (message stays).
+    deliveries = (
+        await session.scalars(
+            select(TelegramDelivery).where(
+                TelegramDelivery.dedupe_key.like(f"hunter:{row.id}:%"),
+                TelegramDelivery.message_type == "HUNTER_SIGNAL",
+                TelegramDelivery.status == "SENT",
+            )
+        )
+    ).all()
+    for delivery in deliveries:
+        if not delivery.telegram_message_id:
+            continue
+        await edit_telegram_reply_markup(
+            settings, delivery.chat_id, delivery.telegram_message_id,
+            _hunter_entered_markup(row.id),
+        )
+    return {"status": "ENTERED"}
+
+
+async def delete_hunter_messages(
+    session: AsyncSession, settings: Settings, signal_id: int
+) -> bool:
+    """Delete the signal message in every chat; True when nothing is left to delete."""
+    deliveries = (
+        await session.scalars(
+            select(TelegramDelivery).where(
+                TelegramDelivery.dedupe_key.like(f"hunter:{signal_id}:%"),
+                TelegramDelivery.message_type == "HUNTER_SIGNAL",
+                TelegramDelivery.status == "SENT",
+            )
+        )
+    ).all()
+    all_done = True
+    for delivery in deliveries:
+        if not delivery.telegram_message_id:
+            continue
+        outcome = await delete_telegram_message(
+            settings, delivery.chat_id, delivery.telegram_message_id
+        )
+        if outcome in {"DELETED", "NOT_FOUND", "DISABLED"}:
+            delivery.status = "DELETED"
+        else:
+            all_done = False
+    if all_done:
+        row = await session.get(HunterSignal, signal_id)
+        if row is not None and row.message_deleted_at is None:
+            row.message_deleted_at = datetime.now(tz=UTC)
+    await session.flush()
+    return all_done
+
+
+async def dismiss_hunter_signal(
+    session: AsyncSession, settings: Settings, signal_id: int, *, decision: str
+) -> dict[str, Any]:
+    """User pressed «وارد نمی‌شم» (SKIPPED) or the decision window elapsed
+    (TIMEOUT): delete the message at once and never track the signal again."""
+    if decision not in {"SKIPPED", "TIMEOUT"}:
+        raise ValueError("decision must be SKIPPED or TIMEOUT")
+    row = await session.get(HunterSignal, signal_id)
+    if row is None:
+        return {"status": "NOT_FOUND"}
+    if row.status != "SIGNALLED":
+        return {"status": "ALREADY_CLOSED"}
+    if row.user_decision is not None:
+        return {"status": "ALREADY_DECIDED", "decision": row.user_decision}
+    now = datetime.now(tz=UTC)
+    row.user_decision = decision
+    row.decided_at = now
+    row.status = "SKIPPED"
+    row.closed_at = now
+    await session.flush()
+    await delete_hunter_messages(session, settings, signal_id)
+    return {"status": "DISMISSED", "decision": decision}
 
 
 async def notify_trade_event(

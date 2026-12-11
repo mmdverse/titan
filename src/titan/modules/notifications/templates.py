@@ -176,7 +176,7 @@ def signal_outcome(
         ordinal = {"1": "اول", "2": "دوم", "3": "سوم"}.get(target)
         title = f"✅ تارگت {ordinal} خورد" if ordinal else "✅ تارگت خورد"
         result = "موفق"
-    elif normalized in {"STOP_LOSS", "STOPPED", "LOSS"}:
+    elif normalized in {"STOP_LOSS", "STOPPED", "LOSS", "SL_HIT"}:
         title, result = "❌ حد بگایی (SL) خورد", "ناموفق"
     elif normalized in {"EXPIRED"}:
         title, result = "⌛ مهلت سیگنال تموم شد", "بدون نتیجه"

@@ -80,6 +80,9 @@ class Settings(BaseSettings):
     # comma-separated timeframes allowed to emit live signals (empty = all).
     # Deployment policy: only TFs backed by measured replay numbers.
     hunter_trigger_timeframes: str = ""
+    # Signal-message decision window: no "enter/skip" choice within this many
+    # minutes => the message is auto-deleted and the signal is never tracked.
+    hunter_decision_timeout_minutes: int = Field(default=15, ge=1, le=240)
     hunter_telegram_enabled: bool = False
     legacy_signals_enabled: bool = True
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;

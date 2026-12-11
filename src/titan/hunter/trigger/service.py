@@ -111,6 +111,7 @@ class HunterTriggerService:
         self.counters = {
             "ticks": 0, "candidates_checked": 0, "signals_created": 0,
             "sl_hits": 0, "tp_hits": 0, "expired": 0, "quality_finalized": 0,
+            "be_armed": 0, "partials": 0, "timeout_dismissed": 0,
         }
 
     # ------------------------------------------------------------------ setup
@@ -231,28 +232,21 @@ class HunterTriggerService:
         )
         active.be_armed, active.partial_taken = be_armed, partial_taken
         if event is not None:
+            # Internal accounting only — management nudges are NOT notified
+            # (owner policy: no extra notifications beyond the signal and its
+            # TP/SL/expiry replies).
             self.counters[{"BREAKEVEN_ARMED": "be_armed", "PARTIAL_2R": "partials"}[event]] += 1
             self.log.info(
                 "hunter_signal_managed", signal_id=active.signal_id, symbol=active.symbol,
                 event=event, price=price,
             )
-            if self.settings.hunter_telegram_enabled:
-                try:
-                    from titan.modules.notifications.telegram import notify_hunter_transition
-
-                    async with self._database.session() as session:
-                        await notify_hunter_transition(
-                            session, self.settings, signal_id=active.signal_id, status=event
-                        )
-                        await session.commit()
-                except Exception:  # noqa: BLE001 — notification must never break monitoring
-                    self.log.warning("hunter_telegram_send_failed", signal_id=active.signal_id)
         if status is None:
             return
         assert self._database is not None
         async with self._database.session() as session:
             row = await session.get(HunterSignal, active.signal_id)
             if row is not None and row.status == "SIGNALLED":
+                entered = row.user_decision == "ENTERED"
                 row.status = status
                 row.closed_at = ts
                 row.close_price = Decimal(str(price))
@@ -260,11 +254,21 @@ class HunterTriggerService:
                 await session.commit()
                 if self.settings.hunter_telegram_enabled:
                     try:
-                        from titan.modules.notifications.telegram import notify_hunter_transition
-
-                        await notify_hunter_transition(
-                            session, self.settings, signal_id=active.signal_id, status=status
+                        from titan.modules.notifications.telegram import (
+                            delete_hunter_messages,
+                            notify_hunter_transition,
                         )
+
+                        if entered:
+                            await notify_hunter_transition(
+                                session, self.settings, signal_id=active.signal_id, status=status
+                            )
+                        else:
+                            # Never entered -> no follow-ups: the message itself
+                            # disappears instead of announcing an outcome.
+                            await delete_hunter_messages(
+                                session, self.settings, active.signal_id
+                            )
                         await session.commit()
                     except Exception:  # noqa: BLE001 — notification must never break monitoring
                         self.log.warning(
@@ -406,6 +410,7 @@ class HunterTriggerService:
             if price is None or active.expire_at > now:
                 continue
             await self._monitor_active(active, price, now)
+        await self._decision_sweep(now)
         # finalize due entry-quality records
         data_service = get_trigger_data_service()
         if data_service is not None:
@@ -419,6 +424,73 @@ class HunterTriggerService:
                         row.quality = record.as_dict()
                         await session.commit()
                 self.counters["quality_finalized"] += 1
+
+    async def _decision_sweep(self, now: datetime) -> None:
+        """Owner-decision lifecycle (restart-safe, DB-driven):
+
+        1. undecided signals past the decision window -> message deleted,
+           signal closed as TIMEOUT and never tracked again;
+        2. active entries whose row was closed elsewhere (bot skip) -> untracked;
+        3. failed message deletions are retried while the row is recent.
+        """
+        assert self._database is not None
+        from titan.modules.notifications.telegram import (
+            delete_hunter_messages,
+            dismiss_hunter_signal,
+        )
+
+        cutoff = now - timedelta(minutes=self.settings.hunter_decision_timeout_minutes)
+        async with self._database.session() as session:
+            pending = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM hunter_signals
+                        WHERE status = 'SIGNALLED' AND user_decision IS NULL
+                          AND detected_at < :cutoff
+                        """
+                    ),
+                    {"cutoff": cutoff},
+                )
+            ).all()
+            for (signal_id,) in pending:
+                result = await dismiss_hunter_signal(
+                    session, self.settings, int(signal_id), decision="TIMEOUT"
+                )
+                if result.get("status") == "DISMISSED":
+                    self.counters["timeout_dismissed"] += 1
+                    self.log.info("hunter_signal_timeout", signal_id=int(signal_id))
+            # untrack active entries closed by anyone else (e.g. bot skip)
+            for active in list(self._active.values()):
+                row = await session.get(HunterSignal, active.signal_id)
+                if row is not None and row.status != "SIGNALLED":
+                    self._untrack(active, now)
+            # retry deletions that failed earlier (rows stay recent for 24h)
+            retry = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM hunter_signals
+                        WHERE message_deleted_at IS NULL
+                          AND (user_decision IS NULL
+                               OR user_decision IN ('SKIPPED', 'TIMEOUT'))
+                          AND (status = 'SKIPPED'
+                               OR status IN ('TP_HIT', 'SL_HIT', 'EXPIRED'))
+                          AND detected_at > :day_ago
+                        """
+                    ),
+                    {"day_ago": now - timedelta(hours=24)},
+                )
+            ).all()
+            for (signal_id,) in retry:
+                await delete_hunter_messages(session, self.settings, int(signal_id))
+            await session.commit()
+
+    def _untrack(self, active: _ActiveSignal, now: datetime) -> None:
+        self._active.pop(active.contract_id, None)
+        self._cooldown_until[(active.contract_id, active.direction)] = now + timedelta(
+            minutes=COOLDOWN_MINUTES
+        )
 
     async def _maintenance_loop(self) -> None:
         while True:
