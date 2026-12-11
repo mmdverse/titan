@@ -77,6 +77,9 @@ class Settings(BaseSettings):
     hunter_trigger_momentum_enabled: bool = False
     hunter_trigger_entry_style: str = "retest"
     hunter_trigger_management: str = "none"
+    # comma-separated timeframes allowed to emit live signals (empty = all).
+    # Deployment policy: only TFs backed by measured replay numbers.
+    hunter_trigger_timeframes: str = ""
     hunter_telegram_enabled: bool = False
     legacy_signals_enabled: bool = True
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;

@@ -132,8 +132,15 @@ class HunterTriggerService:
                     )
                 )
             ).all()
+        allowed_tfs = {
+            t.strip()
+            for t in (self.settings.hunter_trigger_timeframes or "").split(",")
+            if t.strip()
+        }
         episodes: dict[int, dict[str, _Episode]] = {}
         for r in rows:
+            if allowed_tfs and str(r[4]) not in allowed_tfs:
+                continue  # only validation-backed timeframes emit live signals
             predicted_at = _as_datetime(r[6])
             feat_raw = _as_dict(r[10])
             episodes.setdefault(int(r[1]), {})[str(r[3])] = _Episode(
