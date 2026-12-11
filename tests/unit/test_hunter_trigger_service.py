@@ -173,6 +173,43 @@ async def test_open_signals_survive_restart(database, settings) -> None:
 
 
 @pytest.mark.asyncio
+async def test_quality_time_gate_blocks_noise_hours(database, settings, monkeypatch) -> None:
+    """Battery-validated (2026-12-11): decisions in skipped UTC hours/weekdays
+    create NO signal row and NO message — silence, not an event."""
+    await _seed(database)
+    monkeypatch.setattr(
+        "titan.hunter.trigger.service.get_trigger_data_service", lambda: None
+    )
+    settings.hunter_skip_hours_utc = ",".join(str(h) for h in range(24))  # always
+    settings.hunter_skip_weekdays_utc = "0"
+    service = HunterTriggerService(settings)
+    service._database = database
+    await service._load_episodes()
+    t0 = datetime.now(tz=UTC)
+    for i in range(10):
+        await service._on_tick(_tick("104.9", "1", t0 - timedelta(seconds=50 - i), str(i)))
+    await service._on_tick(_tick("105.5", "1", t0 - timedelta(seconds=30), "t1"))
+    async with database.session() as session:
+        rows = (await session.scalars(select(HunterSignal))).all()
+    assert rows == []
+    assert service.counters.get("signals_time_gated") == 1
+    # evidence of the policy would never exist since no row is created — and
+    # with the gate off the very same ticks DO create the signal (parity proof)
+    settings.hunter_skip_hours_utc = ""
+    settings.hunter_skip_weekdays_utc = ""
+    service2 = HunterTriggerService(settings)
+    service2._database = database
+    await service2._load_episodes()
+    for i in range(10):
+        await service2._on_tick(_tick("104.9", "1", t0 - timedelta(seconds=50 - i), str(i)))
+    await service2._on_tick(_tick("105.5", "1", t0 - timedelta(seconds=30), "t1"))
+    async with database.session() as session:
+        rows = (await session.scalars(select(HunterSignal))).all()
+    assert len(rows) == 1
+    assert rows[0].evidence["quality_gates"]["min_net_rr"] == 4.0
+
+
+@pytest.mark.asyncio
 async def test_trigger_job_skips_when_disabled(database, settings) -> None:
     from titan.workers.jobs import run_hunter_trigger_status
 

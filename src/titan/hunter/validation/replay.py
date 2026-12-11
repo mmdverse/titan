@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from titan.hunter.premove.features import ContextStats, compute_context_features
 from titan.hunter.premove.rules import OUTCOME_THRESHOLD_PCT, evaluate_direction
 from titan.hunter.research.moves import Candle
+from titan.hunter.trigger.gates import passes_time_gate
 from titan.hunter.trigger.price_action import analyze_price_action
 from titan.hunter.trigger.risk import (
     MAX_ENTRY_DRIFT_PCT,
@@ -64,6 +65,10 @@ class ReplayConfig:
     # later touch. False = that policy. True (default) keeps the legacy
     # research semantics (outcome window 2x horizon, EXPIRED at close).
     time_expiry: bool = True
+    # quality gates (live parity — trigger.gates): decision times in these UTC
+    # hours/weekdays (0=Monday) create no signal. Empty = off.
+    skip_hours_utc: tuple[int, ...] = ()
+    skip_weekdays_utc: tuple[int, ...] = ()
 
 
 @dataclass
@@ -151,10 +156,12 @@ class ReplayResult:
     gate_drift: int = 0
     gate_plan: int = 0
     gate_consumed: int = 0
+    gate_time: int = 0  # passed every gate but decision time is skipped (quality)
 
     def add_funnel(self, other: ReplayResult) -> None:
         for name in ("gate_moving", "gate_pressure", "gate_pa", "gate_evidence",
-                     "gate_drift", "gate_plan", "gate_consumed", "unfilled", "bars"):
+                     "gate_drift", "gate_plan", "gate_consumed", "gate_time",
+                     "unfilled", "bars"):
             setattr(self, name, getattr(self, name) + getattr(other, name))
 
 
@@ -371,6 +378,11 @@ def replay_symbol(
             if consumed > MAX_MOVE_CONSUMED:
                 continue
             result.gate_consumed += 1
+            if not passes_time_gate(
+                candles[i].open_ms, config.skip_hours_utc, config.skip_weekdays_utc
+            ):
+                result.gate_time += 1
+                continue
             signal = SignalRecord(
                 direction=direction,
                 decision_index=i,

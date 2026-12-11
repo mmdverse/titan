@@ -166,6 +166,25 @@ def test_replay_expires_after_twice_horizon() -> None:
     assert result.signals[0].status == "EXPIRED"
 
 
+def test_replay_quality_time_gate() -> None:
+    """Live-parity quality gate: decision times in skipped UTC hours create no
+    signal at all (counted in the funnel as gate_time)."""
+    fill = (105.8, 106.5, 105.7, 106.2, 2100.0)
+    runner = (106.2, 150.5, 106.0, 150.2, 2100.0)
+    candles = _series(H1_ROWS + [fill, runner], tail=[FLAT] * 3)
+    base = replay_symbol(candles, CFG_V1)
+    assert len(base.signals) == 1
+    hour = (candles[base.signals[0].decision_index].open_ms // 3_600_000) % 24
+    gated = replay_symbol(candles, ReplayConfig(
+        timeframe="5m", horizon_hours=2.0, entry_style="confirmation",
+        skip_hours_utc=(hour,)))
+    assert gated.signals == []
+    assert gated.gate_time == 1
+    # the episode is NOT consumed by a gated decision — it may retry later
+    assert base.episodes[0].triggered is True
+    assert gated.episodes[0].triggered is False
+
+
 CFG_NOEXP = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation",
                          time_expiry=False)
 

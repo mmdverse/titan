@@ -42,6 +42,9 @@ class TriggerInput:
     allow_momentum: bool = False
     # v2 entry model: "retest" = limit at the signal-bar 50% level; "confirmation".
     entry_style: str = "retest"
+    # quality gate (battery-validated 2026-12-11): plans below this net RR are
+    # skipped. Defaults to the hard floor; production tightens via Settings.
+    min_net_rr: float = MIN_NET_RR
 
 
 @dataclass(frozen=True)
@@ -123,7 +126,7 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         low_window=low_w,
         horizon_hours=inp.horizon_hours,
     )
-    rr_ok = plan is not None and plan.net_rr >= MIN_NET_RR
+    rr_ok = plan is not None and plan.net_rr >= inp.min_net_rr
 
     # 4. move not mostly done: fraction of predicted→target already consumed
     not_late_ok = False

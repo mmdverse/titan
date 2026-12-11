@@ -200,6 +200,27 @@ def test_managed_monitor_without_time_expiry() -> None:
     assert status2 == "EXPIRED" and "horizon_elapsed" in (note2 or "")
 
 
+def test_engine_min_net_rr_quality_gate() -> None:
+    """Battery-validated (2026-12-11): plans below the configured net-RR floor
+    are silent — quality over quantity."""
+    assert evaluate(_input(price=105.5)) is not None            # default floor passes
+    assert evaluate(_input(price=105.5, min_net_rr=20.0)) is None  # unreachable RR
+
+
+def test_quality_gates_module() -> None:
+    from titan.hunter.trigger.gates import parse_csv_ints, passes_time_gate
+
+    assert parse_csv_ints("4,23") == (4, 23)
+    assert parse_csv_ints(" 0 , 1 ") == (0, 1)
+    assert parse_csv_ints("") == () and parse_csv_ints(None) == ()  # type: ignore[arg-type]
+    ms = 19674 * 86_400_000 + 4 * 3_600_000        # a Monday, 04:00 UTC
+    assert passes_time_gate(ms) is True            # empty gates = off
+    assert passes_time_gate(ms, skip_hours_utc=(4,)) is False
+    assert passes_time_gate(ms, skip_weekdays_utc=(0,)) is False
+    assert passes_time_gate(ms + 3_600_000, skip_hours_utc=(4,)) is True   # 05:00
+    assert passes_time_gate(ms, skip_hours_utc=(23,), skip_weekdays_utc=(1,)) is True
+
+
 def test_engine_fires_when_all_gates_pass() -> None:
     decision = evaluate(_input(price=105.5))  # above the retest level (104.65)
     assert decision is not None

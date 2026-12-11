@@ -25,6 +25,7 @@ REPO = os.environ.get("TITAN_REPO", "/opt/titan")
 sys.path.insert(0, os.path.join(REPO, "src"))
 
 from titan.hunter.research.moves import Candle  # noqa: E402
+from titan.hunter.trigger.gates import parse_csv_ints  # noqa: E402
 from titan.hunter.validation.battery import (  # noqa: E402
     TimedEpisode,
     TimedSignal,
@@ -33,7 +34,12 @@ from titan.hunter.validation.battery import (  # noqa: E402
     timed_signals,
     write_signal_dump,
 )
-from titan.hunter.validation.replay import ReplayConfig, ReplayResult, replay_symbol  # noqa: E402
+from titan.hunter.validation.replay import (  # noqa: E402
+    MIN_NET_RR,
+    ReplayConfig,
+    ReplayResult,
+    replay_symbol,
+)
 
 HORIZON_HOURS = {"5m": 2.0, "15m": 2.0, "1h": 8.0}
 
@@ -103,7 +109,9 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         symbols_limit: int, skip_export: bool, tag: str = "",
         entry_style: str = "retest", management: str = "none",
         allow_momentum: bool = False, btc_filter: bool = False,
-        time_expiry: bool = True, dump_signals: bool = False) -> None:
+        time_expiry: bool = True, dump_signals: bool = False,
+        min_net_rr: float = 0.0, skip_hours: str = "",
+        skip_weekdays: str = "") -> None:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
     if not skip_export or not os.path.exists(csv_path):
@@ -113,11 +121,15 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
     print(f"[export] {size:.1f} MB", flush=True)
 
     horizon = HORIZON_HOURS.get(tf, 2.0)
+    skip_h = parse_csv_ints(skip_hours)
+    skip_d = parse_csv_ints(skip_weekdays)
     configs = {
         vr: ReplayConfig(timeframe=tf, horizon_hours=horizon, vol_ratio_min=vr,
                          entry_style=entry_style, management=management,
                          allow_momentum=allow_momentum, btc_filter=btc_filter,
-                         time_expiry=time_expiry)
+                         time_expiry=time_expiry,
+                         min_net_rr=min_net_rr if min_net_rr > 0 else MIN_NET_RR,
+                         skip_hours_utc=skip_h, skip_weekdays_utc=skip_d)
         for vr in vol_ratios
     }
     ref_series = load_reference(csv_path) if btc_filter else None
@@ -175,13 +187,17 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
             "gate_drift": funnel[vr].gate_drift,
             "gate_plan": funnel[vr].gate_plan,
             "gate_consumed": funnel[vr].gate_consumed,
+            "gate_time": funnel[vr].gate_time,
             "unfilled": funnel[vr].unfilled,
         }
         report["run"] = {"tf": tf, "vol_ratio_min": vr, "symbols": n_syms,
                          "bars": n_bars, "seconds": round(time.time() - t0, 1),
                          "entry_style": entry_style, "management": management,
                          "allow_momentum": allow_momentum, "btc_filter": btc_filter,
-                         "time_expiry": time_expiry}
+                         "time_expiry": time_expiry,
+                         "min_net_rr": min_net_rr if min_net_rr > 0 else MIN_NET_RR,
+                         "skip_hours_utc": list(skip_h),
+                         "skip_weekdays_utc": list(skip_d)}
         all_reports[str(vr)] = report
         overall = report.get("overall", {})
         print(f"[vr={vr}] signals={overall.get('signals')} "
@@ -213,11 +229,18 @@ def main() -> None:
                          "touch; open trades at data end are CENSORED, not EXPIRED)")
     ap.add_argument("--dump-signals", action="store_true",
                     help="write a per-signal CSV for winner/loser forensics")
+    ap.add_argument("--min-net-rr", type=float, default=0.0,
+                    help="quality gate: keep only plans with net_rr >= this (0=off)")
+    ap.add_argument("--skip-hours", default="",
+                    help="quality gate: comma-separated UTC hours to skip (e.g. 4,23)")
+    ap.add_argument("--skip-weekdays", default="",
+                    help="quality gate: comma-separated UTC weekdays to skip (0=Monday)")
     args = ap.parse_args()
     run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
         args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag,
         args.entry_style, args.management, args.allow_momentum, args.btc_filter,
-        not args.no_time_expiry, args.dump_signals)
+        not args.no_time_expiry, args.dump_signals,
+        args.min_net_rr, args.skip_hours, args.skip_weekdays)
 
 
 if __name__ == "__main__":

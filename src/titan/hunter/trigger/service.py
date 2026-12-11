@@ -27,6 +27,7 @@ from titan.db.models import HunterSignal
 from titan.db.session import Database
 from titan.hunter.data.events import TradeTick
 from titan.hunter.trigger.engine import TriggerInput, evaluate
+from titan.hunter.trigger.gates import parse_csv_ints, passes_time_gate
 from titan.hunter.trigger.monitor import check_signal_managed
 from titan.hunter.trigger.price_action import analyze_price_action
 from titan.hunter.trigger.risk import MAX_ENTRY_DRIFT_PCT
@@ -352,6 +353,7 @@ class HunterTriggerService:
             pa=pa,
             allow_momentum=self.settings.hunter_trigger_momentum_enabled,
             entry_style=self.settings.hunter_trigger_entry_style,
+            min_net_rr=self.settings.hunter_min_planned_net_rr,
         )
         decision = evaluate(inp)
         if decision is None:
@@ -360,6 +362,15 @@ class HunterTriggerService:
 
     async def _create_signal(self, ep: _Episode, decision, price: float, ts: datetime) -> None:
         assert self._database is not None
+        # quality gate (battery-validated 2026-12-11): noise hours/weekdays are
+        # skipped entirely — no signal row, no message (owner: quality > quantity).
+        if not passes_time_gate(
+            int(ts.timestamp() * 1000),
+            parse_csv_ints(self.settings.hunter_skip_hours_utc),
+            parse_csv_ints(self.settings.hunter_skip_weekdays_utc),
+        ):
+            self.counters["signals_time_gated"] = self.counters.get("signals_time_gated", 0) + 1
+            return
         edge = ep.start_zone_high if ep.direction == "up" else ep.start_zone_low
         band = edge * MAX_ENTRY_DRIFT_PCT / 100.0
         plan = decision.plan
@@ -383,6 +394,11 @@ class HunterTriggerService:
                 risk_pct=Decimal("1"),
                 evidence={
                     "gates": dict(decision.gates),
+                    "quality_gates": {
+                        "min_net_rr": self.settings.hunter_min_planned_net_rr,
+                        "skip_hours_utc": self.settings.hunter_skip_hours_utc,
+                        "skip_weekdays_utc": self.settings.hunter_skip_weekdays_utc,
+                    },
                     "trigger": dict(decision.evidence),
                     "episode_signs": dict(ep.signs),
                     "costs_pct": plan.costs_pct,
