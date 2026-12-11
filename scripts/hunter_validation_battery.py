@@ -68,9 +68,9 @@ def load_by_symbol(path: str, max_bars: int):
         for row in csv.reader(fh):
             if len(row) != 7:
                 continue
-            sym, open_ms, o, h, l, c, v = row
+            sym, open_ms, o, h, lo, c, v = row
             try:
-                candle = Candle(int(open_ms), float(o), float(h), float(l), float(c), float(v))
+                candle = Candle(int(open_ms), float(o), float(h), float(lo), float(c), float(v))
             except ValueError:
                 continue  # header or junk line
             if sym != symbol:
