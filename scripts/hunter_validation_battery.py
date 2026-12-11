@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 
 REPO = os.environ.get("TITAN_REPO", "/opt/titan")
 sys.path.insert(0, os.path.join(REPO, "src"))
@@ -67,7 +68,7 @@ def export_csv(tf: str, path: str) -> None:
         raise SystemExit(f"psql export failed: {err[-800:]}")
 
 
-def load_reference(path: str) -> list[tuple[int, float]]:
+def load_reference(path: str, since_ms: int = 0, until_ms: int = 0) -> list[tuple[int, float]]:
     """Pre-scan the symbol-ordered CSV for the BTC reference series."""
     out: list[tuple[int, float]] = []
     with open(path, newline="") as fh:
@@ -77,14 +78,23 @@ def load_reference(path: str) -> list[tuple[int, float]]:
                     break
                 continue
             try:
-                out.append((int(row[1]), float(row[5])))
+                ts, close = int(row[1]), float(row[5])
             except ValueError:
                 continue
+            if since_ms and ts < since_ms:
+                continue
+            if until_ms and ts >= until_ms:
+                continue
+            out.append((ts, close))
     return out
 
 
-def load_by_symbol(path: str, max_bars: int):
-    """Stream the symbol-ordered CSV; yield (symbol, candles)."""
+def load_by_symbol(path: str, max_bars: int, since_ms: int = 0, until_ms: int = 0):
+    """Stream the symbol-ordered CSV; yield (symbol, candles).
+
+    ``since_ms``/``until_ms`` (UTC, half-open) restrict the analysis window —
+    e.g. one market regime — while the CSV itself stays the full export.
+    """
     symbol = None
     rows: list[Candle] = []
     with open(path, newline="") as fh:
@@ -93,7 +103,15 @@ def load_by_symbol(path: str, max_bars: int):
                 continue
             sym, open_ms, o, h, lo, c, v = row
             try:
-                candle = Candle(int(open_ms), float(o), float(h), float(lo), float(c), float(v))
+                ts = int(open_ms)
+            except ValueError:
+                continue  # header or junk line
+            if since_ms and ts < since_ms:
+                continue
+            if until_ms and ts >= until_ms:
+                continue
+            try:
+                candle = Candle(ts, float(o), float(h), float(lo), float(c), float(v))
             except ValueError:
                 continue  # header or junk line
             if sym != symbol:
@@ -111,7 +129,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         allow_momentum: bool = False, btc_filter: bool = False,
         time_expiry: bool = True, dump_signals: bool = False,
         min_net_rr: float = 0.0, skip_hours: str = "",
-        skip_weekdays: str = "") -> None:
+        skip_weekdays: str = "", since_ms: int = 0,
+        until_ms: int = 0) -> None:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
     if not skip_export or not os.path.exists(csv_path):
@@ -132,7 +151,7 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
                          skip_hours_utc=skip_h, skip_weekdays_utc=skip_d)
         for vr in vol_ratios
     }
-    ref_series = load_reference(csv_path) if btc_filter else None
+    ref_series = load_reference(csv_path, since_ms, until_ms) if btc_filter else None
     if btc_filter:
         print(f"[ref] BTC series: {len(ref_series or [])} bars", flush=True)
     sigs: dict[float, list[TimedSignal]] = {vr: [] for vr in vol_ratios}
@@ -142,7 +161,7 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
     n_syms = n_bars = 0
     t0 = time.time()
 
-    for symbol, candles in load_by_symbol(csv_path, max_bars):
+    for symbol, candles in load_by_symbol(csv_path, max_bars, since_ms, until_ms):
         n_syms += 1
         n_bars += len(candles)
         if symbol.upper().startswith("BTC"):
@@ -197,7 +216,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
                          "time_expiry": time_expiry,
                          "min_net_rr": min_net_rr if min_net_rr > 0 else MIN_NET_RR,
                          "skip_hours_utc": list(skip_h),
-                         "skip_weekdays_utc": list(skip_d)}
+                         "skip_weekdays_utc": list(skip_d),
+                         "since_ms": since_ms, "until_ms": until_ms}
         all_reports[str(vr)] = report
         overall = report.get("overall", {})
         print(f"[vr={vr}] signals={overall.get('signals')} "
@@ -235,12 +255,21 @@ def main() -> None:
                     help="quality gate: comma-separated UTC hours to skip (e.g. 4,23)")
     ap.add_argument("--skip-weekdays", default="",
                     help="quality gate: comma-separated UTC weekdays to skip (0=Monday)")
+    ap.add_argument("--since", default="",
+                    help="window start UTC date YYYY-MM-DD (inclusive)")
+    ap.add_argument("--until", default="",
+                    help="window end UTC date YYYY-MM-DD (exclusive)")
     args = ap.parse_args()
+
+    def _ms(iso: str) -> int:
+        return int(datetime.fromisoformat(iso).replace(tzinfo=UTC).timestamp() * 1000) if iso else 0
+
     run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
         args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag,
         args.entry_style, args.management, args.allow_momentum, args.btc_filter,
         not args.no_time_expiry, args.dump_signals,
-        args.min_net_rr, args.skip_hours, args.skip_weekdays)
+        args.min_net_rr, args.skip_hours, args.skip_weekdays,
+        _ms(args.since), _ms(args.until))
 
 
 if __name__ == "__main__":
