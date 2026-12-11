@@ -108,6 +108,19 @@ class ReplayResult:
     signals: list[SignalRecord] = field(default_factory=list)
     unfilled: int = 0
     bars: int = 0
+    # gate funnel: how far candidates got before rejection (battery diagnostics)
+    gate_moving: int = 0
+    gate_pressure: int = 0
+    gate_pa: int = 0
+    gate_evidence: int = 0
+    gate_drift: int = 0
+    gate_plan: int = 0
+    gate_consumed: int = 0
+
+    def add_funnel(self, other: ReplayResult) -> None:
+        for name in ("gate_moving", "gate_pressure", "gate_pa", "gate_evidence",
+                     "gate_drift", "gate_plan", "gate_consumed", "unfilled", "bars"):
+            setattr(self, name, getattr(self, name) + getattr(other, name))
 
 
 def _tf_minutes(tf: str) -> float:
@@ -199,9 +212,11 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
             moving = price >= edge if direction == "up" else price <= edge
             if not moving:
                 continue
+            result.gate_moving += 1
             pressure = (bar.volume / ep.base_vol) if ep.base_vol > 0 else 0.0
             if pressure < config.pressure_min:
                 continue
+            result.gate_pressure += 1
             pa_bars = [
                 (c.open, c.high, c.low, c.close)
                 for c in candles[max(0, i - PA_BAR_LOOKBACK) : i + 1]
@@ -210,18 +225,21 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
                 pa = analyze_price_action(pa_bars, direction)
             except ValueError:
                 continue
+            result.gate_pa += 1
             contradicts = (
                 (direction == "up" and pa.trend_state == "TREND_DOWN")
                 or (direction == "down" and pa.trend_state == "TREND_UP")
             )
             if contradicts:
                 continue
+            result.gate_evidence += 1
             if pa.confirmed and pa.confirmation_extreme:
                 entry_ref = pa.confirmation_extreme
             else:
                 entry_ref = edge
             if abs(price - entry_ref) / entry_ref * 100.0 > config.drift_max_pct:
                 continue
+            result.gate_drift += 1
             sl_candidate = (
                 pa.invalidation
                 if (pa.confirmed and pa.invalidation is not None)
@@ -241,10 +259,12 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
             )
             if plan is None or plan.net_rr < config.min_net_rr:
                 continue
+            result.gate_plan += 1
             total = abs(plan.tp - ep.predicted_price)
             consumed = abs(price - ep.predicted_price) / total if total > 0 else 1.0
             if consumed > MAX_MOVE_CONSUMED:
                 continue
+            result.gate_consumed += 1
             if i + 1 >= len(candles):
                 continue
             nxt = candles[i + 1]

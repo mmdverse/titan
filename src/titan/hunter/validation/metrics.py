@@ -21,6 +21,17 @@ def summarize_signals(result: ReplayResult, config: ReplayConfig) -> dict[str, o
         "unfilled": result.unfilled,
         "bars": result.bars,
         "costs_pct": round(costs_pct, 4),
+        "funnel": {
+            "episodes": len(result.episodes),
+            "passed_moving": result.gate_moving,
+            "passed_pressure": result.gate_pressure,
+            "passed_pa": result.gate_pa,
+            "passed_evidence": result.gate_evidence,
+            "passed_drift": result.gate_drift,
+            "passed_plan": result.gate_plan,
+            "passed_consumed": result.gate_consumed,
+            "filled": len(signals) + result.unfilled,
+        },
     }
     if not signals:
         return summary

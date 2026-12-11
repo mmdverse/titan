@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Hunter validation battery runner for the Production server (stdlib only).
+
+Exports closed candles for all active crypto perpetuals of one timeframe from
+the production Postgres (via ``docker exec ... psql``), replays the production
+P1+P2 decision modules over them (hunter.validation.replay), and writes full
+battery reports (time splits, walk-forward, regimes, double-cost, net-RR
+sensitivity, symbol holdouts, gate funnel) as JSON.
+
+Run on the prod host, e.g.:
+    python3 /opt/titan/scripts/hunter_validation_battery.py --tf 1h
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+import sys
+import time
+
+REPO = os.environ.get("TITAN_REPO", "/opt/titan")
+sys.path.insert(0, os.path.join(REPO, "src"))
+
+from titan.hunter.research.moves import Candle  # noqa: E402
+from titan.hunter.validation.battery import (  # noqa: E402
+    TimedEpisode,
+    TimedSignal,
+    battery_report,
+    timed_episodes,
+    timed_signals,
+)
+from titan.hunter.validation.replay import ReplayConfig, ReplayResult, replay_symbol  # noqa: E402
+
+HORIZON_HOURS = {"5m": 2.0, "15m": 2.0, "1h": 8.0}
+
+EXPORT_SQL = """SELECT c.symbol,
+       (EXTRACT(EPOCH FROM m.open_time) * 1000)::bigint AS open_ms,
+       m.open, m.high, m.low, m.close, m.volume
+FROM market_candles m
+JOIN contracts c ON c.id = m.contract_id
+WHERE m.timeframe = '{tf}' AND m.is_closed
+  AND c.is_active AND c.is_crypto AND c.contract_type = 'PERPETUAL'
+ORDER BY c.symbol, m.open_time;"""
+
+
+def export_csv(tf: str, path: str) -> None:
+    sql = EXPORT_SQL.format(tf=tf)
+    with open(path, "w", newline="") as fh:
+        proc = subprocess.Popen(
+            ["docker", "exec", "-i", "titan-postgres-1", "psql", "-U", "titan",
+             "-d", "titan", "-v", "ON_ERROR_STOP=1", "-c", sql],
+            stdout=fh, stderr=subprocess.PIPE, text=True,
+        )
+        _, err = proc.communicate()
+    if proc.returncode != 0:
+        raise SystemExit(f"psql export failed: {err[-800:]}")
+
+
+def load_by_symbol(path: str, max_bars: int):
+    """Stream the symbol-ordered CSV; yield (symbol, candles)."""
+    symbol = None
+    rows: list[Candle] = []
+    with open(path, newline="") as fh:
+        for row in csv.reader(fh):
+            if len(row) != 7:
+                continue
+            sym, open_ms, o, h, l, c, v = row
+            if sym != symbol:
+                if symbol is not None:
+                    yield symbol, rows[-max_bars:] if max_bars else rows
+                symbol, rows = sym, []
+            rows.append(Candle(int(open_ms), float(o), float(h), float(l), float(c), float(v)))
+    if symbol is not None:
+        yield symbol, rows[-max_bars:] if max_bars else rows
+
+
+def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
+        symbols_limit: int, skip_export: bool, tag: str = "") -> None:
+    os.makedirs(out_dir, exist_ok=True)
+    csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
+    if not skip_export or not os.path.exists(csv_path):
+        print(f"[export] {tf} -> {csv_path}", flush=True)
+        export_csv(tf, csv_path)
+    size = os.path.getsize(csv_path) / 1e6
+    print(f"[export] {size:.1f} MB", flush=True)
+
+    horizon = HORIZON_HOURS.get(tf, 2.0)
+    configs = {
+        vr: ReplayConfig(timeframe=tf, horizon_hours=horizon, vol_ratio_min=vr)
+        for vr in vol_ratios
+    }
+    sigs: dict[float, list[TimedSignal]] = {vr: [] for vr in vol_ratios}
+    eps: dict[float, list[TimedEpisode]] = {vr: [] for vr in vol_ratios}
+    funnel: dict[float, ReplayResult] = {vr: ReplayResult() for vr in vol_ratios}
+    ref_closes: list[tuple[int, float]] = []
+    n_syms = n_bars = 0
+    t0 = time.time()
+
+    for symbol, candles in load_by_symbol(csv_path, max_bars):
+        n_syms += 1
+        n_bars += len(candles)
+        if symbol.upper().startswith("BTC"):
+            ref_closes = [(c.open_ms, c.close) for c in candles]
+        open_ms = [c.open_ms for c in candles]
+        for vr, cfg in configs.items():
+            result = replay_symbol(candles, cfg)
+            funnel[vr].add_funnel(result)
+            sigs[vr].extend(timed_signals(symbol, result, open_ms))
+            eps[vr].extend(timed_episodes(symbol, result, open_ms))
+        if n_syms % 25 == 0:
+            dt = time.time() - t0
+            print(f"[replay] {n_syms} symbols, {n_bars} bars, "
+                  f"{sum(len(s) for s in sigs.values())} signals, {dt:.0f}s", flush=True)
+        if symbols_limit and n_syms >= symbols_limit:
+            break
+
+    if not ref_closes:
+        print("[warn] no BTC reference series found; regime section will be skipped", flush=True)
+
+    summary_path = os.path.join(out_dir, f"battery-{tf}{tag}-summary.json")
+    all_reports = {}
+    for vr, cfg in configs.items():
+        report = battery_report(sigs[vr], eps[vr], cfg, ref_closes=ref_closes or None)
+        report["funnel_totals"] = {
+            "episodes": len(eps[vr]),
+            "gate_moving": funnel[vr].gate_moving,
+            "gate_pressure": funnel[vr].gate_pressure,
+            "gate_pa": funnel[vr].gate_pa,
+            "gate_evidence": funnel[vr].gate_evidence,
+            "gate_drift": funnel[vr].gate_drift,
+            "gate_plan": funnel[vr].gate_plan,
+            "gate_consumed": funnel[vr].gate_consumed,
+            "unfilled": funnel[vr].unfilled,
+        }
+        report["run"] = {"tf": tf, "vol_ratio_min": vr, "symbols": n_syms,
+                         "bars": n_bars, "seconds": round(time.time() - t0, 1)}
+        all_reports[str(vr)] = report
+        overall = report.get("overall", {})
+        print(f"[vr={vr}] signals={overall.get('signals')} "
+              f"win_rate={overall.get('win_rate')} "
+              f"expectancy_r_net={overall.get('expectancy_r_net')} "
+              f"funnel={report['funnel_totals']}", flush=True)
+
+    with open(summary_path, "w") as fh:
+        json.dump(all_reports, fh, indent=1, default=str)
+    print(f"[done] wrote {summary_path}", flush=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--tf", required=True, choices=["5m", "15m", "1h"])
+    ap.add_argument("--vol-ratios", default="1.6")
+    ap.add_argument("--out-dir", default=os.path.join(REPO, "data/research"))
+    ap.add_argument("--max-bars", type=int, default=0, help="keep only the last N bars per symbol")
+    ap.add_argument("--symbols-limit", type=int, default=0)
+    ap.add_argument("--skip-export", action="store_true")
+    ap.add_argument("--tag", default="", help="suffix for the summary filename")
+    args = ap.parse_args()
+    run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
+        args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag)
+
+
+if __name__ == "__main__":
+    main()
