@@ -227,6 +227,18 @@ class HunterTriggerService:
                 row.close_price = Decimal(str(price))
                 row.evidence = {**(row.evidence or {}), "close_note": note}
                 await session.commit()
+                if self.settings.hunter_telegram_enabled:
+                    try:
+                        from titan.modules.notifications.telegram import notify_hunter_transition
+
+                        await notify_hunter_transition(
+                            session, self.settings, signal_id=active.signal_id, status=status
+                        )
+                        await session.commit()
+                    except Exception:  # noqa: BLE001 — notification must never break monitoring
+                        self.log.warning(
+                            "hunter_telegram_send_failed", signal_id=active.signal_id
+                        )
         self._active.pop(active.contract_id, None)
         self._cooldown_until[(active.contract_id, active.direction)] = now + timedelta(
             minutes=COOLDOWN_MINUTES
@@ -332,6 +344,15 @@ class HunterTriggerService:
                 ts, Decimal(str(price)), price_at_detection=Decimal(str(price)),
             )
         self.counters["signals_created"] += 1
+        if self.settings.hunter_telegram_enabled:
+            try:
+                from titan.modules.notifications.telegram import notify_hunter_signal
+
+                async with self._database.session() as session:
+                    await notify_hunter_signal(session, self.settings, signal_id)
+                    await session.commit()
+            except Exception:  # noqa: BLE001 — notification must never break the engine
+                self.log.warning("hunter_telegram_send_failed", signal_id=signal_id)
         self.log.info(
             "hunter_signal_created", signal_id=signal_id, symbol=ep.symbol,
             direction=ep.direction, timeframe=ep.timeframe, price=price,

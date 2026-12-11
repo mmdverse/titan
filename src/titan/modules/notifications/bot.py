@@ -415,6 +415,36 @@ class TelegramCommandBot:
             await self._handle_signal_decision(cq_id, chat_id, message_id, action, signal_id)
             return
 
+        if data.startswith("hunter-ack:") or data.startswith("hunter-status:"):
+            action, _, raw_id = data.partition(":")
+            if not raw_id.isdigit():
+                await self.answer_callback_query(cq_id, "سیگنال پیدا نشد.")
+                return
+            if action == "hunter-ack":
+                await self.answer_callback_query(
+                    cq_id, "✅ باشه، پیگیریش می‌کنم. هر اتفاقی بیفته همین‌جا خبرت می‌دم. 🎯"
+                )
+                return
+            from titan.db.models import HunterSignal
+
+            async with self.database.session() as session:
+                row = await session.get(HunterSignal, int(raw_id))
+            if row is None:
+                await self.answer_callback_query(cq_id, "سیگنال پیدا نشد.")
+                return
+            status_fa = {
+                "SIGNALLED": "در حال پیگیری 🟡",
+                "TP_HIT": "تارگت خورد ✅",
+                "SL_HIT": "حد بگایی خورد ❌",
+                "EXPIRED": "مهلت تموم شد ⌛",
+            }.get(row.status, row.status)
+            await self.answer_callback_query(
+                cq_id,
+                f"{row.symbol} ({row.timeframe}) — {status_fa}",
+                show_alert=True,
+            )
+            return
+
         if data in {
             "cb:floors",
             "cb:toggle:floor",

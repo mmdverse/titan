@@ -13,6 +13,7 @@ from titan.core.config import Settings
 from titan.db.models import (
     ATLAlert,
     Contract,
+    HunterSignal,
     MarketAnomaly,
     MarketCondition,
     NotificationSetting,
@@ -37,6 +38,8 @@ DELIVERY_CATEGORIES = {
     "SHORT_TERM_WARNING": "TRADE_SIGNALS",
     "SHORT_TERM_OUTCOME": "TRADE_SIGNALS",
     "SHORT_TERM_INTERACTIVE_OUTCOME": "TRADE_SIGNALS",
+    "HUNTER_SIGNAL": "TRADE_SIGNALS",
+    "HUNTER_OUTCOME": "TRADE_SIGNALS",
     "PAPER_TRADE": "TRADE_SIGNALS",
     "FLOOR_ALERT": "FLOOR_ALERTS",
     "ATL_ALERT": "ATL_ALERTS",
@@ -913,6 +916,151 @@ async def notify_short_term_transition(
         },
         chat_ids=targets,
         reply_to_by_chat=_origin_reply_map(origin_rows, targets),
+    )
+
+
+HUNTER_BASIS_FA = {
+    "structure_high": "سقف ساختار ۲۴ ساعته",
+    "structure_low": "کف ساختار ۲۴ ساعته",
+    "range_extension": "امتداد بازهٔ اخیر",
+}
+
+
+def _hunter_text(row: HunterSignal, contract: Contract) -> str:
+    text = signal_message(
+        direction="LONG" if row.direction == "up" else "SHORT",
+        symbol=contract.symbol,
+        timeframe=row.timeframe,
+        entry_low=row.entry_zone_low,
+        entry_high=row.entry_zone_high,
+        targets=[row.tp_price],
+        stop=row.sl_price,
+        risk_reward=row.net_rr,
+        score=None,
+        issued_at=row.detected_at,
+        expires_at=None,
+        tick_size=contract.tick_size,
+        rr_label="نسبت سود به ضرر خالص (R:R)",
+    )
+    basis = HUNTER_BASIS_FA.get(row.target_basis, row.target_basis)
+    text += (
+        f"\n\n🎯 مبنا تارگت: {basis}"
+        f"\nحد بگایی روی ساختار واقعی بازار گذاشته شده؛ اگه ساختار بشکنه دیگه سیگنال معتبر نیست."
+        f"\nفقط وقتی وارد شو که قیمت هنوز توی محدودهٔ وروده — اگه ازش رد شد، بی‌خیال شو. 🙏"
+    )
+    return text
+
+
+def _hunter_outcome_text(row: HunterSignal, contract: Contract, status: str) -> str:
+    text = signal_outcome(
+        direction="LONG" if row.direction == "up" else "SHORT",
+        symbol=contract.symbol,
+        event=status,
+        exit_price=row.close_price,
+        timeframe=row.timeframe,
+        tick_size=contract.tick_size,
+    )
+    if row.close_price is not None and row.detected_price:
+        try:
+            move = (Decimal(row.close_price) / Decimal(row.detected_price) - 1) * 100
+            if row.direction == "down":
+                move = -move
+            text += f"\nحرکت از لحظهٔ سیگنال: <b>{move:+.2f}%</b>"
+        except (InvalidOperation, ValueError, ZeroDivisionError):
+            pass
+    return text
+
+
+def _hunter_buttons(signal_id: int) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "پیگیری می‌کنم 👍", "callback_data": f"hunter-ack:{signal_id}"}],
+            [{"text": "وضعیت فعلی 📊", "callback_data": f"hunter-status:{signal_id}"}],
+        ]
+    }
+
+
+async def notify_hunter_signal(
+    session: AsyncSession, settings: Settings, signal_id: int
+) -> dict[str, Any]:
+    """Instant Telegram send of a finalized hunter signal (mission layer 2)."""
+    if not settings.hunter_telegram_enabled:
+        return {"status": "DISABLED", "reason": "hunter telegram disabled"}
+    row = await session.get(HunterSignal, signal_id)
+    if row is None:
+        return {"status": "NOT_FOUND"}
+    contract = await session.get(Contract, row.contract_id)
+    if contract is None:
+        return {"status": "NOT_FOUND"}
+    category = await session.scalar(
+        select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
+    )
+    if category is not None and not category.enabled:
+        return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
+    return await _deliver(
+        session,
+        settings,
+        dedupe_key=f"hunter:{row.id}",
+        message_type="HUNTER_SIGNAL",
+        text=_hunter_text(row, contract),
+        payload={
+            "signal_id": row.id,
+            "symbol": row.symbol,
+            "direction": row.direction,
+            "timeframe": row.timeframe,
+            "net_rr": str(row.net_rr),
+        },
+        reply_markup=_hunter_buttons(row.id),
+    )
+
+
+async def notify_hunter_transition(
+    session: AsyncSession, settings: Settings, *, signal_id: int, status: str
+) -> dict[str, Any]:
+    """TP/SL/expiry events — always a reply on the original signal message."""
+    if not settings.hunter_telegram_enabled:
+        return {"status": "DISABLED", "reason": "hunter telegram disabled"}
+    row = await session.get(HunterSignal, signal_id)
+    if row is None:
+        return {"status": "NOT_FOUND"}
+    contract = await session.get(Contract, row.contract_id)
+    if contract is None:
+        return {"status": "NOT_FOUND"}
+    category = await session.scalar(
+        select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
+    )
+    if category is not None and not category.enabled:
+        return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
+    origin_rows = (
+        await session.scalars(
+            select(TelegramDelivery).where(
+                TelegramDelivery.dedupe_key.like(f"hunter:{row.id}:%"),
+                TelegramDelivery.message_type == "HUNTER_SIGNAL",
+                TelegramDelivery.status == "SENT",
+            )
+        )
+    ).all()
+    targets = (
+        list(category.chat_ids or settings.telegram_chat_ids)
+        if category is not None
+        else list(settings.telegram_chat_ids)
+    )
+    reply_map = _origin_reply_map(origin_rows, targets)
+    if not reply_map:
+        return {"status": "ORIGINAL_MESSAGE_NOT_FOUND"}
+    return await _deliver(
+        session,
+        settings,
+        dedupe_key=f"hunter-event:{row.id}:{status}",
+        message_type="HUNTER_OUTCOME",
+        text=_hunter_outcome_text(row, contract, status),
+        payload={
+            "signal_id": row.id,
+            "symbol": row.symbol,
+            "status": status,
+        },
+        chat_ids=list(reply_map),
+        reply_to_by_chat=reply_map,
     )
 
 

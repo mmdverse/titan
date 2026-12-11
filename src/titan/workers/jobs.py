@@ -134,12 +134,16 @@ __all__ = [
 
 
 async def run_strategy_signals(database: Database, settings: Settings) -> dict[str, Any]:
+    if not settings.legacy_signals_enabled:
+        return {"status": "SKIPPED", "reason": "legacy signal engine retired"}
     from titan.modules.strategy_engine.engine import run_strategy_scan
 
     return await run_strategy_scan(database, settings)
 
 
 async def run_paper_trading(database: Database, settings: Settings) -> dict[str, Any]:
+    if not settings.legacy_signals_enabled:
+        return {"status": "SKIPPED", "reason": "legacy signal engine retired"}
     from titan.modules.notifications.telegram import notify_trade_event
     from titan.modules.paper.engine import get_or_create_account, run_paper_cycle
     from titan.modules.risk.manager import capture_risk_snapshot
@@ -617,6 +621,13 @@ async def run_short_term_signals(
 
     lifecycle_notifications = await dispatch_pending_lifecycle_events(database, settings)
 
+    if not settings.legacy_signals_enabled:
+        return {
+            "status": "SKIPPED",
+            "reason": "legacy signal engine retired (hunter engine is the signal source)",
+            "lifecycle": {key: value for key, value in lifecycle.items() if key != "transitions"},
+            "lifecycle_notifications": lifecycle_notifications,
+        }
     result = await scan_short_term_market(database, settings, timeframes=timeframes)
     sweep = await sweep_expired_short_term_decisions(database, settings)
     notifications = result.get("notifications", [])
@@ -640,6 +651,8 @@ async def run_day_hunt_signals(
     database: Database,
     settings: Settings,
 ) -> dict[str, Any]:
+    if not settings.legacy_signals_enabled:
+        return {"status": "SKIPPED", "reason": "legacy signal engine retired"}
     from titan.modules.dayhunt.service import scan_day_hunt_market
 
     result = await scan_day_hunt_market(database, settings)
