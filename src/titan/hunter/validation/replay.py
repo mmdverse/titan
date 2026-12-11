@@ -72,6 +72,8 @@ class SignalRecord:
     tp: float
     target_basis: str
     planned_net_rr: float
+    pa_setup: str = "NONE"  # H1/H2/L1/L2/FAILED_BREAKOUT/NONE
+    style: str = "momentum"  # setup | momentum
     exit_index: int = 0
     exit_price: float = 0.0
     status: str = "SIGNALLED"  # TP_HIT / SL_HIT / EXPIRED
@@ -299,6 +301,8 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
                 tp=plan.tp,
                 target_basis=plan.target_basis,
                 planned_net_rr=plan.net_rr,
+                pa_setup=pa.setup,
+                style="setup" if pa.confirmed else "momentum",
                 move_consumed_at_entry=consumed,
             )
             ep.triggered = True

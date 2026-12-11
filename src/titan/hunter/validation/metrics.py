@@ -69,6 +69,18 @@ def summarize_signals(result: ReplayResult, config: ReplayConfig) -> dict[str, o
         "win_rate": round(len(wins) / len(resolved), 4) if resolved else None,
         "expectancy_r_net": round(fmean(net_rs), 4) if net_rs else None,
         "profit_factor": round(gross_win / gross_loss, 3) if gross_loss > 0 else None,
+        "by_setup": {
+            f"{style}:{setup}": {
+                "signals": len(sub),
+                "win_rate": (
+                    round(sum(1 for s in sub if s.status == "TP_HIT") /
+                          max(1, sum(1 for s in sub if s.status in ("TP_HIT", "SL_HIT"))), 4)
+                ),
+                "expectancy_r_net": round(fmean(_net_r(s) for s in sub), 3) if sub else None,
+            }
+            for style, setup in sorted({(s.style, s.pa_setup) for s in signals})
+            for sub in [[s for s in signals if s.style == style and s.pa_setup == setup]]
+        },
         "avg_planned_net_rr": round(fmean(s.planned_net_rr for s in signals), 3),
         "avg_realized_r_gross": round(fmean(s.realized_r for s in signals), 3),
         "max_drawdown_r": round(max_dd, 3),
