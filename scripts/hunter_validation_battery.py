@@ -188,7 +188,7 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
             write_signal_dump(dump_path, sigs[vr])
             print(f"[dump] {len(sigs[vr])} signals -> {dump_path}", flush=True)
         if ref_closes:
-            ref_path = os.path.join(out_dir, f"battery-{tf}-btcref.csv")
+            ref_path = os.path.join(out_dir, f"battery-{tf}{tag}-btcref.csv")
             with open(ref_path, "w", newline="") as fh:
                 csv.writer(fh).writerows([("open_ms", "close")] + list(ref_closes))
             print(f"[dump] BTC ref -> {ref_path}", flush=True)
