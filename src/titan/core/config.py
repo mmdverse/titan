@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     # NEVER Telegram, NEVER an exchange — owner approval required before real use.
     hunter_trigger_enabled: bool = False
     hunter_trigger_momentum_enabled: bool = False
+    hunter_trigger_entry_style: str = "retest"
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;
     # this limit exists only as an operational ramp knob, default unlimited).
     hunter_data_symbol_limit: int = Field(default=0, ge=0, le=600)

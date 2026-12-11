@@ -83,7 +83,8 @@ def load_by_symbol(path: str, max_bars: int):
 
 
 def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
-        symbols_limit: int, skip_export: bool, tag: str = "") -> None:
+        symbols_limit: int, skip_export: bool, tag: str = "",
+        entry_style: str = "retest") -> None:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
     if not skip_export or not os.path.exists(csv_path):
@@ -94,7 +95,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
 
     horizon = HORIZON_HOURS.get(tf, 2.0)
     configs = {
-        vr: ReplayConfig(timeframe=tf, horizon_hours=horizon, vol_ratio_min=vr)
+        vr: ReplayConfig(timeframe=tf, horizon_hours=horizon, vol_ratio_min=vr,
+                         entry_style=entry_style)
         for vr in vol_ratios
     }
     sigs: dict[float, list[TimedSignal]] = {vr: [] for vr in vol_ratios}
@@ -141,7 +143,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
             "unfilled": funnel[vr].unfilled,
         }
         report["run"] = {"tf": tf, "vol_ratio_min": vr, "symbols": n_syms,
-                         "bars": n_bars, "seconds": round(time.time() - t0, 1)}
+                         "bars": n_bars, "seconds": round(time.time() - t0, 1),
+                         "entry_style": entry_style}
         all_reports[str(vr)] = report
         overall = report.get("overall", {})
         print(f"[vr={vr}] signals={overall.get('signals')} "
@@ -163,9 +166,11 @@ def main() -> None:
     ap.add_argument("--symbols-limit", type=int, default=0)
     ap.add_argument("--skip-export", action="store_true")
     ap.add_argument("--tag", default="", help="suffix for the summary filename")
+    ap.add_argument("--entry-style", default="retest", choices=["retest", "confirmation"])
     args = ap.parse_args()
     run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
-        args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag)
+        args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag,
+        args.entry_style)
 
 
 if __name__ == "__main__":

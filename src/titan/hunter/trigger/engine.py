@@ -40,6 +40,8 @@ class TriggerInput:
     # trade across TFs) — live signal creation requires a confirmed PA setup
     # unless this is explicitly enabled for research/shadow experiments.
     allow_momentum: bool = False
+    # v2 entry model: "retest" = limit at the signal-bar 50% level; "confirmation".
+    entry_style: str = "retest"
 
 
 @dataclass(frozen=True)
@@ -83,17 +85,27 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
     else:
         moving_ok = inp.price <= inp.start_zone_low
         edge = inp.start_zone_low
-    # 3. entry still executable — anchored to the SETUP's entry reference:
-    #    the confirmation-bar extreme for confirmed setups (H1/H2/L1/L2/failure),
-    #    the zone edge for momentum-style entries. Never chase far beyond it.
-    if inp.pa.confirmed and inp.pa.confirmation_extreme:
+    # 3. entry still executable — anchored to the entry reference for the style:
+    #    v2 "retest": a limit rests at the signal-bar 50% level (Brooks) and the
+    #    close must stay on the trade's side of it; "confirmation": the
+    #    confirmation-bar extreme within drift; momentum: the zone edge.
+    if inp.entry_style == "retest" and inp.pa.confirmed and inp.pa.retest_ref:
+        entry_ref = inp.pa.retest_ref
+        style = "setup_retest"
+        drift_pct = 0.0
+        executable_ok = (
+            inp.price > entry_ref if inp.direction == "up" else inp.price < entry_ref
+        )
+    elif inp.pa.confirmed and inp.pa.confirmation_extreme:
         entry_ref = inp.pa.confirmation_extreme
         style = "setup"
+        drift_pct = abs(inp.price - entry_ref) / entry_ref * 100.0 if entry_ref > 0 else 999.0
+        executable_ok = drift_pct <= MAX_ENTRY_DRIFT_PCT
     else:
         entry_ref = edge
         style = "momentum"
-    drift_pct = abs(inp.price - entry_ref) / entry_ref * 100.0 if entry_ref > 0 else 999.0
-    executable_ok = drift_pct <= MAX_ENTRY_DRIFT_PCT
+        drift_pct = abs(inp.price - entry_ref) / entry_ref * 100.0 if entry_ref > 0 else 999.0
+        executable_ok = drift_pct <= MAX_ENTRY_DRIFT_PCT
 
     # invalidation candidate: PA structure when confirmed, else the launch zone
     if inp.pa.invalidation is not None and inp.pa.confirmed:

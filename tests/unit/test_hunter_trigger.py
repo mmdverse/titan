@@ -160,12 +160,20 @@ def _input(**overrides) -> TriggerInput:
 
 
 def test_engine_fires_when_all_gates_pass() -> None:
-    decision = evaluate(_input(price=105.5))  # near the confirmation extreme (105.6)
+    decision = evaluate(_input(price=105.5))  # above the retest level (104.65)
     assert decision is not None
     assert all(decision.gates.values())
     assert decision.plan.net_rr >= 4.0
     assert decision.evidence["sl_basis"] == "price_action"
+    assert decision.evidence["style"] == "setup_retest"
+    assert decision.evidence["entry_ref"] == pytest.approx(104.65, abs=0.01)
+
+
+def test_engine_confirmation_style_anchors_at_extreme() -> None:
+    decision = evaluate(_input(price=105.5, entry_style="confirmation"))
+    assert decision is not None
     assert decision.evidence["style"] == "setup"
+    assert decision.evidence["entry_ref"] == pytest.approx(105.6)
 
 
 def test_engine_momentum_style_with_unconfirmed_but_aligned_chart() -> None:
@@ -198,7 +206,7 @@ def test_engine_momentum_disabled_by_default_battery_justified() -> None:
         {"pressure_ratio": None},
         {"pressure_ratio": 1.0},
         {"price": 104.5},                      # not moving as expected
-        {"price": 106.0},                      # entry no longer executable (drift)
+        {"price": 106.0, "entry_style": "confirmation"},  # entry no longer executable (drift)
         {"features": {"high_window": 106.0, "low_window": 80.0}},  # RR unattainable
         {"price": 112.0},                      # move mostly done + drift
         {"episode_age_hours": 3.0},            # stale episode

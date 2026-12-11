@@ -45,6 +45,10 @@ class ReplayConfig:
     drift_max_pct: float = MAX_ENTRY_DRIFT_PCT
     vol_ratio_min: float = 1.6
     min_readiness: float = 0.5
+    # v2 entry model: "retest" rests a limit at the signal-bar 50% level (Brooks)
+    # and fills on the retest; "confirmation" is the v1 market-at-confirmation.
+    entry_style: str = "retest"
+    fill_window_bars: int = 0  # 0 = one horizon
 
 
 @dataclass
@@ -169,11 +173,51 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
     if len(candles) < context + 10:
         return result
     horizon_bars = max(2, int(config.horizon_hours * 60 / _tf_minutes(config.timeframe)))
+    fill_window = config.fill_window_bars or horizon_bars
     active: dict[str, EpisodeRecord] = {}
     pending: list[SignalRecord] = []
+    resting: list[SignalRecord] = []
 
     for i in range(context, len(candles)):
         bar = candles[i]
+        # ---- resting limit orders (retest style): fill on touch, expire on window
+        if resting:
+            still_resting: list[SignalRecord] = []
+            for rec in resting:
+                if rec.direction == "up":
+                    if bar.open <= rec.entry:
+                        fill = bar.open  # gap through the limit -> better price
+                    elif bar.low <= rec.entry:
+                        fill = rec.entry
+                    else:
+                        fill = None
+                else:
+                    if bar.open >= rec.entry:
+                        fill = bar.open
+                    elif bar.high >= rec.entry:
+                        fill = rec.entry
+                    else:
+                        fill = None
+                if fill is None:
+                    if i - rec.decision_index > fill_window:
+                        result.unfilled += 1
+                    else:
+                        still_resting.append(rec)
+                    continue
+                dead = (
+                    (fill <= rec.sl or fill >= rec.tp)
+                    if rec.direction == "up"
+                    else (fill >= rec.sl or fill <= rec.tp)
+                )
+                if dead:
+                    result.unfilled += 1  # gap beyond invalidation/target at fill
+                    continue
+                rec.entry = fill
+                rec.entry_index = i
+                rec.status = "SIGNALLED"
+                pending.append(rec)
+                result.signals.append(rec)
+            resting = still_resting
         packed = _features_at(candles, i)
         if packed is None:
             continue
@@ -235,12 +279,22 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
             if contradicts:
                 continue
             result.gate_evidence += 1
-            if pa.confirmed and pa.confirmation_extreme:
+            retest = config.entry_style == "retest" and pa.confirmed and bool(pa.retest_ref)
+            if retest:
+                entry_ref = float(pa.retest_ref)
+                # a resting limit: the close must stay on the trade's side of the zone
+                if (direction == "up" and price <= entry_ref) or (
+                    direction == "down" and price >= entry_ref
+                ):
+                    continue
+            elif pa.confirmed and pa.confirmation_extreme:
                 entry_ref = pa.confirmation_extreme
+                if abs(price - entry_ref) / entry_ref * 100.0 > config.drift_max_pct:
+                    continue
             else:
                 entry_ref = edge
-            if abs(price - entry_ref) / entry_ref * 100.0 > config.drift_max_pct:
-                continue
+                if abs(price - entry_ref) / entry_ref * 100.0 > config.drift_max_pct:
+                    continue
             result.gate_drift += 1
             sl_candidate = (
                 pa.invalidation
@@ -267,6 +321,26 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
             if consumed > MAX_MOVE_CONSUMED:
                 continue
             result.gate_consumed += 1
+            signal = SignalRecord(
+                direction=direction,
+                decision_index=i,
+                entry_index=i + 1,
+                entry=entry_ref,
+                sl=plan.sl,
+                tp=plan.tp,
+                target_basis=plan.target_basis,
+                planned_net_rr=plan.net_rr,
+                pa_setup=pa.setup,
+                style="setup" if pa.confirmed else "momentum",
+                move_consumed_at_entry=consumed,
+            )
+            ep.triggered = True
+            if retest:
+                signal.status = "PENDING_FILL"
+                resting.append(signal)  # fills on a later bar via the resting scan
+                continue
+            # v1 market semantics: fill at the next open (within drift of the
+            # reference) or limit-touch at the reference; otherwise unfilled.
             if i + 1 >= len(candles):
                 continue
             nxt = candles[i + 1]
@@ -279,33 +353,17 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
                 entry = entry_ref  # resting sell-limit touched
             if entry is None:
                 result.unfilled += 1
-                ep.triggered = True
                 continue
             # fill-time gap guards: beyond invalidation = setup dead; beyond target = done
             if direction == "up":
                 if entry <= plan.sl or entry >= plan.tp:
                     result.unfilled += 1
-                    ep.triggered = True
                     continue
             else:
                 if entry >= plan.sl or entry <= plan.tp:
                     result.unfilled += 1
-                    ep.triggered = True
                     continue
-            signal = SignalRecord(
-                direction=direction,
-                decision_index=i,
-                entry_index=i + 1,
-                entry=entry,
-                sl=plan.sl,
-                tp=plan.tp,
-                target_basis=plan.target_basis,
-                planned_net_rr=plan.net_rr,
-                pa_setup=pa.setup,
-                style="setup" if pa.confirmed else "momentum",
-                move_consumed_at_entry=consumed,
-            )
-            ep.triggered = True
+            signal.entry = entry
             pending.append(signal)
             result.signals.append(signal)
 
@@ -328,6 +386,7 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
                 still.append(signal)
         pending = still
 
+    result.unfilled += len(resting)  # resting limits that never filled
     for signal in pending:
         signal.status = "EXPIRED"
         signal.exit_price = candles[-1].close

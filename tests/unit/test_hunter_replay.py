@@ -62,6 +62,7 @@ def _series(rows_after_flat: list[tuple], flat_count: int = 300, tail: list | No
 
 
 CFG = ReplayConfig(timeframe="5m", horizon_hours=2.0)
+CFG_V1 = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation")
 
 
 def test_h1_fixture_still_confirms_with_nudge() -> None:
@@ -72,12 +73,12 @@ def test_h1_fixture_still_confirms_with_nudge() -> None:
 
 
 def test_replay_catches_pullback_entry_near_confirmation_extreme() -> None:
-    """Regression for the gate-3 flaw: a confirmed H1 whose entry sits at the
-    confirmation extreme (NOT the launch-zone edge) must be filled and win."""
+    """Regression for the gate-3 flaw (v1 confirmation style): a confirmed H1
+    whose entry sits at the confirmation extreme must be filled and win."""
     fill = (105.8, 106.5, 105.7, 106.2, 2100.0)   # entry bar, open within drift of 105.6
     runner = (106.2, 150.5, 106.0, 150.2, 2100.0)  # reaches tp (150) and more
     candles = _series(H1_ROWS + [fill, runner], tail=[FLAT] * 3)
-    result = replay_symbol(candles, CFG)
+    result = replay_symbol(candles, CFG_V1)
 
     assert len(result.episodes) >= 1 and result.episodes[0].direction == "up"
     assert result.unfilled == 0
@@ -89,12 +90,35 @@ def test_replay_catches_pullback_entry_near_confirmation_extreme() -> None:
     assert sig.realized_r > 5.0
     assert sig.move_consumed_at_entry < 0.1  # entry at the START of the move
 
-    summary = summarize_signals(result, CFG)
+    summary = summarize_signals(result, CFG_V1)
     assert summary["win_rate"] == 1.0
     assert summary["late_signals"] == 0
     assert summary["pct_immediately_favorable"] == 1.0
     eps = summarize_episodes(result.episodes)
     assert eps["episodes"] >= 1 and eps["triggered_rate"] > 0
+
+
+def test_replay_retest_limit_fills_on_dip_and_wins() -> None:
+    """v2 retest style: a limit rests at the signal-bar 50% level (104.65) and
+    fills on the dip — better entry price than the confirmation extreme."""
+    dip = (105.0, 105.2, 104.4, 104.8, 2100.0)     # low 104.4 touches 104.65
+    runner = (104.8, 150.5, 104.6, 150.2, 2100.0)  # reaches tp (150)
+    candles = _series(H1_ROWS + [dip, runner], tail=[FLAT] * 3)
+    result = replay_symbol(candles, CFG)
+    assert len(result.signals) == 1
+    sig = result.signals[0]
+    assert sig.status == "TP_HIT"
+    assert sig.entry == pytest.approx(104.65, abs=0.01)  # limit fill at the 50% level
+    assert sig.realized_r > 10.0  # tighter risk (entry closer to the stop)
+
+
+def test_replay_retest_unfilled_when_price_runs_without_dip() -> None:
+    """Limit entries miss runaway moves — counted unfilled, never signalled."""
+    runner = (105.4, 150.5, 105.3, 150.2, 2100.0)  # never dips to 104.65
+    candles = _series(H1_ROWS + [runner], tail=[FLAT] * 3)
+    result = replay_symbol(candles, CFG)
+    assert result.signals == []
+    assert result.unfilled >= 1
 
 
 def test_replay_momentum_entry_fills_via_limit_touch() -> None:
@@ -136,7 +160,7 @@ def test_replay_expires_after_twice_horizon() -> None:
     fill = (105.8, 106.5, 105.7, 106.2, 2100.0)
     drift = [(106.0, 106.2, 105.9, 106.0, 100.0)] * 60  # never reaches sl/tp
     candles = _series(H1_ROWS + [fill] + drift, tail=[FLAT] * 3)
-    result = replay_symbol(candles, CFG)
+    result = replay_symbol(candles, CFG_V1)
     assert len(result.signals) == 1
     assert result.signals[0].status == "EXPIRED"
 
@@ -171,7 +195,7 @@ def test_battery_style_summaries_have_mission_fields() -> None:
     fill = (105.8, 106.5, 105.7, 106.2, 2100.0)
     runner = (106.2, 150.5, 106.0, 150.2, 2100.0)
     candles = _series(H1_ROWS + [fill, runner], tail=[FLAT] * 3)
-    cfg = ReplayConfig(timeframe="5m", horizon_hours=2.0, costs_scale=2.0)
+    cfg = ReplayConfig(timeframe="5m", horizon_hours=2.0, costs_scale=2.0, entry_style="confirmation")
     result = replay_symbol(candles, cfg)
     summary = summarize_signals(result, cfg)
     for key in ("win_rate", "expectancy_r_net", "profit_factor", "max_drawdown_r",

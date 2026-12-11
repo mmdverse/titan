@@ -69,6 +69,7 @@ class PriceActionRead:
     invalidation: float | None  # structural invalidation level
     aligned: bool  # trend agrees with the requested direction (or reversal setup)
     confirmation_extreme: float | None = None  # signal-bar extreme: entry reference
+    retest_ref: float | None = None  # signal-bar 50% level: limit-entry reference (Brooks)
 
 
 def _swing_points(bars: list[tuple[float, float, float, float]]) -> tuple[list[int], list[int]]:
@@ -121,7 +122,7 @@ def _analyze_up(bars: list[tuple[float, float, float, float]], trend: str) -> Pr
         swing = bars[lows[-1]][2]
         o, h, low, c = bars[-1]
         if low < swing and c > swing and c > o:
-            return PriceActionRead(trend, "FAILED_BREAKOUT", True, low, True, h)
+            return PriceActionRead(trend, "FAILED_BREAKOUT", True, low, True, h, (h + low) / 2.0)
     if trend != "TREND_UP" or not lows:
         return PriceActionRead(trend, "NONE", False, None, False)
     # Pullback after the recent high: contained above the impulse midpoint
@@ -144,7 +145,7 @@ def _analyze_up(bars: list[tuple[float, float, float, float]], trend: str) -> Pr
         if pullback[i][2] < pullback[i - 1][2]
     )
     setup = "H2" if down_ups >= 2 and pb_low > bars[leg_low_i][2] else "H1"
-    return PriceActionRead(trend, setup, True, pb_low, True, last[1])
+    return PriceActionRead(trend, setup, True, pb_low, True, last[1], (last[1] + last[2]) / 2.0)
 
 
 def _analyze_down(bars: list[tuple[float, float, float, float]], trend: str) -> PriceActionRead:
@@ -157,7 +158,7 @@ def _analyze_down(bars: list[tuple[float, float, float, float]], trend: str) -> 
         swing = bars[highs[-1]][1]
         o, h, low, c = bars[-1]
         if h > swing and c < swing and c < o:
-            return PriceActionRead(trend, "FAILED_BREAKOUT", True, h, True, low)
+            return PriceActionRead(trend, "FAILED_BREAKOUT", True, h, True, low, (h + low) / 2.0)
     if trend != "TREND_DOWN" or not highs:
         return PriceActionRead(trend, "NONE", False, None, False)
     leg_low_i = min(range(n - 6, n), key=lambda i: bars[i][2])
@@ -178,7 +179,7 @@ def _analyze_down(bars: list[tuple[float, float, float, float]], trend: str) -> 
         if pullback[i][1] > pullback[i - 1][1]
     )
     setup = "L2" if up_downs >= 2 and pb_high < bars[leg_high_i][1] else "L1"
-    return PriceActionRead(trend, setup, True, pb_high, True, last[2])
+    return PriceActionRead(trend, setup, True, pb_high, True, last[2], (last[1] + last[2]) / 2.0)
 
 
 def analyze_price_action(
