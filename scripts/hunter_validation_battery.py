@@ -101,7 +101,8 @@ def load_by_symbol(path: str, max_bars: int):
 def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         symbols_limit: int, skip_export: bool, tag: str = "",
         entry_style: str = "retest", management: str = "none",
-        allow_momentum: bool = False, btc_filter: bool = False) -> None:
+        allow_momentum: bool = False, btc_filter: bool = False,
+        time_expiry: bool = True) -> None:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
     if not skip_export or not os.path.exists(csv_path):
@@ -114,7 +115,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
     configs = {
         vr: ReplayConfig(timeframe=tf, horizon_hours=horizon, vol_ratio_min=vr,
                          entry_style=entry_style, management=management,
-                         allow_momentum=allow_momentum, btc_filter=btc_filter)
+                         allow_momentum=allow_momentum, btc_filter=btc_filter,
+                         time_expiry=time_expiry)
         for vr in vol_ratios
     }
     ref_series = load_reference(csv_path) if btc_filter else None
@@ -166,7 +168,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         report["run"] = {"tf": tf, "vol_ratio_min": vr, "symbols": n_syms,
                          "bars": n_bars, "seconds": round(time.time() - t0, 1),
                          "entry_style": entry_style, "management": management,
-                         "allow_momentum": allow_momentum, "btc_filter": btc_filter}
+                         "allow_momentum": allow_momentum, "btc_filter": btc_filter,
+                         "time_expiry": time_expiry}
         all_reports[str(vr)] = report
         overall = report.get("overall", {})
         print(f"[vr={vr}] signals={overall.get('signals')} "
@@ -193,10 +196,14 @@ def main() -> None:
     ap.add_argument("--allow-momentum", action="store_true")
     ap.add_argument("--btc-filter", action="store_true",
                     help="only trade with the BTC 24h drift (Market Intelligence gate)")
+    ap.add_argument("--no-time-expiry", action="store_true",
+                    help="live policy: track until TP or SL (fills on any later "
+                         "touch; open trades at data end are CENSORED, not EXPIRED)")
     args = ap.parse_args()
     run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
         args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag,
-        args.entry_style, args.management, args.allow_momentum, args.btc_filter)
+        args.entry_style, args.management, args.allow_momentum, args.btc_filter,
+        not args.no_time_expiry)
 
 
 if __name__ == "__main__":

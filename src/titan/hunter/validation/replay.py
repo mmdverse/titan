@@ -59,6 +59,11 @@ class ReplayConfig:
     # Market-Intelligence gate (mission module): trade only with the BTC 24h
     # drift — longs need ret24 >= 0, shorts need ret24 <= 0.
     btc_filter: bool = False
+    # live policy (owner, 2026-12-11): signals have NO time expiry — the replay
+    # tracks a filled trade until TP or SL, and a resting limit fills on any
+    # later touch. False = that policy. True (default) keeps the legacy
+    # research semantics (outcome window 2x horizon, EXPIRED at close).
+    time_expiry: bool = True
 
 
 @dataclass
@@ -92,7 +97,7 @@ class SignalRecord:
     partial_price: float = 0.0  # 50% taken at +2R (0 = none)
     exit_index: int = 0
     exit_price: float = 0.0
-    status: str = "SIGNALLED"  # TP_HIT / SL_HIT / EXPIRED
+    status: str = "SIGNALLED"  # TP_HIT / SL_HIT / EXPIRED / CENSORED (open at data end)
     mfe_pct: float = 0.0
     mae_pct: float = 0.0
     first_favorable_bar: int | None = None
@@ -202,6 +207,8 @@ def replay_symbol(
         return result
     horizon_bars = max(2, int(config.horizon_hours * 60 / _tf_minutes(config.timeframe)))
     fill_window = config.fill_window_bars or horizon_bars
+    if not config.time_expiry:
+        fill_window = len(candles)  # resting limits never expire (fill on any touch)
     ref_times: list[int] = []
     ref_closes: list[float] = []
     if config.btc_filter and ref_series:
@@ -418,7 +425,7 @@ def replay_symbol(
                 continue
             _update_path(signal, bar, i)
             status, exit_price = _monitor_bar(signal, bar, config.management)
-            if status is None and i - signal.entry_index > 2 * horizon_bars:
+            if status is None and config.time_expiry and i - signal.entry_index > 2 * horizon_bars:
                 status, exit_price = "EXPIRED", bar.close
             if status is not None:
                 signal.status = status
@@ -430,8 +437,11 @@ def replay_symbol(
         pending = still
 
     result.unfilled += len(resting)  # resting limits that never filled
+    final_status = "EXPIRED" if config.time_expiry else "CENSORED"
     for signal in pending:
-        signal.status = "EXPIRED"
+        # without time expiry an open trade at data end is UNRESOLVED (censored),
+        # not a loss/expiry: TP/SL may still resolve after the export window.
+        signal.status = final_status
         signal.exit_price = candles[-1].close
         signal.exit_index = len(candles) - 1
     for ep in result.episodes:

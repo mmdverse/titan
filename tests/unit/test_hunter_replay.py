@@ -166,6 +166,73 @@ def test_replay_expires_after_twice_horizon() -> None:
     assert result.signals[0].status == "EXPIRED"
 
 
+CFG_NOEXP = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation",
+                         time_expiry=False)
+
+
+def test_no_time_expiry_keeps_trade_open_until_tp() -> None:
+    """Live policy (2026-12-11): no EXPIRED clock — a trade resolves only at TP
+    or SL, even far beyond the old 2x-horizon window."""
+    fill = (105.8, 106.5, 105.7, 106.2, 2100.0)
+    drift = [(106.0, 106.2, 105.9, 106.0, 100.0)] * 60
+    tp_bar = (106.0, 151.0, 105.9, 150.5, 2100.0)  # reaches tp (150) after ~60 bars
+    candles = _series(H1_ROWS + [fill] + drift + [tp_bar])
+    legacy = replay_symbol(candles, CFG_V1)
+    assert legacy.signals[0].status == "EXPIRED"  # the old rule kills it first
+    result = replay_symbol(candles, CFG_NOEXP)
+    sig = result.signals[0]
+    assert sig.status == "TP_HIT"
+    assert sig.exit_price == pytest.approx(150.0)
+    assert sig.realized_r > 5.0
+
+
+def test_no_time_expiry_censors_open_trade_at_data_end() -> None:
+    fill = (105.8, 106.5, 105.7, 106.2, 2100.0)
+    drift = [(106.0, 106.2, 105.9, 106.0, 100.0)] * 80  # never reaches sl/tp
+    candles = _series(H1_ROWS + [fill] + drift)
+    result = replay_symbol(candles, CFG_NOEXP)
+    sig = result.signals[0]
+    assert sig.status == "CENSORED"  # unresolved at data end — not a loss/expiry
+    summary = summarize_signals(result, CFG_NOEXP)
+    assert summary["signals"] == 1
+    assert summary["censored"] == 1
+    assert summary["win_rate"] is None       # censored excluded from every score
+    assert summary["expectancy_r_net"] is None
+
+
+def test_no_time_expiry_resting_limit_fills_late() -> None:
+    """No expiry also lifts the fill window: the retest limit fills on a touch
+    that comes long after the old horizon-sized window."""
+    drift_up = [(105.4, 105.6, 105.2, 105.4, 100.0)] * 30  # no dip to 104.65
+    dip = (105.0, 105.2, 104.4, 104.8, 2100.0)              # touches 104.65 late
+    runner = (104.8, 150.5, 104.6, 150.2, 2100.0)           # reaches tp (150)
+    candles = _series(H1_ROWS + drift_up + [dip, runner])
+    legacy = replay_symbol(candles, CFG)                    # fill window = horizon
+    assert legacy.signals == [] and legacy.unfilled >= 1
+    result = replay_symbol(candles, ReplayConfig(
+        timeframe="5m", horizon_hours=2.0, time_expiry=False))
+    assert len(result.signals) == 1
+    sig = result.signals[0]
+    assert sig.entry == pytest.approx(104.65, abs=0.01)     # limit fill at the 50% level
+    assert sig.status == "TP_HIT"
+
+
+def test_censored_signals_are_excluded_from_scores() -> None:
+    win = SignalRecord(direction="up", decision_index=1, entry_index=2, entry=100.0,
+                       sl=98.0, tp=120.0, target_basis="structure_high",
+                       planned_net_rr=4.0, status="TP_HIT", exit_price=120.0)
+    open_trade = SignalRecord(direction="up", decision_index=3, entry_index=4, entry=100.0,
+                              sl=98.0, tp=120.0, target_basis="structure_high",
+                              planned_net_rr=4.0, status="CENSORED", exit_price=101.0)
+    summary = summarize_signals(ReplayResult(signals=[win, open_trade], episodes=[]), CFG_NOEXP)
+    only_win = summarize_signals(ReplayResult(signals=[win], episodes=[]), CFG_NOEXP)
+    assert summary["signals"] == 2
+    assert summary["wins"] == 1 and summary["censored"] == 1
+    assert summary["win_rate"] == 1.0       # the open trade is simply not scored
+    assert summary["expectancy_r_net"] == only_win["expectancy_r_net"]
+    assert summary["avg_censored_mtm_r"] == pytest.approx(0.5)  # marked +1R/2R risk
+
+
 def test_replay_management_breakeven_rescues_touched_loser() -> None:
     """Stop management: a loser that first reached +1R exits at breakeven (0R)."""
     cfg = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation",
