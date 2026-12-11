@@ -81,8 +81,8 @@ async def test_trigger_creates_monitors_and_finalizes_quality(database, settings
         await service._on_tick(_tick("104.9", "1", t0 - timedelta(seconds=50 - i), str(i)))
     assert service._pressure_ratio("AAA-SWAP-USDT", 5.0) == pytest.approx(2.0)
 
-    # trigger tick beyond the zone edge (105.0) within executable drift
-    await service._on_tick(_tick("105.1", "1", t0 - timedelta(seconds=30), "t1"))
+    # trigger tick beyond the zone edge (105.0), near the confirmation extreme (105.6)
+    await service._on_tick(_tick("105.5", "1", t0 - timedelta(seconds=30), "t1"))
     async with database.session() as session:
         rows = (await session.scalars(select(HunterSignal))).all()
         assert len(rows) == 1

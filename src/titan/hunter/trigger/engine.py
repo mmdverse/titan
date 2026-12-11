@@ -79,8 +79,16 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
     else:
         moving_ok = inp.price <= inp.start_zone_low
         edge = inp.start_zone_low
-    # 3. entry still executable (price not run away from the planned edge)
-    drift_pct = abs(inp.price - edge) / edge * 100.0 if edge > 0 else 999.0
+    # 3. entry still executable — anchored to the SETUP's entry reference:
+    #    the confirmation-bar extreme for confirmed setups (H1/H2/L1/L2/failure),
+    #    the zone edge for momentum-style entries. Never chase far beyond it.
+    if inp.pa.confirmed and inp.pa.confirmation_extreme:
+        entry_ref = inp.pa.confirmation_extreme
+        style = "setup"
+    else:
+        entry_ref = edge
+        style = "momentum"
+    drift_pct = abs(inp.price - entry_ref) / entry_ref * 100.0 if entry_ref > 0 else 999.0
     executable_ok = drift_pct <= MAX_ENTRY_DRIFT_PCT
 
     # invalidation candidate: PA structure when confirmed, else the launch zone
@@ -107,8 +115,15 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         total = abs(plan.tp - inp.predicted_price)
         consumed = abs(inp.price - inp.predicted_price) / total if total > 0 else 1.0
         not_late_ok = consumed <= MAX_MOVE_CONSUMED
-    # 5. evidence valid: fresh episode + confirmed direction-family setup
-    evidence_ok = inp.episode_age_hours <= inp.horizon_hours and inp.pa.confirmed
+    # 5. evidence valid: fresh episode + (confirmed setup OR a non-contradicting
+    #    chart for the momentum style: the trend must not point the other way)
+    contradicts = (
+        (inp.direction == "up" and inp.pa.trend_state == "TREND_DOWN")
+        or (inp.direction == "down" and inp.pa.trend_state == "TREND_UP")
+    )
+    evidence_ok = inp.episode_age_hours <= inp.horizon_hours and (
+        inp.pa.confirmed or not contradicts
+    )
     # 6. invalidation defined (always true when a plan exists; recorded for audit)
     invalidation_ok = plan is not None and plan.sl != plan.entry
 
@@ -132,6 +147,8 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
             "pa_setup": inp.pa.setup,
             "pa_trend": inp.pa.trend_state,
             "sl_basis": sl_basis,
+            "style": style,
+            "entry_ref": round(entry_ref, 8),
             "pressure_ratio": round(inp.pressure_ratio or 0.0, 3),
             "entry_drift_pct": round(drift_pct, 4),
             "high_window": round(high_w, 8),

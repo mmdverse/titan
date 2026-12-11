@@ -238,16 +238,14 @@ class HunterTriggerService:
         )
 
     async def _maybe_trigger(self, ep: _Episode, price: float, ts: datetime) -> None:
-        # cheap pre-gates before any DB round trip
+        # cheap pre-gate before any DB round trip: direction must have started.
+        # The drift/executability gate is the engine's job (its reference is the
+        # setup's confirmation extreme, not the zone edge).
         if ep.direction == "up":
-            edge = ep.start_zone_high
-            moving = price >= edge
+            moving = price >= ep.start_zone_high
         else:
-            edge = ep.start_zone_low
-            moving = price <= edge
-        if not moving or edge <= 0:
-            return
-        if abs(price - edge) / edge * 100.0 > MAX_ENTRY_DRIFT_PCT:
+            moving = price <= ep.start_zone_low
+        if not moving:
             return
 
         # price-action confirmation (cached briefly — the same setup is re-checked

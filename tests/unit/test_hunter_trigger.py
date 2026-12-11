@@ -152,7 +152,7 @@ def _input(**overrides) -> TriggerInput:
         predicted_price=104.0, episode_age_hours=1.0, horizon_hours=2.0,
         start_zone_low=103.9, start_zone_high=105.0,
         features=features,
-        price=105.1, pressure_ratio=2.0,
+        price=105.5, pressure_ratio=2.0,
         pa=analyze_price_action(H1_BARS, "up"),
     )
     base.update(overrides)
@@ -160,11 +160,25 @@ def _input(**overrides) -> TriggerInput:
 
 
 def test_engine_fires_when_all_gates_pass() -> None:
-    decision = evaluate(_input())
+    decision = evaluate(_input(price=105.5))  # near the confirmation extreme (105.6)
     assert decision is not None
     assert all(decision.gates.values())
     assert decision.plan.net_rr >= 4.0
     assert decision.evidence["sl_basis"] == "price_action"
+    assert decision.evidence["style"] == "setup"
+
+
+def test_engine_momentum_style_with_unconfirmed_but_aligned_chart() -> None:
+    from titan.hunter.trigger.price_action import PriceActionRead
+
+    inp = _input(
+        price=105.1,
+        pa=PriceActionRead("TREND_UP", "NONE", False, None, True),
+    )
+    decision = evaluate(inp)
+    assert decision is not None
+    assert decision.evidence["style"] == "momentum"
+    assert decision.evidence["sl_basis"] == "launch_zone"
 
 
 @pytest.mark.parametrize(
@@ -183,10 +197,10 @@ def test_engine_silence_on_each_failed_gate(overrides) -> None:
     assert evaluate(_input(**overrides)) is None
 
 
-def test_engine_rejects_unconfirmed_price_action() -> None:
+def test_engine_rejects_contradicting_price_action() -> None:
     from titan.hunter.trigger.price_action import PriceActionRead
 
-    inp = _input(pa=PriceActionRead("TREND_UP", "NONE", False, None, True))
+    inp = _input(pa=PriceActionRead("TREND_DOWN", "NONE", False, None, False))
     assert evaluate(inp) is None
 
 

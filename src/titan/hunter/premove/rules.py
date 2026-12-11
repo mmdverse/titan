@@ -38,6 +38,7 @@ def evaluate_direction(
     features: dict[str, float],
     *,
     oi_delta_1h_pct: float | None = None,
+    vol_ratio_min: float = VOL_RATIO_THRESHOLD,
 ) -> DirectionAssessment:
     """Score one direction from live features; never raises on missing extras."""
     if direction not in ("up", "down"):
@@ -50,7 +51,7 @@ def evaluate_direction(
     t48 = features.get("trend_48bar_pct", 0.0)
     dist_low = features.get("dist_low_24h_pct", 0.0)
 
-    r_vol = vol >= VOL_RATIO_THRESHOLD or spikes >= SPIKE_BARS_THRESHOLD or live >= LIVE_VOL_RATIO_THRESHOLD
+    r_vol = vol >= vol_ratio_min or spikes >= SPIKE_BARS_THRESHOLD or live >= LIVE_VOL_RATIO_THRESHOLD
     if direction == "up":
         r_trend = t48 >= TREND_48_UP_PCT
     else:
