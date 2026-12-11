@@ -395,7 +395,89 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("retention", help="Apply configured market-data retention")
     sub.add_parser("worker", help="Run the scheduled worker")
     sub.add_parser("bot", help="Run only the Telegram control plane (long polling)")
+    hunter = sub.add_parser("hunter", help="Hunter engine operations")
+    hsub = hunter.add_subparsers(dest="hunter_cmd", required=True)
+    hsub.add_parser("validate", help="Validate hunter live settings")
+    hsub.add_parser("premove-scan", help="Run one pre-move scan across the universe")
+    hsub.add_parser("data-flush", help="Flush live hunter data to storage")
+    hsub.add_parser("trigger-status", help="Report trigger counters and active signals")
+    hsub.add_parser("trigger-validate", help="Structural validation of the trigger engine")
+    hrisk = hsub.add_parser("risk-list", help="List recent hunter signals")
+    hrisk.add_argument("--limit", type=int, default=20)
     return parser
+
+
+async def _hunter_command(settings: Settings, args: argparse.Namespace) -> dict[str, Any]:
+    if args.hunter_cmd == "validate":
+        return {
+            "trading_enabled": settings.trading_enabled,
+            "legacy_signals_enabled": settings.legacy_signals_enabled,
+            "data": settings.hunter_data_enabled,
+            "premove": settings.hunter_premove_enabled,
+            "trigger": settings.hunter_trigger_enabled,
+            "trigger_tf_allowlist": settings.hunter_trigger_timeframes,
+            "entry_style": settings.hunter_trigger_entry_style,
+            "management": settings.hunter_trigger_management,
+            "momentum_allowed": settings.hunter_trigger_momentum_enabled,
+            "telegram": settings.hunter_telegram_enabled,
+            "ok": settings.trading_enabled is False,
+        }
+    if args.hunter_cmd == "trigger-validate":
+        from titan.hunter.trigger.engine import TriggerInput, evaluate
+        from titan.hunter.trigger.price_action import analyze_price_action
+
+        bars = [
+            (100, 102, 99.5, 101.5), (101.5, 102.2, 99, 100.5),
+            (100.5, 103, 100.2, 102.5), (102.5, 102.8, 100.8, 101.2),
+            (101.2, 103.2, 100.7, 102.7), (102.7, 103.4, 100.2, 101.7),
+            (101.7, 104.2, 101.4, 103.7), (103.7, 104, 102, 102.4),
+            (102.4, 106, 102.2, 105.5), (105.5, 105.8, 103.5, 104),
+            (104, 104.5, 103.6, 103.9), (103.9, 105.6, 103.7, 105.3),
+        ]
+        inp = TriggerInput(
+            episode_id=1, direction="up", timeframe="5m", predicted_price=104.0,
+            episode_age_hours=1.0, horizon_hours=2.0,
+            start_zone_low=103.9, start_zone_high=105.0,
+            features={"high_window": 120.0, "low_window": 80.0, "base_vol_per_min": 5.0},
+            price=105.5, pressure_ratio=2.0,
+            pa=analyze_price_action(bars, "up"), entry_style="confirmation",
+        )
+        decision = evaluate(inp)
+        return {
+            "structural_ok": decision is not None,
+            "gates": decision.gates if decision else {},
+        }
+    database = Database(settings)
+    try:
+        if args.hunter_cmd == "premove-scan":
+            from titan.workers.jobs import run_hunter_premove_scan
+
+            return await run_hunter_premove_scan(database, settings)
+        if args.hunter_cmd == "data-flush":
+            from titan.workers.jobs import run_hunter_data_flush
+
+            return await run_hunter_data_flush(database, settings)
+        if args.hunter_cmd == "trigger-status":
+            from titan.workers.jobs import run_hunter_trigger_status
+
+            return await run_hunter_trigger_status(database, settings)
+        if args.hunter_cmd == "risk-list":
+            from sqlalchemy import text
+
+            async with database.session() as session:
+                rows = (
+                    await session.execute(
+                        text(
+                            "SELECT id, symbol, direction, timeframe, status, net_rr, "
+                            "detected_at FROM hunter_signals ORDER BY id DESC LIMIT :lim"
+                        ),
+                        {"lim": args.limit},
+                    )
+                ).all()
+            return {"signals": [dict(r._mapping) for r in rows]}
+        raise ValueError(f"unsupported hunter command: {args.hunter_cmd}")
+    finally:
+        await database.dispose()
 
 
 def main() -> None:
@@ -510,6 +592,8 @@ def main() -> None:
 
         asyncio.run(run_bot())
         return
+    elif args.command == "hunter":
+        result = asyncio.run(_hunter_command(settings, args))
     else:
         raise ValueError(f"unsupported command: {args.command}")
     _print(result)
