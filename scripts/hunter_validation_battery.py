@@ -60,6 +60,22 @@ def export_csv(tf: str, path: str) -> None:
         raise SystemExit(f"psql export failed: {err[-800:]}")
 
 
+def load_reference(path: str) -> list[tuple[int, float]]:
+    """Pre-scan the symbol-ordered CSV for the BTC reference series."""
+    out: list[tuple[int, float]] = []
+    with open(path, newline="") as fh:
+        for row in csv.reader(fh):
+            if len(row) != 7 or not row[0].upper().startswith("BTC"):
+                if out:
+                    break
+                continue
+            try:
+                out.append((int(row[1]), float(row[5])))
+            except ValueError:
+                continue
+    return out
+
+
 def load_by_symbol(path: str, max_bars: int):
     """Stream the symbol-ordered CSV; yield (symbol, candles)."""
     symbol = None
@@ -85,7 +101,7 @@ def load_by_symbol(path: str, max_bars: int):
 def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         symbols_limit: int, skip_export: bool, tag: str = "",
         entry_style: str = "retest", management: str = "none",
-        allow_momentum: bool = False) -> None:
+        allow_momentum: bool = False, btc_filter: bool = False) -> None:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
     if not skip_export or not os.path.exists(csv_path):
@@ -98,9 +114,12 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
     configs = {
         vr: ReplayConfig(timeframe=tf, horizon_hours=horizon, vol_ratio_min=vr,
                          entry_style=entry_style, management=management,
-                         allow_momentum=allow_momentum)
+                         allow_momentum=allow_momentum, btc_filter=btc_filter)
         for vr in vol_ratios
     }
+    ref_series = load_reference(csv_path) if btc_filter else None
+    if btc_filter:
+        print(f"[ref] BTC series: {len(ref_series or [])} bars", flush=True)
     sigs: dict[float, list[TimedSignal]] = {vr: [] for vr in vol_ratios}
     eps: dict[float, list[TimedEpisode]] = {vr: [] for vr in vol_ratios}
     funnel: dict[float, ReplayResult] = {vr: ReplayResult() for vr in vol_ratios}
@@ -115,7 +134,7 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
             ref_closes = [(c.open_ms, c.close) for c in candles]
         open_ms = [c.open_ms for c in candles]
         for vr, cfg in configs.items():
-            result = replay_symbol(candles, cfg)
+            result = replay_symbol(candles, cfg, ref_series=ref_series)
             funnel[vr].add_funnel(result)
             sigs[vr].extend(timed_signals(symbol, result, open_ms))
             eps[vr].extend(timed_episodes(symbol, result, open_ms))
@@ -147,7 +166,7 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         report["run"] = {"tf": tf, "vol_ratio_min": vr, "symbols": n_syms,
                          "bars": n_bars, "seconds": round(time.time() - t0, 1),
                          "entry_style": entry_style, "management": management,
-                         "allow_momentum": allow_momentum}
+                         "allow_momentum": allow_momentum, "btc_filter": btc_filter}
         all_reports[str(vr)] = report
         overall = report.get("overall", {})
         print(f"[vr={vr}] signals={overall.get('signals')} "
@@ -172,10 +191,12 @@ def main() -> None:
     ap.add_argument("--entry-style", default="retest", choices=["retest", "confirmation"])
     ap.add_argument("--management", default="none", choices=["none", "breakeven", "be_partial"])
     ap.add_argument("--allow-momentum", action="store_true")
+    ap.add_argument("--btc-filter", action="store_true",
+                    help="only trade with the BTC 24h drift (Market Intelligence gate)")
     args = ap.parse_args()
     run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
         args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag,
-        args.entry_style, args.management, args.allow_momentum)
+        args.entry_style, args.management, args.allow_momentum, args.btc_filter)
 
 
 if __name__ == "__main__":

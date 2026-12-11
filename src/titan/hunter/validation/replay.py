@@ -14,6 +14,7 @@ decisions, not a re-implementation.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 
 from titan.hunter.premove.features import ContextStats, compute_context_features
@@ -55,6 +56,9 @@ class ReplayConfig:
     #   "none" = fixed SL/TP; "breakeven" = SL->entry after +1R;
     #   "be_partial" = breakeven + take 50% at +2R.
     management: str = "none"
+    # Market-Intelligence gate (mission module): trade only with the BTC 24h
+    # drift — longs need ret24 >= 0, shorts need ret24 <= 0.
+    btc_filter: bool = False
 
 
 @dataclass
@@ -186,7 +190,11 @@ def _features_at(candles: list[Candle], i: int) -> tuple[dict[str, float], float
     return feats, base_vol
 
 
-def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
+def replay_symbol(
+    candles: list[Candle],
+    config: ReplayConfig,
+    ref_series: list[tuple[int, float]] | None = None,
+) -> ReplayResult:
     """Replay one (symbol, timeframe) closed-candle series, ascending."""
     result = ReplayResult(bars=len(candles))
     context = PRE_BARS + BASE_BARS
@@ -194,6 +202,11 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
         return result
     horizon_bars = max(2, int(config.horizon_hours * 60 / _tf_minutes(config.timeframe)))
     fill_window = config.fill_window_bars or horizon_bars
+    ref_times: list[int] = []
+    ref_closes: list[float] = []
+    if config.btc_filter and ref_series:
+        ref_times = [t for t, _ in ref_series]
+        ref_closes = [c for _, c in ref_series]
     active: dict[str, EpisodeRecord] = {}
     pending: list[SignalRecord] = []
     resting: list[SignalRecord] = []
@@ -298,6 +311,16 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
             )
             if contradicts or (not pa.confirmed and not config.allow_momentum):
                 continue
+            if ref_times:
+                # Market-Intelligence gate: trade with the BTC 24h drift only
+                k = bisect_right(ref_times, bar.open_ms) - 1
+                k2 = bisect_right(ref_times, bar.open_ms - 24 * 3600 * 1000) - 1
+                if k >= 0 and k2 >= 0 and ref_closes[k2] > 0:
+                    ret24 = (ref_closes[k] / ref_closes[k2] - 1.0) * 100.0
+                    if (direction == "up" and ret24 < 0.0) or (
+                        direction == "down" and ret24 > 0.0
+                    ):
+                        continue
             result.gate_evidence += 1
             retest = config.entry_style == "retest" and pa.confirmed and bool(pa.retest_ref)
             if retest:

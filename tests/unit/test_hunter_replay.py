@@ -199,6 +199,23 @@ def test_replay_management_partial_locks_gain() -> None:
     assert sig.realized_r == pytest.approx(10.6, abs=0.1)
 
 
+def test_replay_btc_filter_gate() -> None:
+    """Market-Intelligence gate: no longs against the BTC 24h drift."""
+    fill = (105.8, 106.5, 105.7, 106.2, 2100.0)
+    runner = (106.2, 150.5, 106.0, 150.2, 2100.0)
+    candles = _series(H1_ROWS + [fill, runner], tail=[FLAT] * 3)
+    t0 = candles[0].open_ms
+    hour_ms = 3600 * 1000
+    down_ref = [(c.open_ms, 200.0 - (c.open_ms - t0) / hour_ms * 0.5) for c in candles]
+    up_ref = [(c.open_ms, 100.0 + (c.open_ms - t0) / hour_ms * 0.5) for c in candles]
+    cfg = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation",
+                       btc_filter=True)
+    blocked = replay_symbol(candles, cfg, ref_series=down_ref)
+    assert blocked.signals == []
+    allowed = replay_symbol(candles, cfg, ref_series=up_ref)
+    assert len(allowed.signals) == 1
+
+
 def test_metrics_math_with_costs() -> None:
     cfg = ReplayConfig(timeframe="5m", horizon_hours=2.0)
     win = SignalRecord(
