@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     # Pre-move prediction layer (docs/rebuild/04): shadow/DB watchlist episodes only —
     # never a trade signal, never Telegram. Requires hunter data for fresh features.
     hunter_premove_enabled: bool = False
+    # Immediate entry trigger (docs/rebuild/05): shadow/DB signals + live monitoring.
+    # NEVER Telegram, NEVER an exchange — owner approval required before real use.
+    hunter_trigger_enabled: bool = False
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;
     # this limit exists only as an operational ramp knob, default unlimited).
     hunter_data_symbol_limit: int = Field(default=0, ge=0, le=600)

@@ -125,6 +125,7 @@ class HunterDataService:
                 return
             self._last_trade_ids[tick.symbol] = trade_id
         self.quality.on_price(tick.symbol, tick.ts, tick.price)
+        self.bus.publish("trade", tick)
         for candle in self.book.on_trade(tick):
             self.bus.publish(f"candle.final.{candle.timeframe}", candle)
         self._queue_rows(self.flow.on_trade(tick))

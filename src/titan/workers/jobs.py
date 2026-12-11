@@ -503,6 +503,29 @@ async def run_hunter_premove_scan(database: Database, settings: Settings) -> dic
     return await run_premove_scan(database, settings)
 
 
+async def run_hunter_trigger_status(database: Database, settings: Settings) -> dict[str, Any]:
+    """Observability snapshot for the shadow trigger (no side effects)."""
+    if not settings.hunter_trigger_enabled:
+        return {"status": "SKIPPED", "reason": "hunter trigger disabled"}
+    from sqlalchemy import func, select
+
+    from titan.db.models import HunterSignal
+    from titan.hunter.trigger.service import get_trigger_service
+
+    async with database.session() as session:
+        rows = (
+            await session.execute(
+                select(HunterSignal.status, func.count()).group_by(HunterSignal.status)
+            )
+        ).all()
+    service = get_trigger_service()
+    return {
+        "status": "OK",
+        "signals_by_status": {str(s): int(c) for s, c in rows},
+        "counters": dict(service.counters) if service else None,
+    }
+
+
 async def run_fast_short_term_lifecycle(
     database: Database, settings: Settings, client: ToobitPublicClient
 ) -> dict[str, Any]:

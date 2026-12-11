@@ -283,6 +283,9 @@ async def run_premove_scan(database: Database, settings: Settings, now: datetime
                     )
                 except ValueError:
                     continue
+                feats["high_window"] = st["hi"]
+                feats["low_window"] = st["lo"]
+                feats["base_vol_per_min"] = st["base_vol_mean"] / (tf_ms / 60_000.0)
                 oi_delta = oi.get(cid)
                 for direction in ("up", "down"):
                     assess = evaluate_direction(direction, feats, oi_delta_1h_pct=oi_delta)

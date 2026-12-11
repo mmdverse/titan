@@ -1078,3 +1078,39 @@ class HunterPremoveWatch(Base):
     horizon_hours: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
     favorable_pct: Mapped[Decimal | None] = mapped_column(Numeric(10, 3))
     adverse_pct: Mapped[Decimal | None] = mapped_column(Numeric(10, 3))
+
+
+class HunterSignal(Base):
+    """Shadow trade signals from the Immediate Entry Trigger (mission layer 2).
+
+    NEVER sent to Telegram and NEVER routed to an exchange — shadow/DB only until
+    the owner explicitly approves live signalling. One row per trigger firing;
+    ``quality`` holds the finalized entry-quality record (milestones, MFE/MAE).
+    """
+
+    __tablename__ = "hunter_signals"
+    __table_args__ = (
+        Index("ix_hunter_signal_status", "status", "detected_at"),
+        Index("ix_hunter_signal_contract", "contract_id", "direction"),
+    )
+    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
+    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(80), nullable=False)
+    episode_id: Mapped[int | None] = mapped_column(ForeignKey("hunter_premove_watch.id"))
+    direction: Mapped[str] = mapped_column(String(5), nullable=False)  # up | down
+    timeframe: Mapped[str] = mapped_column(String(4), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="SIGNALLED")
+    detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    detected_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    entry_zone_low: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    entry_zone_high: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    sl_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    tp_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
+    target_basis: Mapped[str] = mapped_column(String(24), nullable=False)
+    gross_rr: Mapped[Decimal] = mapped_column(Numeric(10, 3), nullable=False)
+    net_rr: Mapped[Decimal] = mapped_column(Numeric(10, 3), nullable=False)
+    risk_pct: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, default=1)
+    evidence: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    quality: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    close_price: Mapped[Decimal | None] = mapped_column(Price)

@@ -20,6 +20,7 @@ from titan.workers.jobs import (
     run_fast_short_term_lifecycle,
     run_hunter_data_flush,
     run_hunter_premove_scan,
+    run_hunter_trigger_status,
     run_market_anomaly_digest,
     run_market_overview,
     run_paper_trading,
@@ -183,6 +184,14 @@ class TitanWorker:
             default_seconds=60,
         )
         self._add(
+            "hunter-trigger-status",
+            lambda: run_hunter_trigger_status(self.database, self.settings),
+            300,
+            60,
+            cron_second="36",
+            default_seconds=300,
+        )
+        self._add(
             "market-overview",
             lambda: run_market_overview(self.database, self.settings),
             self.settings.market_overview_interval_seconds,
@@ -321,6 +330,22 @@ class TitanWorker:
             await asyncio.sleep(5)
         set_hunter_service(None)
 
+    async def _run_hunter_trigger_service(self) -> None:
+        """Host the shadow entry-trigger service with restart-on-failure."""
+        from titan.hunter.trigger.service import HunterTriggerService
+
+        service = HunterTriggerService(self.settings)
+        while not self._stopping:
+            try:
+                await service.run(self.database)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.log.error("hunter_trigger_service_failed", error=str(exc))
+            if self._stopping:
+                break
+            await asyncio.sleep(5)
+
     async def _heartbeat_loop(self) -> None:
         """Touch an event-loop liveness file (tmpfs) so Docker detects a wedged loop."""
         import os
@@ -371,6 +396,8 @@ class TitanWorker:
         self._start_background(self._bootstrap())
         if self.settings.hunter_data_enabled:
             self._start_background(self._run_hunter_data_plane())
+        if self.settings.hunter_trigger_enabled:
+            self._start_background(self._run_hunter_trigger_service())
         self.log.info("worker_started", jobs=[job.id for job in self.scheduler.get_jobs()])
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
