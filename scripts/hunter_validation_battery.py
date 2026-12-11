@@ -31,6 +31,7 @@ from titan.hunter.validation.battery import (  # noqa: E402
     battery_report,
     timed_episodes,
     timed_signals,
+    write_signal_dump,
 )
 from titan.hunter.validation.replay import ReplayConfig, ReplayResult, replay_symbol  # noqa: E402
 
@@ -102,7 +103,7 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         symbols_limit: int, skip_export: bool, tag: str = "",
         entry_style: str = "retest", management: str = "none",
         allow_momentum: bool = False, btc_filter: bool = False,
-        time_expiry: bool = True) -> None:
+        time_expiry: bool = True, dump_signals: bool = False) -> None:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
     if not skip_export or not os.path.exists(csv_path):
@@ -149,6 +150,17 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
 
     if not ref_closes:
         print("[warn] no BTC reference series found; regime section will be skipped", flush=True)
+
+    if dump_signals:
+        for vr in vol_ratios:
+            dump_path = os.path.join(out_dir, f"battery-{tf}{tag}-signals-{vr}.csv")
+            write_signal_dump(dump_path, sigs[vr])
+            print(f"[dump] {len(sigs[vr])} signals -> {dump_path}", flush=True)
+        if ref_closes:
+            ref_path = os.path.join(out_dir, f"battery-{tf}-btcref.csv")
+            with open(ref_path, "w", newline="") as fh:
+                csv.writer(fh).writerows([("open_ms", "close")] + list(ref_closes))
+            print(f"[dump] BTC ref -> {ref_path}", flush=True)
 
     summary_path = os.path.join(out_dir, f"battery-{tf}{tag}-summary.json")
     all_reports = {}
@@ -199,11 +211,13 @@ def main() -> None:
     ap.add_argument("--no-time-expiry", action="store_true",
                     help="live policy: track until TP or SL (fills on any later "
                          "touch; open trades at data end are CENSORED, not EXPIRED)")
+    ap.add_argument("--dump-signals", action="store_true",
+                    help="write a per-signal CSV for winner/loser forensics")
     args = ap.parse_args()
     run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
         args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag,
         args.entry_style, args.management, args.allow_momentum, args.btc_filter,
-        not args.no_time_expiry)
+        not args.no_time_expiry, args.dump_signals)
 
 
 if __name__ == "__main__":

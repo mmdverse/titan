@@ -91,3 +91,27 @@ def test_filter_net_rr_min() -> None:
 
 def test_empty_report() -> None:
     assert battery_report([], [], CFG) == {"empty": True}
+
+
+def test_signal_dump_roundtrip(tmp_path) -> None:
+    import csv as _csv
+
+    from titan.hunter.validation.battery import (
+        SIGNAL_DUMP_FIELDS,
+        signal_row,
+        write_signal_dump,
+    )
+
+    sigs = [_sig("AAA", 1), _sig("BBB", 2, status="SL_HIT")]
+    path = str(tmp_path / "signals.csv")
+    write_signal_dump(path, sigs)
+    with open(path, newline="") as fh:
+        rows = list(_csv.DictReader(fh))
+    assert len(rows) == 2
+    assert tuple(rows[0].keys()) == SIGNAL_DUMP_FIELDS
+    assert rows[0]["symbol"] == "AAA"
+    r = signal_row(sigs[1])
+    assert r["status"] == "SL_HIT"
+    assert r["realized_r"] == -1.0          # (98-100)/2 risk
+    assert r["risk_pct"] == 2.0
+    assert r["hold_bars"] == 1              # exit 2 - entry 1

@@ -143,6 +143,56 @@ def filter_net_rr_min(signals: list[TimedSignal], min_net_rr: float) -> list[Tim
     return [t for t in signals if t.record.planned_net_rr >= min_net_rr]
 
 
+# ---- per-signal dump (winner/loser forensics) -----------------------------
+# Only PRE-ENTRY fields are filter candidates; outcome fields (status, realized_r,
+# mfe/mae, hold_bars) are diagnostics for the analysis, never live gates.
+
+SIGNAL_DUMP_FIELDS = (
+    "symbol", "decision_ms", "direction", "style", "pa_setup", "target_basis",
+    "planned_net_rr", "entry", "sl", "tp", "risk_pct", "move_consumed_at_entry",
+    "status", "exit_price", "entry_index", "exit_index", "hold_bars",
+    "realized_r", "mfe_pct", "mae_pct",
+)
+
+
+def signal_row(t: TimedSignal) -> dict[str, object]:
+    s = t.record
+    risk_pct = abs(s.entry - s.sl) / s.entry * 100.0 if s.entry > 0 else 0.0
+    return {
+        "symbol": t.symbol,
+        "decision_ms": t.decision_ms,
+        "direction": s.direction,
+        "style": s.style,
+        "pa_setup": s.pa_setup,
+        "target_basis": s.target_basis,
+        "planned_net_rr": round(s.planned_net_rr, 3),
+        "entry": s.entry,
+        "sl": s.sl,
+        "tp": s.tp,
+        "risk_pct": round(risk_pct, 4),
+        "move_consumed_at_entry": round(s.move_consumed_at_entry, 4),
+        "status": s.status,
+        "exit_price": s.exit_price,
+        "entry_index": s.entry_index,
+        "exit_index": s.exit_index,
+        "hold_bars": s.exit_index - s.entry_index,
+        "realized_r": round(s.realized_r, 4),
+        "mfe_pct": round(s.mfe_pct, 4),
+        "mae_pct": round(s.mae_pct, 4),
+    }
+
+
+def write_signal_dump(path: str, signals: list[TimedSignal]) -> None:
+    """CSV dump of every timed signal for offline winner/loser analysis."""
+    import csv
+
+    with open(path, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(SIGNAL_DUMP_FIELDS))
+        writer.writeheader()
+        for t in signals:
+            writer.writerow(signal_row(t))
+
+
 def battery_report(
     signals: list[TimedSignal],
     episodes: list[TimedEpisode],
