@@ -47,7 +47,8 @@ ORDER BY c.symbol, m.open_time;"""
 
 
 def export_csv(tf: str, path: str) -> None:
-    sql = EXPORT_SQL.format(tf=tf)
+    inner = EXPORT_SQL.format(tf=tf).rstrip().rstrip(";")
+    sql = f"\\copy ({inner}) TO STDOUT WITH CSV"
     with open(path, "w", newline="") as fh:
         proc = subprocess.Popen(
             ["docker", "exec", "-i", "titan-postgres-1", "psql", "-U", "titan",
@@ -68,11 +69,15 @@ def load_by_symbol(path: str, max_bars: int):
             if len(row) != 7:
                 continue
             sym, open_ms, o, h, l, c, v = row
+            try:
+                candle = Candle(int(open_ms), float(o), float(h), float(l), float(c), float(v))
+            except ValueError:
+                continue  # header or junk line
             if sym != symbol:
                 if symbol is not None:
                     yield symbol, rows[-max_bars:] if max_bars else rows
                 symbol, rows = sym, []
-            rows.append(Candle(int(open_ms), float(o), float(h), float(l), float(c), float(v)))
+            rows.append(candle)
     if symbol is not None:
         yield symbol, rows[-max_bars:] if max_bars else rows
 
