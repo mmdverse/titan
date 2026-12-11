@@ -49,6 +49,12 @@ class ReplayConfig:
     # and fills on the retest; "confirmation" is the v1 market-at-confirmation.
     entry_style: str = "retest"
     fill_window_bars: int = 0  # 0 = one horizon
+    # live parity: momentum entries are off in production (battery-measured).
+    allow_momentum: bool = False
+    # trade management (mission: partial TP + stop management):
+    #   "none" = fixed SL/TP; "breakeven" = SL->entry after +1R;
+    #   "be_partial" = breakeven + take 50% at +2R.
+    management: str = "none"
 
 
 @dataclass
@@ -78,6 +84,8 @@ class SignalRecord:
     planned_net_rr: float
     pa_setup: str = "NONE"  # H1/H2/L1/L2/FAILED_BREAKOUT/NONE
     style: str = "momentum"  # setup | momentum
+    be_armed: bool = False  # stop moved to breakeven
+    partial_price: float = 0.0  # 50% taken at +2R (0 = none)
     exit_index: int = 0
     exit_price: float = 0.0
     status: str = "SIGNALLED"  # TP_HIT / SL_HIT / EXPIRED
@@ -92,6 +100,18 @@ class SignalRecord:
         risk = abs(self.entry - self.sl)
         if risk <= 0:
             return 0.0
+        if self.partial_price:
+            leg1 = (
+                (self.partial_price - self.entry)
+                if self.direction == "up"
+                else (self.entry - self.partial_price)
+            )
+            leg2 = (
+                (self.exit_price - self.entry)
+                if self.direction == "up"
+                else (self.entry - self.exit_price)
+            )
+            return (0.5 * leg1 + 0.5 * leg2) / risk
         gross = (
             (self.exit_price - self.entry)
             if self.direction == "up"
@@ -276,7 +296,7 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
                 (direction == "up" and pa.trend_state == "TREND_DOWN")
                 or (direction == "down" and pa.trend_state == "TREND_UP")
             )
-            if contradicts:
+            if contradicts or (not pa.confirmed and not config.allow_momentum):
                 continue
             result.gate_evidence += 1
             retest = config.entry_style == "retest" and pa.confirmed and bool(pa.retest_ref)
@@ -374,7 +394,7 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
                 still.append(signal)
                 continue
             _update_path(signal, bar, i)
-            status, exit_price = _monitor_bar(signal, bar)
+            status, exit_price = _monitor_bar(signal, bar, config.management)
             if status is None and i - signal.entry_index > 2 * horizon_bars:
                 status, exit_price = "EXPIRED", bar.close
             if status is not None:
@@ -397,18 +417,31 @@ def replay_symbol(candles: list[Candle], config: ReplayConfig) -> ReplayResult:
     return result
 
 
-def _monitor_bar(signal: SignalRecord, bar: Candle) -> tuple[str | None, float]:
-    """Stop-first within the bar; gaps fill at the open."""
-    if signal.direction == "up":
-        if bar.low <= signal.sl:
-            return "SL_HIT", (bar.open if bar.open < signal.sl else signal.sl)
-        if bar.high >= signal.tp:
-            return "TP_HIT", (bar.open if bar.open > signal.tp else signal.tp)
-    else:
-        if bar.high >= signal.sl:
-            return "SL_HIT", (bar.open if bar.open > signal.sl else signal.sl)
-        if bar.low <= signal.tp:
-            return "TP_HIT", (bar.open if bar.open < signal.tp else signal.tp)
+def _monitor_bar(signal: SignalRecord, bar: Candle, mode: str = "none") -> tuple[str | None, float]:
+    """Stop-first within the bar; gaps fill at the open. Management arms at the
+    END of a bar (no intra-bar path assumptions): stop -> breakeven after +1R
+    and, in ``be_partial`` mode, 50% of the position exits at +2R."""
+    up = signal.direction == "up"
+    risk = abs(signal.entry - signal.sl)
+    stop = signal.entry if signal.be_armed else signal.sl
+    # 1. stop first (conservative)
+    if (up and bar.low <= stop) or (not up and bar.high >= stop):
+        gapped = (up and bar.open < stop) or (not up and bar.open > stop)
+        return "SL_HIT", (bar.open if gapped else stop)
+    # 2. management updates (end-of-bar state change)
+    if mode != "none" and risk > 0:
+        arm = signal.entry + risk if up else signal.entry - risk
+        part = signal.entry + 2.0 * risk if up else signal.entry - 2.0 * risk
+        if mode == "be_partial" and not signal.partial_price:
+            if (up and bar.high >= part) or (not up and bar.low <= part):
+                signal.partial_price = part
+                signal.be_armed = True
+        if (up and bar.high >= arm) or (not up and bar.low <= arm):
+            signal.be_armed = True
+    # 3. target
+    if (up and bar.high >= signal.tp) or (not up and bar.low <= signal.tp):
+        gapped = (up and bar.open > signal.tp) or (not up and bar.open < signal.tp)
+        return "TP_HIT", (bar.open if gapped else signal.tp)
     return None, 0.0
 
 

@@ -36,10 +36,12 @@ def summarize_signals(result: ReplayResult, config: ReplayConfig) -> dict[str, o
     if not signals:
         return summary
 
-    wins = [s for s in signals if s.status == "TP_HIT"]
-    losses = [s for s in signals if s.status == "SL_HIT"]
+    # win/loss by REALIZED R (management can stop at breakeven -> scratch)
+    wins = [s for s in signals if s.realized_r > 0.1]
+    losses = [s for s in signals if s.realized_r < -0.1]
+    scratches = [s for s in signals if -0.1 <= s.realized_r <= 0.1]
     expired = [s for s in signals if s.status == "EXPIRED"]
-    resolved = wins + losses
+    resolved = wins + losses + scratches
 
     def _net_r(s) -> float:
         risk_pct = abs(s.entry - s.sl) / s.entry * 100.0 if s.entry > 0 else 1.0
@@ -65,6 +67,7 @@ def summarize_signals(result: ReplayResult, config: ReplayConfig) -> dict[str, o
     summary.update({
         "wins": len(wins),
         "losses": len(losses),
+        "scratches": len(scratches),
         "expired": len(expired),
         "win_rate": round(len(wins) / len(resolved), 4) if resolved else None,
         "expectancy_r_net": round(fmean(net_rs), 4) if net_rs else None,
@@ -73,8 +76,7 @@ def summarize_signals(result: ReplayResult, config: ReplayConfig) -> dict[str, o
             f"{style}:{setup}": {
                 "signals": len(sub),
                 "win_rate": (
-                    round(sum(1 for s in sub if s.status == "TP_HIT") /
-                          max(1, sum(1 for s in sub if s.status in ("TP_HIT", "SL_HIT"))), 4)
+                    round(sum(1 for s in sub if s.realized_r > 0.1) / max(1, len(sub)), 4)
                 ),
                 "expectancy_r_net": round(fmean(_net_r(s) for s in sub), 3) if sub else None,
             }
@@ -95,8 +97,7 @@ def summarize_signals(result: ReplayResult, config: ReplayConfig) -> dict[str, o
             d: {
                 "signals": len(sub),
                 "win_rate": (
-                    round(sum(1 for s in sub if s.status == "TP_HIT") /
-                          max(1, sum(1 for s in sub if s.status in ("TP_HIT", "SL_HIT"))), 4)
+                    round(sum(1 for s in sub if s.realized_r > 0.1) / max(1, len(sub)), 4)
                 ),
             }
             for d in ("up", "down")

@@ -84,7 +84,8 @@ def load_by_symbol(path: str, max_bars: int):
 
 def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         symbols_limit: int, skip_export: bool, tag: str = "",
-        entry_style: str = "retest") -> None:
+        entry_style: str = "retest", management: str = "none",
+        allow_momentum: bool = False) -> None:
     os.makedirs(out_dir, exist_ok=True)
     csv_path = os.path.join(out_dir, f"battery-{tf}.csv")
     if not skip_export or not os.path.exists(csv_path):
@@ -96,7 +97,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
     horizon = HORIZON_HOURS.get(tf, 2.0)
     configs = {
         vr: ReplayConfig(timeframe=tf, horizon_hours=horizon, vol_ratio_min=vr,
-                         entry_style=entry_style)
+                         entry_style=entry_style, management=management,
+                         allow_momentum=allow_momentum)
         for vr in vol_ratios
     }
     sigs: dict[float, list[TimedSignal]] = {vr: [] for vr in vol_ratios}
@@ -144,7 +146,8 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
         }
         report["run"] = {"tf": tf, "vol_ratio_min": vr, "symbols": n_syms,
                          "bars": n_bars, "seconds": round(time.time() - t0, 1),
-                         "entry_style": entry_style}
+                         "entry_style": entry_style, "management": management,
+                         "allow_momentum": allow_momentum}
         all_reports[str(vr)] = report
         overall = report.get("overall", {})
         print(f"[vr={vr}] signals={overall.get('signals')} "
@@ -167,10 +170,12 @@ def main() -> None:
     ap.add_argument("--skip-export", action="store_true")
     ap.add_argument("--tag", default="", help="suffix for the summary filename")
     ap.add_argument("--entry-style", default="retest", choices=["retest", "confirmation"])
+    ap.add_argument("--management", default="none", choices=["none", "breakeven", "be_partial"])
+    ap.add_argument("--allow-momentum", action="store_true")
     args = ap.parse_args()
     run(args.tf, [float(x) for x in args.vol_ratios.split(",")],
         args.out_dir, args.max_bars, args.symbols_limit, args.skip_export, args.tag,
-        args.entry_style)
+        args.entry_style, args.management, args.allow_momentum)
 
 
 if __name__ == "__main__":

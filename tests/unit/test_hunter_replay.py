@@ -63,6 +63,7 @@ def _series(rows_after_flat: list[tuple], flat_count: int = 300, tail: list | No
 
 CFG = ReplayConfig(timeframe="5m", horizon_hours=2.0)
 CFG_V1 = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation")
+CFG_MOM = ReplayConfig(timeframe="5m", horizon_hours=2.0, allow_momentum=True)
 
 
 def test_h1_fixture_still_confirms_with_nudge() -> None:
@@ -127,7 +128,7 @@ def test_replay_momentum_entry_fills_via_limit_touch() -> None:
     fill = (105.0, 105.2, 104.4, 104.8, 2100.0)   # open beyond drift, low touches 104.605
     runner = (104.8, 150.5, 104.6, 150.2, 2100.0)
     candles = _series(MOM_ROWS + [fill, runner], tail=[FLAT] * 3)
-    result = replay_symbol(candles, CFG)
+    result = replay_symbol(candles, CFG_MOM)
 
     assert len(result.signals) == 1
     sig = result.signals[0]
@@ -139,7 +140,7 @@ def test_replay_rejects_gap_beyond_invalidation() -> None:
     """A fill at/beyond the stop is a dead setup: counted unfilled, no signal."""
     fill = (104.3, 104.5, 104.2, 104.35, 2100.0)  # open 104.3 <= sl (zone low 104.396)
     candles = _series(MOM_ROWS + [fill], tail=[FLAT] * 5)
-    result = replay_symbol(candles, CFG)
+    result = replay_symbol(candles, CFG_MOM)
     assert result.signals == []
     assert result.unfilled == 1
 
@@ -163,6 +164,39 @@ def test_replay_expires_after_twice_horizon() -> None:
     result = replay_symbol(candles, CFG_V1)
     assert len(result.signals) == 1
     assert result.signals[0].status == "EXPIRED"
+
+
+def test_replay_management_breakeven_rescues_touched_loser() -> None:
+    """Stop management: a loser that first reached +1R exits at breakeven (0R)."""
+    cfg = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation",
+                       management="breakeven")
+    fill = (105.8, 106.5, 105.7, 106.2, 2100.0)      # entry 105.8, risk 2.3
+    up_then_down = (106.0, 108.5, 105.9, 106.2, 2100.0)  # +1R (108.1) touched -> armed
+    collapse = (106.2, 106.3, 103.0, 103.2, 2100.0)      # falls through the breakeven stop
+    candles = _series(H1_ROWS + [fill, up_then_down, collapse], tail=[FLAT] * 3)
+    result = replay_symbol(candles, cfg)
+    assert len(result.signals) == 1
+    sig = result.signals[0]
+    assert sig.status == "SL_HIT"
+    assert sig.exit_price == pytest.approx(105.8)  # stopped at breakeven, not 103.5
+    assert sig.realized_r == pytest.approx(0.0, abs=0.05)
+
+
+def test_replay_management_partial_locks_gain() -> None:
+    """Stop management: 50% exits at +2R, the runner rides to the structure TP."""
+    cfg = ReplayConfig(timeframe="5m", horizon_hours=2.0, entry_style="confirmation",
+                       management="be_partial")
+    fill = (105.8, 106.5, 105.7, 106.2, 2100.0)          # entry 105.8, risk 2.3
+    take_partial = (106.0, 111.0, 105.9, 110.8, 2100.0)  # +2R (110.4) touched
+    runner = (110.8, 150.5, 110.6, 150.2, 2100.0)        # tp (150) hit
+    candles = _series(H1_ROWS + [fill, take_partial, runner], tail=[FLAT] * 3)
+    result = replay_symbol(candles, cfg)
+    assert len(result.signals) == 1
+    sig = result.signals[0]
+    assert sig.status == "TP_HIT"
+    assert sig.partial_price == pytest.approx(110.4, abs=0.01)
+    # 0.5 * (110.4-105.8)/2.3 + 0.5 * (150-105.8)/2.3
+    assert sig.realized_r == pytest.approx(10.6, abs=0.1)
 
 
 def test_metrics_math_with_costs() -> None:
