@@ -1,9 +1,27 @@
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 
-from titan.db.models import JobRun
+from titan.db.models import JobRun, MarketCandle
 from titan.workers.jobs import _overdue_market_timeframes
+
+
+def _bar(contract_id, t, low, high, opening, closing):
+    return MarketCandle(
+        contract_id=contract_id,
+        timeframe="1m",
+        open_time=t,
+        close_time=t + timedelta(minutes=1),
+        open=Decimal(str(opening)),
+        high=Decimal(str(high)),
+        low=Decimal(str(low)),
+        close=Decimal(str(closing)),
+        volume=Decimal("100"),
+        is_closed=True,
+        quality_flags=[],
+        source="test",
+    )
 
 
 def run(observed, frames, *, failed=0, status="SUCCESS"):
@@ -73,7 +91,6 @@ async def test_batch_is_bounded_and_oldest_overdue_timeframes_precede_due(databa
 
 @pytest.mark.asyncio
 async def test_missing_coverage_ignores_inactive_contract_candles(database):
-    from tests.unit.test_entry_policy_24h import _bar
     from tests.unit.test_expanded_engines import _contract
     from titan.workers.jobs import _missing_timeframes
 

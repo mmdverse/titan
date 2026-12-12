@@ -19,7 +19,7 @@ Rules baked in from the mission:
     slice: BREAKOUT_RETEST LONG on 1d.
   * Only net RR >= 4 detectors exist; each detector already enforces that.
 
-Dispatch of validated signals reuses the existing short-term notification
+Dispatch of validated signals goes through the sniper scanner (scanner.py) and the
 pipeline (Outbox/retry, Telegram delivery records) unchanged. Validated signals
 are persisted and dispatched to Telegram immediately by the scan; non-validated
 detections remain fully silent.

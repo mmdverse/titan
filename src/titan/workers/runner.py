@@ -15,15 +15,12 @@ from titan.workers.jobs import (
     retry_telegram_notifications,
     run_atl_monitor,
     run_core_intelligence,
-    run_day_hunt_signals,
-    run_fast_short_term_lifecycle,
     run_hunter_data_flush,
     run_hunter_premove_scan,
     run_hunter_trigger_status,
     run_paper_trading,
     run_premove_c1_shadow,
-    run_short_term_outcomes,
-    run_short_term_signals,
+    run_sniper_signals,
     run_strategy_signals,
     score_assets,
     sync_core_funding,
@@ -171,38 +168,13 @@ class TitanWorker:
             default_seconds=300,
         )
         self._add(
-            "short-term-signals",
-            lambda: run_short_term_signals(self.database, self.settings),
+            "sniper-signals",
+            lambda: run_sniper_signals(self.database, self.settings),
             self.settings.short_term_scan_interval_seconds,
             max(300, self.settings.short_term_scan_interval_seconds * 2),
             cron_minute="*/2",
             cron_second="26",
             default_seconds=120,
-        )
-        self._add(
-            "day-hunt-signals",
-            lambda: run_day_hunt_signals(self.database, self.settings),
-            self.settings.day_hunt_scan_interval_seconds,
-            max(600, self.settings.day_hunt_scan_interval_seconds * 2),
-            cron_minute="19",
-            cron_second="41",
-            default_seconds=3600,
-        )
-        self._add(
-            "short-term-live-lifecycle",
-            lambda: run_fast_short_term_lifecycle(self.database, self.settings, self.client),
-            15,
-            300,
-            cron_second="7,22,37,52",
-            default_seconds=15,
-        )
-        self._add(
-            "short-term-outcomes",
-            lambda: run_short_term_outcomes(self.database, self.settings),
-            10,
-            180,
-            cron_second="5,15,25,35,45,55",
-            default_seconds=10,
         )
         self._add(
             "asset-scoring",

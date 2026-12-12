@@ -798,22 +798,6 @@ class ShortTermSignal(Base, TimestampMixin):
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class ShortTermLifecycleEvent(Base):
-    """Durable transition awaiting notification dispatch, committed with the signal state."""
-
-    __tablename__ = "short_term_lifecycle_events"
-    __table_args__ = (
-        UniqueConstraint("signal_id", "status", name="uq_short_term_event_signal_status"),
-        Index("ix_short_term_event_dispatch", "dispatch_status", "id"),
-    )
-    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    signal_id: Mapped[str] = mapped_column(ForeignKey("short_term_signals.id"), nullable=False)
-    previous_status: Mapped[str] = mapped_column(String(30), nullable=False)
-    status: Mapped[str] = mapped_column(String(30), nullable=False)
-    dispatch_status: Mapped[str] = mapped_column(String(20), default="PENDING", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
 class ShortTermSettings(Base, TimestampMixin):
     __tablename__ = "short_term_settings"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -825,108 +809,6 @@ class ShortTermSettings(Base, TimestampMixin):
     max_signals_per_scan: Mapped[int] = mapped_column(Integer, default=25, nullable=False)
     max_spread_bps: Mapped[Decimal] = mapped_column(Price, default=30, nullable=False)
     min_quote_volume_24h: Mapped[Decimal] = mapped_column(Price, default=100_000, nullable=False)
-
-
-class DayHuntSettings(Base, TimestampMixin):
-    """Single-row settings for the Day Hunt engine (موتور شکار روز).
-
-    The engine scans the same universe as the short-term engine for closed 1d
-    bars showing volatility-compression release with ignition characteristics.
-    It dispatches to Telegram only for families validated under the same gate
-    battery; everything else is suppressed (counted, never sent).
-    """
-
-    __tablename__ = "day_hunt_settings"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    min_quote_volume_24h: Mapped[Decimal] = mapped_column(Price, default=1_000_000, nullable=False)
-    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=1440, nullable=False)
-    max_signals_per_scan: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
-
-
-class ShortTermSelectionWindow(Base):
-    """Deprecated (5-minute selection cap removed 2026-12-07); table retained for DB compatibility."""
-
-    __tablename__ = "short_term_selection_windows"
-    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    status: Mapped[str] = mapped_column(String(16), default="OPEN", nullable=False)
-    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
-class ShortTermSignalSubscription(Base):
-    """Per-chat user decision and live-guard entry state for an interactive short-term signal."""
-
-    __tablename__ = "short_term_signal_subscriptions"
-    __table_args__ = (
-        Index(
-            "ix_st_sub_awaiting_deadline",
-            "decision_deadline",
-            "signal_id",
-            postgresql_where=text("decision = 'AWAITING'"),
-        ),
-        Index("ix_st_sub_signal_state", "signal_id", "decision", "monitor_status"),
-        Index("ix_st_sub_chat_active", "chat_id", "decision", "monitor_status"),
-    )
-    signal_id: Mapped[str] = mapped_column(
-        ForeignKey("short_term_signals.id", ondelete="CASCADE"), primary_key=True
-    )
-    chat_id: Mapped[str] = mapped_column(String(80), primary_key=True)
-    origin_delivery_id: Mapped[int | None] = mapped_column(
-        BigIntId, ForeignKey("telegram_deliveries.id", ondelete="SET NULL")
-    )
-    decision: Mapped[str] = mapped_column(String(20), default="AWAITING", nullable=False)
-    decision_deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    decision_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    entry_price: Mapped[Decimal | None] = mapped_column(Price)
-    monitor_status: Mapped[str] = mapped_column(String(24), default="NONE", nullable=False)
-    highest_tp: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    bars_cursor: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_price: Mapped[Decimal | None] = mapped_column(Price)
-    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    context: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
-    )
-
-
-class ShortTermSubscriptionEvent(Base):
-    """Durable per-chat TP/SL/timeout outbox committed atomically with subscription state."""
-
-    __tablename__ = "short_term_subscription_events"
-    __table_args__ = (
-        UniqueConstraint("signal_id", "chat_id", "event_type", name="uq_st_sub_event"),
-        Index("ix_st_sub_event_dispatch", "dispatch_status", "id"),
-    )
-    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    signal_id: Mapped[str] = mapped_column(String(36), nullable=False)
-    chat_id: Mapped[str] = mapped_column(String(80), nullable=False)
-    event_type: Mapped[str] = mapped_column(String(24), nullable=False)
-    previous_status: Mapped[str] = mapped_column(String(24), default="ENTERED", nullable=False)
-    price: Mapped[Decimal | None] = mapped_column(Price)
-    dispatch_status: Mapped[str] = mapped_column(String(16), default="PENDING", nullable=False)
-    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
-
-
-class ShortTermSelectionCandidate(Base):
-    """Deprecated (5-minute selection cap removed 2026-12-07); table retained for DB compatibility."""
-
-    __tablename__ = "short_term_selection_candidates"
-    __table_args__ = (Index("ix_short_term_selection_window", "window_start", "state"),)
-    signal_id: Mapped[str] = mapped_column(ForeignKey("short_term_signals.id"), primary_key=True)
-    window_start: Mapped[datetime] = mapped_column(
-        ForeignKey("short_term_selection_windows.window_start"), nullable=False
-    )
-    discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    data_quality: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
-    state: Mapped[str] = mapped_column(String(16), default="PENDING", nullable=False)
-    dispatch_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
-    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class PremoveShadowSignal(Base):

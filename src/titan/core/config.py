@@ -61,7 +61,6 @@ class Settings(BaseSettings):
     short_term_scan_interval_seconds: int = Field(default=120, ge=30)
     short_term_max_contracts: int = Field(default=100, ge=1, le=514)
     short_term_history_bars: int = Field(default=400, ge=220, le=1500)
-    day_hunt_scan_interval_seconds: int = Field(default=3600, ge=300)
     # Research shadow for the pre-move hunter (C-1 Crash-Liquid SHORT). Never sends Telegram.
     premove_shadow_enabled: bool = False
     # Hunter data plane (pre-move engine, docs/rebuild/02): live WS tick capture,
@@ -97,9 +96,6 @@ class Settings(BaseSettings):
     # 0 = all active crypto perpetuals (the mission forbids a fixed symbol cap;
     # this limit exists only as an operational ramp knob, default unlimited).
     hunter_data_symbol_limit: int = Field(default=0, ge=0, le=600)
-    short_term_interactive_gate_enabled: bool = True
-    short_term_decision_timeout_minutes: int = Field(default=15, ge=1, le=120)
-    short_term_entry_slippage_tolerance_bps: int = Field(default=50, ge=0, le=500)
 
     # Risk limits are deliberately conservative and cannot enable live order routing.
     risk_per_trade: float = Field(default=0.005, gt=0, le=0.02)

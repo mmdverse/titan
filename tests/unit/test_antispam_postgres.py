@@ -11,7 +11,8 @@ from titan.core.config import Settings
 from titan.db.models import Contract, Exchange, NotificationSetting, ShortTermSignal, TelegramDelivery
 from titan.db.session import Database
 from titan.modules.notifications import telegram
-from titan.modules.short_term.service import SetupCandidate, _persist_candidate
+from titan.modules.sniper.live import SniperCandidate as SetupCandidate
+from titan.modules.sniper.scanner import _persist_candidate
 
 
 @pytest.mark.asyncio

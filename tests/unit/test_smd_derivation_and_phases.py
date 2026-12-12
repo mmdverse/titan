@@ -205,7 +205,7 @@ def test_worker_wall_clock_phases_keep_smd_at_02_and_isolate_heavy_jobs(settings
                 smd_collisions.append(name)
         assert smd_collisions == []
 
-        st = {f.name: str(f) for f in jobs["short-term-signals"].trigger.fields}
+        st = {f.name: str(f) for f in jobs["sniper-signals"].trigger.fields}
         assert st["minute"] == "*/2" and st["second"] == "26"
     finally:
         import asyncio

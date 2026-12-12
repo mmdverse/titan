@@ -14,11 +14,6 @@ from titan.db.models import (
 )
 from titan.exchange.toobit.schemas import Candle
 from titan.modules.market_data.collector import derive_candles
-from titan.modules.short_term.service import (
-    get_short_term_settings,
-    scan_contract_short_term,
-    update_short_term_lifecycle,
-)
 
 
 def _trend_frame(rows: int = 300, *, direction: str = "UP") -> pd.DataFrame:
@@ -179,76 +174,12 @@ def _store_frame(session, contract: Contract, frame: pd.DataFrame, timeframe: st
 
 
 @pytest.mark.asyncio
-async def test_short_term_service_persists_and_manages_lifecycle(database) -> None:
-    now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
-    from titan.modules.short_term.service import SetupCandidate, _persist_candidate
-
-    async with database.session() as session:
-        contract = await _contract(session)
-        settings_row = await get_short_term_settings(session)
-        assert settings_row is not None
-        settings_row.timeframes = ["1h"]
-        settings_row.min_score = 0
-        result = await scan_contract_short_term(
-            session, contract, settings_row, now=now, timeframes=("1h",), history_bars=400
-        )
-        # New Sniper engine: no family has passed validation, so a scan persists nothing.
-        assert result["signals_created"] == 0
-        candidate = SetupCandidate(
-            timeframe="1h",
-            setup="BREAKOUT_RETEST",
-            direction="LONG",
-            score=4.5,
-            signal_time=now,
-            expires_at=now + timedelta(hours=24),
-            entry_low=100.0,
-            entry_high=100.0,
-            stop_loss=98.0,
-            tp1=108.0,
-            tp2=108.0,
-            tp3=108.0,
-            risk_reward=4.5,
-            reasons=["test"],
-            indicators={"engine": "sniper"},
-        )
-        signal = await _persist_candidate(session, contract, candidate)
-        assert signal is not None
-        signal.notified_at = now  # lifecycle tracks delivered signals only
-        assert signal.direction == "LONG"
-        assert signal.status == "NEW"
-        stop = float(signal.stop_loss)
-        entry = float(signal.entry_high)
-        session.add(
-            MarketCandle(
-                contract_id=contract.id,
-                timeframe="1h",
-                open_time=now,
-                close_time=now + timedelta(hours=1),
-                open=Decimal(str(entry)),
-                high=Decimal(str(entry + 0.1)),
-                low=Decimal(str(stop - 1)),
-                close=Decimal(str(stop - 0.5)),
-                volume=Decimal("1000"),
-                is_closed=True,
-                quality_flags=[],
-                source="test",
-            )
-        )
-        await session.commit()
-        lifecycle = await update_short_term_lifecycle(database, now=now + timedelta(hours=1))
-        assert lifecycle["checked"] >= 1
-        assert lifecycle["stopped"] >= 1
-        assert any(
-            event["signal_id"] == signal.id and event["status"] == "STOPPED"
-            for event in lifecycle["transitions"]
-        )
-        await session.refresh(signal)
-        assert signal.status == "STOPPED"
 
 
 @pytest.mark.asyncio
 async def test_short_term_same_bar_dedupe_and_zero_cooldown(database) -> None:
-    from titan.modules.short_term.service import SetupCandidate, _cooldown_active, _persist_candidate
+    from titan.modules.sniper.live import SniperCandidate as SetupCandidate
+    from titan.modules.sniper.scanner import _cooldown_active, _persist_candidate
 
     now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
     async with database.session() as session:
@@ -279,66 +210,13 @@ async def test_short_term_same_bar_dedupe_and_zero_cooldown(database) -> None:
         assert second is None
 
 
-
 @pytest.mark.asyncio
-async def test_short_term_gap_through_entry_does_not_count_as_fill(database) -> None:
-    from titan.modules.short_term.service import SetupCandidate, _persist_candidate
-
-    now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
-    async with database.session() as session:
-        contract = await _contract(session, symbol="GAP-SWAP-USDT")
-        row = await _persist_candidate(
-            session,
-            contract,
-            SetupCandidate(
-                timeframe="1h",
-                setup="TREND_PULLBACK",
-                direction="LONG",
-                score=80,
-                signal_time=now,
-                expires_at=now + timedelta(hours=6),
-                entry_low=100,
-                entry_high=101,
-                stop_loss=99,
-                tp1=104,
-                tp2=107,
-                tp3=110,
-                risk_reward=2,
-                reasons=["test"],
-                indicators={},
-            ),
-        )
-        assert row is not None
-        await session.commit()
-        session.add(
-            MarketCandle(
-                contract_id=contract.id,
-                timeframe="1h",
-                open_time=now,
-                close_time=now + timedelta(hours=1),
-                open=Decimal("97"),
-                high=Decimal("98"),
-                low=Decimal("95"),
-                close=Decimal("96"),
-                volume=Decimal("1000"),
-                is_closed=True,
-                quality_flags=[],
-                source="test",
-            )
-        )
-        await session.commit()
-        result = await update_short_term_lifecycle(database, now=now + timedelta(hours=1))
-        assert result["activated"] == 0
-        await session.refresh(row)
-        assert row.status == "NEW"
-
-
 
 
 @pytest.mark.asyncio
 async def test_short_term_market_scan_tolerates_stale_ticker_skip(database) -> None:
     from titan.core.config import Settings
-    from titan.modules.short_term.service import scan_short_term_market
+    from titan.modules.sniper.scanner import scan_sniper_market as scan_short_term_market
 
     now = datetime.now(tz=UTC)
     async with database.session() as session:

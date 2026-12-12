@@ -24,7 +24,7 @@ from titan.workers.jobs import (
     apply_retention,
     capture_snapshot,
     discover_universe,
-    run_short_term_signals,
+    run_sniper_signals,
     score_assets,
     sync_core_candles,
 )
@@ -311,10 +311,10 @@ async def command_shared_sync(settings: Settings, *, timeframes: list[str], bars
         await database.dispose()
 
 
-async def command_short_term_scan(settings: Settings, *, timeframes: list[str] | None) -> dict[str, Any]:
+async def command_sniper_scan(settings: Settings, *, timeframes: list[str] | None) -> dict[str, Any]:
     database = Database(settings)
     try:
-        return await run_short_term_signals(
+        return await run_sniper_signals(
             database, settings, timeframes=tuple(timeframes) if timeframes else None
         )
     finally:
@@ -370,8 +370,8 @@ def build_parser() -> argparse.ArgumentParser:
     shared_sync.add_argument("--timeframes", default="1m,3m,5m,15m,30m,1h,4h,1d")
     shared_sync.add_argument("--bars", type=int, default=600)
 
-    short_term = sub.add_parser("short-term-scan", help="Generate independent short-term futures scenarios")
-    short_term.add_argument("--timeframes", default="")
+    sniper = sub.add_parser("sniper-scan", help="Run one validated Sniper scan")
+    sniper.add_argument("--timeframes", default="")
     sub.add_parser("retention", help="Apply configured market-data retention")
     sub.add_parser("worker", help="Run the scheduled worker")
     sub.add_parser("bot", help="Run only the Telegram control plane (long polling)")
@@ -537,9 +537,9 @@ def main() -> None:
                 bars=args.bars,
             )
         )
-    elif args.command == "short-term-scan":
+    elif args.command == "sniper-scan":
         result = asyncio.run(
-            command_short_term_scan(
+            command_sniper_scan(
                 settings,
                 timeframes=[item.strip() for item in args.timeframes.split(",") if item.strip()] or None,
             )

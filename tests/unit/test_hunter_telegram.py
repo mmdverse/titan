@@ -15,7 +15,7 @@ from titan.modules.notifications.telegram import (
     notify_hunter_signal,
     notify_hunter_transition,
 )
-from titan.workers.jobs import run_day_hunt_signals, run_paper_trading, run_strategy_signals
+from titan.workers.jobs import run_paper_trading, run_strategy_signals
 
 
 def _row(**over) -> HunterSignal:
@@ -88,7 +88,7 @@ def test_legacy_generation_gated() -> None:
     settings = Settings()
     assert settings.legacy_signals_enabled is True
     settings.legacy_signals_enabled = False
-    for job in (run_strategy_signals, run_day_hunt_signals, run_paper_trading):
+    for job in (run_strategy_signals, run_paper_trading):
         out = asyncio.run(job(None, settings))  # type: ignore[arg-type]
         assert out["status"] == "SKIPPED"
         assert "retired" in out["reason"]

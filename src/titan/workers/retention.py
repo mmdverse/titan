@@ -41,14 +41,13 @@ from titan.db.models import (
     PaperTrade,
     PortfolioRiskSnapshot,
     ShortTermSignal,
-    ShortTermSignalSubscription,
-    ShortTermSubscriptionEvent,
     Signal,
     SystemEvent,
     TelegramDelivery,
 )
 from titan.db.session import Database
-from titan.modules.short_term.service import ACTIVE_STATUSES as ST_ACTIVE_STATUSES
+
+ST_ACTIVE_STATUSES = ("NEW", "ACTIVE", "TP1_HIT", "TP2_HIT")  # open sniper rows (kept as rows)
 
 ACTIVE_SIGNAL_STATUSES = ("NEW", "PENDING", "ACTIVE", "TP1_HIT", "TP2_HIT")
 
@@ -84,7 +83,6 @@ class RetentionPolicy:
     system_events_error_retention_days: int = 30
     portfolio_risk_retention_days: int = 30
     telegram_terminal_retention_days: int = 30
-    st_subscription_terminal_retention_days: int = 14
     # hunter_tick_stats: forward-only flow data (not re-fetchable) — keep research depth.
     tick_stats_retention_days: int = 21
     candle_keep_closed_bars: int = DEFAULT_KEEP_CLOSED_BARS
@@ -106,20 +104,6 @@ async def protected_candle_since(session: AsyncSession) -> datetime | None:
         ),
         await session.scalar(
             select(func.min(Signal.created_at)).where(Signal.status.in_(ACTIVE_SIGNAL_STATUSES))
-        ),
-        await session.scalar(
-            select(func.min(ShortTermSignal.data_timestamp))
-            .join(
-                ShortTermSignalSubscription,
-                ShortTermSignalSubscription.signal_id == ShortTermSignal.id,
-            )
-            .where(
-                (ShortTermSignalSubscription.decision == "AWAITING")
-                | (
-                    (ShortTermSignalSubscription.decision == "ENTERED")
-                    & ShortTermSignalSubscription.monitor_status.in_(("ENTERED", "TP1_HIT", "TP2_HIT"))
-                )
-            )
         ),
     ]
     present = [_aware(value) for value in candidates if value is not None]
@@ -424,29 +408,6 @@ async def apply_retention(
             (TelegramDelivery.created_at < now - timedelta(days=base.telegram_terminal_retention_days))
             & (TelegramDelivery.status.in_(["SENT", "CANCELLED"])),
             now - timedelta(days=base.telegram_terminal_retention_days),
-        ),
-        (
-            "st_subscription_events",
-            ShortTermSubscriptionEvent,
-            (
-                ShortTermSubscriptionEvent.created_at
-                < now - timedelta(days=base.st_subscription_terminal_retention_days)
-            )
-            & (ShortTermSubscriptionEvent.dispatch_status.in_(["DISPATCHED", "SUPPRESSED"])),
-            now - timedelta(days=base.st_subscription_terminal_retention_days),
-        ),
-        (
-            "st_subscriptions_terminal",
-            ShortTermSignalSubscription,
-            (
-                ShortTermSignalSubscription.updated_at
-                < now - timedelta(days=base.st_subscription_terminal_retention_days)
-            )
-            & (
-                ShortTermSignalSubscription.decision.in_(["SKIPPED", "EXPIRED_TIMEOUT", "TOO_LATE"])
-                | ShortTermSignalSubscription.monitor_status.in_(["STOPPED", "TP3_HIT", "TIME_STOP"])
-            ),
-            now - timedelta(days=base.st_subscription_terminal_retention_days),
         ),
     ]
 

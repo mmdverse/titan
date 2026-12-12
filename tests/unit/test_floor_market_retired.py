@@ -33,7 +33,7 @@ async def test_old_floor_controls_are_blocked_but_atl_and_signals_remain(databas
         text, markup = await bot._settings_view()
         callbacks = [button["callback_data"] for row in markup["inline_keyboard"] for button in row]
         assert "cb:toggle:floor" not in callbacks and "cb:notify:FLOOR_ALERTS" not in callbacks
-        assert "cb:notify:ATL_ALERTS" in callbacks and "cb:toggle:short" in callbacks
+        assert "cb:notify:ATL_ALERTS" in callbacks
         assert "هشدارهای کف تاریخی" in text and "موتور کف:" not in text
         for old in ("cb:toggle:floor", "cb:notify:FLOOR_ALERTS", "cb:scan:floor", "cb:preset:BALANCED"):
             await bot.handle_callback_query(
@@ -86,8 +86,7 @@ async def test_worker_retains_shared_ingestion_atl_and_signals_without_floor_job
         worker.configure()
         names = {job.id for job in worker.scheduler.get_jobs()}
         assert {
-            "shared-market-data", "atl-monitor", "short-term-signals", "strategy-signals",
-            "short-term-live-lifecycle", "short-term-outcomes",
+            "shared-market-data", "atl-monitor", "sniper-signals", "strategy-signals",
         } <= names
         assert "floor-monitor" not in names and "floor-evaluation" not in names
     finally:

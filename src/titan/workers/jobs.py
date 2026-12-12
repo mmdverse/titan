@@ -16,7 +16,6 @@ from titan.db.models import (
 )
 from titan.db.session import Database
 from titan.exchange.toobit.client import ToobitPublicClient
-from titan.exchange.toobit.rate_limit import PRIORITY_CRITICAL
 from titan.modules.assets.scoring import HardFilterConfig, ScoringWeights, refresh_asset_intelligence
 from titan.modules.market_data.collector import sync_candles
 from titan.modules.universe.market_snapshot import capture_market_snapshot
@@ -220,7 +219,7 @@ async def run_core_intelligence(database: Database) -> dict[str, Any]:
 __all__ += [
     "run_core_intelligence",
     "run_paper_trading",
-    "run_short_term_signals",
+    "run_sniper_signals",
     "run_strategy_signals",
     "sync_core_funding",
 ]
@@ -508,130 +507,25 @@ async def run_hunter_trigger_status(database: Database, settings: Settings) -> d
     }
 
 
-async def run_fast_short_term_lifecycle(
-    database: Database, settings: Settings, client: ToobitPublicClient
-) -> dict[str, Any]:
-    """Track delivered 1m signals using bounded live public candles, without DB ingestion writes."""
-    from titan.db.models import ShortTermSignal
-    from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
-    from titan.modules.short_term.service import ACTIVE_STATUSES, update_short_term_lifecycle
-
-    now = datetime.now(UTC)
-    async with database.session() as session:
-        rows = (
-            await session.execute(
-                select(Contract.id, Contract.symbol)
-                .join(ShortTermSignal, ShortTermSignal.contract_id == Contract.id)
-                .where(
-                    ShortTermSignal.timeframe == "1m",
-                    ShortTermSignal.notified_at.is_not(None),
-                    ShortTermSignal.status.in_(ACTIVE_STATUSES),
-                    func.coalesce(ShortTermSignal.context["interactive_gate_v1"].as_boolean(), False).is_(
-                        False
-                    ),
-                )
-                .order_by(ShortTermSignal.updated_at, ShortTermSignal.id)
-                .limit(30)
-            )
-        ).all()
-    contracts = dict(rows)
-
-    async def fetch(contract_id: int, symbol: str) -> tuple[int, list[Any]]:
-        try:
-            bars = await asyncio.wait_for(
-                client.klines(symbol, "1m", limit=80, server_now=now, priority=PRIORITY_CRITICAL),
-                timeout=8,
-            )
-            return contract_id, bars
-        except Exception:
-            return contract_id, []
-
-    from titan.modules.short_term.interactive import monitor_interactive_signals
-
-    gather_items: list[Any] = []
-    if contracts:
-        gather_items.append(asyncio.gather(*(fetch(cid, symbol) for cid, symbol in contracts.items())))
-    gather_items.append(monitor_interactive_signals(database, client, now=now))
-    gathered = await asyncio.gather(*gather_items)
-    live = dict(gathered[0]) if contracts else {}
-    interactive = gathered[-1]
-    lifecycle = await update_short_term_lifecycle(
-        database, now=now, limit=30, live_candles=live, only_notified_1m=True
-    )
-    notifications = await dispatch_pending_lifecycle_events(database, settings, limit=10)
-    return {
-        "lifecycle": {key: value for key, value in lifecycle.items() if key != "transitions"},
-        "interactive": interactive,
-        "notifications": notifications,
-    }
-
-
-async def sweep_expired_short_term_decisions(database: Database, settings: Settings) -> dict[str, Any]:
-    from titan.modules.short_term.interactive import sweep_expired_decisions
-
-    return await sweep_expired_decisions(database, settings)
-
-
-async def run_short_term_outcomes(database: Database, settings: Settings) -> dict[str, Any]:
-    from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
-    from titan.modules.short_term.interactive import dispatch_interactive_events
-
-    legacy = await dispatch_pending_lifecycle_events(database, settings, limit=10)
-    interactive = await dispatch_interactive_events(database, settings, limit=20)
-    return {"legacy": legacy, "interactive": interactive}
-
-
-async def run_short_term_signals(
+async def run_sniper_signals(
     database: Database,
     settings: Settings,
     *,
     timeframes: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    from titan.modules.short_term.service import (
-        scan_short_term_market,
-        update_short_term_lifecycle,
-    )
+    """Sniper scan (the only live signal producer besides Hunter).
 
-    lifecycle = await update_short_term_lifecycle(database, exclude_notified_1m=True)
-    from titan.modules.notifications.lifecycle_outbox import dispatch_pending_lifecycle_events
-
-    lifecycle_notifications = await dispatch_pending_lifecycle_events(database, settings)
+    Keeps the legacy gate: while LEGACY_SIGNALS_ENABLED is false the scan is skipped,
+    exactly as before the short-term engine was removed.
+    """
+    from titan.modules.sniper.scanner import scan_sniper_market
 
     if not settings.legacy_signals_enabled:
         return {
             "status": "SKIPPED",
             "reason": "legacy signal engine retired (hunter engine is the signal source)",
-            "lifecycle": {key: value for key, value in lifecycle.items() if key != "transitions"},
-            "lifecycle_notifications": lifecycle_notifications,
         }
-    result = await scan_short_term_market(database, settings, timeframes=timeframes)
-    sweep = await sweep_expired_short_term_decisions(database, settings)
-    notifications = result.get("notifications", [])
-    summary = {
-        key: value for key, value in result.items() if key not in {"reports", "signal_ids", "notifications"}
-    }
-    summary["decision_sweep"] = sweep
-    summary["lifecycle"] = {key: value for key, value in lifecycle.items() if key != "transitions"}
-    summary["lifecycle"]["notifications"] = lifecycle_notifications
-    summary["notifications"] = {
-        "attempted": len(notifications),
-        "statuses": {
-            status: sum(1 for item in notifications if item.get("status") == status)
-            for status in {item.get("status") for item in notifications}
-        },
-    }
-    return summary
-
-
-async def run_day_hunt_signals(
-    database: Database,
-    settings: Settings,
-) -> dict[str, Any]:
-    if not settings.legacy_signals_enabled:
-        return {"status": "SKIPPED", "reason": "legacy signal engine retired"}
-    from titan.modules.dayhunt.service import scan_day_hunt_market
-
-    result = await scan_day_hunt_market(database, settings)
+    result = await scan_sniper_market(database, settings, timeframes=timeframes)
     notifications = result.get("notifications", [])
     summary = {
         key: value for key, value in result.items() if key not in {"reports", "signal_ids", "notifications"}

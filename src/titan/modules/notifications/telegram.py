@@ -25,23 +25,22 @@ from titan.modules.notifications.templates import (
     atl_message,
     signal_message,
     signal_outcome,
-    symbol_fa,
-    timeframe_fa,
 )
 
 CATEGORIES = ("TRADE_SIGNALS", "ATL_ALERTS")
 DELIVERY_CATEGORIES = {
     "SIGNAL": "TRADE_SIGNALS",
     "SHORT_TERM_SIGNAL": "TRADE_SIGNALS",
-    "SHORT_TERM_WARNING": "TRADE_SIGNALS",
-    "SHORT_TERM_OUTCOME": "TRADE_SIGNALS",
-    "SHORT_TERM_INTERACTIVE_OUTCOME": "TRADE_SIGNALS",
     "HUNTER_SIGNAL": "TRADE_SIGNALS",
     "HUNTER_OUTCOME": "TRADE_SIGNALS",
     "PAPER_TRADE": "TRADE_SIGNALS",
     "FLOOR_ALERT": "FLOOR_ALERTS",
     "ATL_ALERT": "ATL_ALERTS",
 }
+# Short-term outcome/warning/interactive types were retired with the short-term engine.
+RETIRED_SHORT_TERM_TYPES = frozenset(
+    {"SHORT_TERM_WARNING", "SHORT_TERM_OUTCOME", "SHORT_TERM_INTERACTIVE_OUTCOME"}
+)
 _send_lock = asyncio.Lock()
 _last_chat_send: dict[int, float] = {}
 
@@ -327,18 +326,12 @@ async def _deliver(
                         if wait > 0:
                             await asyncio.sleep(wait)
                         if message_type == "SHORT_TERM_SIGNAL":
-                            from titan.db.models import ShortTermSignalSubscription
-                            from titan.modules.short_term.interactive import (
-                                ACTIVE_MONITOR_STATUSES,
-                                aware,
-                                decision_deadline,
-                                is_interactive,
-                            )
-
                             signal_id = payload.get("signal_id")
                             signal = await session.get(ShortTermSignal, signal_id) if signal_id else None
                             if signal is None:
                                 raise _ExpiredSignal("signal missing")
+                            if not _is_sniper(signal):
+                                raise _ExpiredSignal("short-term engine retired")
                             await session.flush()
                             await session.refresh(signal)
                             deadline = signal.expires_at
@@ -346,27 +339,10 @@ async def _deliver(
                                 deadline = deadline.replace(tzinfo=UTC)
                             if datetime.now(tz=UTC) >= deadline:
                                 raise _ExpiredSignal("entry expired")
-                            interactive_sig = is_interactive(signal)
-                            if interactive_sig:
-                                if signal.status not in {"NEW", *ACTIVE_MONITOR_STATUSES}:
-                                    raise _ExpiredSignal("interactive signal closed")
-                                sub = await session.get(
-                                    ShortTermSignalSubscription, (signal.id, str(chat_id))
-                                )
-                                if sub is not None and sub.decision != "AWAITING":
-                                    raise _ExpiredSignal("user already decided")
-                                offered_raw = (signal.context or {}).get("first_offered_at")
-                                offered = (
-                                    aware(datetime.fromisoformat(offered_raw))
-                                    if isinstance(offered_raw, str)
-                                    else datetime.now(tz=UTC)
-                                )
-                                if datetime.now(tz=UTC) >= decision_deadline(
-                                    signal, offered, settings.short_term_decision_timeout_minutes
-                                ):
-                                    raise _ExpiredSignal("15-minute decision window elapsed")
-                            elif signal.status != "NEW":
+                            if signal.status != "NEW":
                                 raise _ExpiredSignal("signal no longer new")
+                        elif message_type in RETIRED_SHORT_TERM_TYPES:
+                            raise _ExpiredSignal("short-term engine retired")
                         send_payload: dict[str, Any] = {
                             "chat_id": chat_id,
                             "text": text,
@@ -579,12 +555,11 @@ def _short_term_text(
 async def _existing_signal_deliveries(
     session: AsyncSession, signal: ShortTermSignal, targets: list[int], *, wait: bool = True
 ) -> dict[int, tuple[ShortTermSignal, TelegramDelivery]] | None:
-    """Find a still-tracked previously delivered signal for each recipient.
+    """Find a still-tracked previously delivered Sniper signal for each recipient.
 
-    A dedicated advisory lock serializes send decisions on PostgreSQL without
-    locking contract ingestion. Retry batches use nonblocking acquisition to avoid
-    cross-contract deadlocks. No internal signals or outcome tracking are removed. Same-direction signals take
-    precedence if a recipient has several legacy active messages for this asset.
+    A dedicated advisory lock serializes send decisions on PostgreSQL. Retry batches
+    use nonblocking acquisition to avoid cross-contract deadlocks. Same-direction
+    signals take precedence if a recipient has several tracked messages for this asset.
     """
     if not targets:
         return {}
@@ -613,32 +588,8 @@ async def _existing_signal_deliveries(
             .order_by(TelegramDelivery.sent_at.desc(), TelegramDelivery.id.desc())
         )
     ).all()
-    from titan.db.models import ShortTermSignalSubscription
-    from titan.modules.short_term.interactive import ACTIVE_MONITOR_STATUSES, is_interactive
-
-    interactive_ids = list({prev.id for prev, _ in pairs if is_interactive(prev)})
-    live_subs: set[tuple[str, str]] = set()
-    if interactive_ids:
-        sub_rows = (
-            await session.execute(
-                select(ShortTermSignalSubscription.signal_id, ShortTermSignalSubscription.chat_id).where(
-                    ShortTermSignalSubscription.signal_id.in_(interactive_ids),
-                    or_(
-                        (ShortTermSignalSubscription.decision == "ENTERED")
-                        & (ShortTermSignalSubscription.monitor_status.in_(ACTIVE_MONITOR_STATUSES)),
-                        (ShortTermSignalSubscription.decision == "AWAITING")
-                        & (ShortTermSignalSubscription.decision_deadline > now),
-                    ),
-                )
-            )
-        ).all()
-        live_subs = {(row[0], row[1]) for row in sub_rows}
     result: dict[int, tuple[ShortTermSignal, TelegramDelivery]] = {}
     for previous, delivery in pairs:
-        if is_interactive(previous) and (previous.id, delivery.chat_id) not in live_subs:
-            # Skipped, timed-out, too-late, or closed user subscriptions must neither
-            # suppress fresh same-direction signals nor emit false opposite warnings.
-            continue
         chat = int(delivery.chat_id)
         current = result.get(chat)
         if current is None or (
@@ -648,35 +599,7 @@ async def _existing_signal_deliveries(
     return result
 
 
-async def _send_opposite_warning(
-    session: AsyncSession,
-    settings: Settings,
-    signal: ShortTermSignal,
-    previous: ShortTermSignal,
-    delivery: TelegramDelivery,
-    symbol: str,
-) -> dict[str, Any]:
-    chat_id = int(delivery.chat_id)
-    direction = "لانگ" if signal.direction == "LONG" else "شورت"
-    original = "لانگ" if previous.direction == "LONG" else "شورت"
-    text = (
-        "<b>⚠️ حواست به تغییر شرایط باشه</b>\n\n"
-        f"برای {symbol_fa(symbol)} نشونه {direction} توی تایم‌فریم {timeframe_fa(signal.timeframe)} "
-        f"برخلاف سیگنال {original} قبلی دیده شد.\n"
-        "این سیگنال ورود جدید نیست؛ سیگنال قبلی جداگونه پیگیری می‌شه."
-    )
-    return await _deliver(
-        session,
-        settings,
-        dedupe_key=f"short-term-warning:{previous.id}:{signal.direction}",
-        message_type="SHORT_TERM_WARNING",
-        text=text,
-        payload={"signal_id": signal.id, "original_signal_id": previous.id, "direction": signal.direction},
-        chat_ids=[chat_id],
-        reply_to_by_chat=(
-            {chat_id: int(delivery.telegram_message_id)} if delivery.telegram_message_id else None
-        ),
-    )
+
 
 
 async def notify_short_term_signal(
@@ -684,33 +607,15 @@ async def notify_short_term_signal(
     settings: Settings,
     signal_id: str,
 ) -> dict[str, Any]:
+    """Send one validated Sniper signal. Non-Sniper rows are never sent (engine retired)."""
     row = await session.get(ShortTermSignal, signal_id)
     if row is None:
         return {"status": "NOT_FOUND"}
+    if not _is_sniper(row):
+        return {"status": "FILTERED", "reason": "short_term_engine_retired"}
     expires = row.expires_at.replace(tzinfo=UTC) if row.expires_at.tzinfo is None else row.expires_at
     if row.status != "NEW" or datetime.now(tz=UTC) >= expires:
         return {"status": "FILTERED", "reason": "entry_opportunity_expired_or_not_new"}
-    from titan.modules.short_term.interactive import (
-        aware,
-        decision_deadline,
-        ensure_subscriptions,
-        is_interactive,
-        offer_text,
-        signal_keyboard,
-    )
-
-    interactive = is_interactive(row)
-    first_offered_at = datetime.now(tz=UTC)
-    markup: dict[str, Any] | None = None
-    if interactive:
-        offered_raw = (row.context or {}).get("first_offered_at")
-        if isinstance(offered_raw, str):
-            first_offered_at = aware(datetime.fromisoformat(offered_raw))
-        row.context = {**(row.context or {}), "first_offered_at": first_offered_at.isoformat()}
-        deadline = decision_deadline(row, first_offered_at, settings.short_term_decision_timeout_minutes)
-        if datetime.now(tz=UTC) >= deadline:
-            return {"status": "FILTERED", "reason": "decision_window_elapsed"}
-        markup = signal_keyboard(row.id)
     contract = await session.get(Contract, row.contract_id)
     if contract is None:
         return {"status": "NOT_FOUND"}
@@ -718,21 +623,17 @@ async def notify_short_term_signal(
     category = categories["TRADE_SIGNALS"]
     if not category.enabled:
         return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
-    cost_estimate = None
-    if _is_sniper(row):
-        now = datetime.now(tz=UTC)
-        rejection = _sniper_delivery_rejection(row, now)
-        if rejection is not None:
-            return {"status": "FILTERED", "reason": rejection}
-        from titan.modules.notifications.sniper_delivery_cost import check_costs
+    now = datetime.now(tz=UTC)
+    rejection = _sniper_delivery_rejection(row, now)
+    if rejection is not None:
+        return {"status": "FILTERED", "reason": rejection}
+    from titan.modules.notifications.sniper_delivery_cost import check_costs
 
-        rejection, cost_estimate = await check_costs(session, row, now)
-        if rejection is not None:
-            return {"status": "FILTERED", "reason": rejection}
-        if cost_estimate is None:
-            return {"status": "FILTERED", "reason": "sniper_cost_input_missing"}
-    elif float(row.score) < float(category.min_score):
-        return {"status": "FILTERED", "reason": "score"}
+    rejection, cost_estimate = await check_costs(session, row, now)
+    if rejection is not None:
+        return {"status": "FILTERED", "reason": rejection}
+    if cost_estimate is None:
+        return {"status": "FILTERED", "reason": "sniper_cost_input_missing"}
     if category.timeframes and row.timeframe not in category.timeframes:
         return {"status": "FILTERED", "reason": "timeframe"}
     if category.stages and row.status not in category.stages:
@@ -742,31 +643,20 @@ async def notify_short_term_signal(
     assert existing is not None  # blocking acquisition
     new_targets: list[int] = []
     suppressed: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
     for chat_id in targets:
         previous_delivery = existing.get(chat_id)
         if previous_delivery is None:
             new_targets.append(chat_id)
             continue
-        previous, delivery = previous_delivery
-        if previous.direction == row.direction:
-            suppressed.append({"chat_id": chat_id, "status": "SUPPRESSED_DUPLICATE"})
-        else:
-            warnings.append(
-                await _send_opposite_warning(session, settings, row, previous, delivery, contract.symbol)
-            )
-            suppressed.append({"chat_id": chat_id, "status": "OPPOSITE_WARNING"})
+        previous, _delivery = previous_delivery
+        status = "SUPPRESSED_DUPLICATE" if previous.direction == row.direction else "SUPPRESSED_OPPOSITE"
+        suppressed.append({"chat_id": chat_id, "status": status})
     base_text = _short_term_text(
         row,
         contract.symbol,
         contract.tick_size,
-        estimated_rr=cost_estimate.rr if cost_estimate is not None else None,
+        estimated_rr=cost_estimate.rr,
     )
-    if interactive:
-        base_text = offer_text(
-            base_text,
-            decision_deadline(row, first_offered_at, settings.short_term_decision_timeout_minutes),
-        )
     result: dict[str, Any] = (
         await _deliver(
             session,
@@ -781,28 +671,17 @@ async def notify_short_term_signal(
                 "timeframe": row.timeframe,
                 "setup": row.setup,
                 "score": float(row.score),
-                **(
-                    {
-                        "rr_cost_estimate": str(cost_estimate.rr),
-                        "spread_at_decision": str(cost_estimate.spread),
-                        "funding_budget_24h": str(cost_estimate.funding_budget),
-                        "funding_period_hours": cost_estimate.funding_period_hours,
-                    }
-                    if cost_estimate is not None
-                    else {}
-                ),
+                "rr_cost_estimate": str(cost_estimate.rr),
+                "spread_at_decision": str(cost_estimate.spread),
+                "funding_budget_24h": str(cost_estimate.funding_budget),
+                "funding_period_hours": cost_estimate.funding_period_hours,
             },
             chat_ids=new_targets,
-            reply_markup=markup,
         )
         if new_targets
         else {"status": "PROCESSED", "deliveries": []}
     )
     result.setdefault("deliveries", []).extend(suppressed)
-    result["warnings"] = warnings
-    if interactive and any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
-        await session.flush()
-        await ensure_subscriptions(session, settings, row, targets, first_offered_at=first_offered_at)
     if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
         sent_rows = (
             await session.scalars(
@@ -821,77 +700,10 @@ async def notify_short_term_signal(
     return result
 
 
-def _short_term_outcome_text(row: ShortTermSignal, contract: Contract, status: str) -> str:
-    prices = {"TP1_HIT": row.tp1, "TP2_HIT": row.tp2, "TP3_HIT": row.tp3, "STOPPED": row.stop_loss}
-    return signal_outcome(
-        direction=row.direction,
-        symbol=contract.symbol,
-        event=status,
-        exit_price=prices.get(status),
-        timeframe=row.timeframe,
-        tick_size=contract.tick_size,
-        uncertain_entry=(
-            bool((row.context or {}).get("lifecycle_uncertain_entry"))
-            or "lifecycle_checkpoint_v1" not in (row.context or {})
-        ),
-    )
 
 
-async def notify_short_term_transition(
-    session: AsyncSession,
-    settings: Settings,
-    *,
-    signal_id: str,
-    previous_status: str,
-    status: str,
-) -> dict[str, Any]:
-    allowed = {"ACTIVE", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "EXPIRED", "INVALIDATED"}
-    if status not in allowed:
-        return {"status": "IGNORED", "reason": "non-notifiable lifecycle transition"}
-    row = await session.get(ShortTermSignal, signal_id)
-    if row is None:
-        return {"status": "NOT_FOUND"}
-    contract = await session.get(Contract, row.contract_id)
-    if contract is None:
-        return {"status": "NOT_FOUND"}
-    category = await session.scalar(
-        select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
-    )
-    if category is not None and not category.enabled:
-        return {"status": "DISABLED", "category": "TRADE_SIGNALS"}
-    origin_rows = (
-        await session.scalars(
-            select(TelegramDelivery).where(
-                TelegramDelivery.dedupe_key.like(f"short-term:{row.id}:%"),
-                TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
-                TelegramDelivery.status == "SENT",
-            )
-        )
-    ).all()
-    targets = (
-        list(category.chat_ids or settings.telegram_chat_ids)
-        if category is not None
-        else list(settings.telegram_chat_ids)
-    )
-    reply_map = _origin_reply_map(origin_rows, targets)
-    if not reply_map:
-        return {"status": "ORIGINAL_MESSAGE_NOT_FOUND"}
-    targets = list(reply_map)
-    return await _deliver(
-        session,
-        settings,
-        dedupe_key=f"short-term-event:{row.id}:{status}",
-        message_type="SHORT_TERM_OUTCOME",
-        text=_short_term_outcome_text(row, contract, status),
-        payload={
-            "signal_id": row.id,
-            "symbol": contract.symbol,
-            "previous_status": previous_status,
-            "status": status,
-        },
-        chat_ids=targets,
-        reply_to_by_chat=_origin_reply_map(origin_rows, targets),
-    )
+
+
 
 
 HUNTER_BASIS_FA = {
@@ -1255,6 +1067,10 @@ async def retry_failed_deliveries(
             delivery.status = "CANCELLED"
             delivery.error = "Floor market engine retired"
             continue
+        if delivery.message_type in RETIRED_SHORT_TERM_TYPES:
+            delivery.status = "CANCELLED"
+            delivery.error = "Short-term engine retired"
+            continue
         signal: ShortTermSignal | None = None
         category_name = DELIVERY_CATEGORIES.get(delivery.message_type)
         if category_name is not None:
@@ -1266,181 +1082,60 @@ async def retry_failed_deliveries(
                 delivery.error = "Notification category disabled"
                 continue
         if delivery.message_type == "SHORT_TERM_SIGNAL":
-            from titan.db.models import ShortTermSignalSubscription
-            from titan.modules.short_term.interactive import (
-                ACTIVE_MONITOR_STATUSES,
-                aware,
-                decision_deadline,
-                is_interactive,
-            )
-
             signal_id = (delivery.payload or {}).get("signal_id")
             signal = await session.get(ShortTermSignal, signal_id) if signal_id else None
             expires = signal.expires_at if signal else None
             if expires is not None and expires.tzinfo is None:
                 expires = expires.replace(tzinfo=UTC)
             now_utc = datetime.now(tz=UTC)
-            interactive_retry = signal is not None and is_interactive(signal)
             if signal is None or expires is None or now_utc >= expires:
                 delivery.status = "CANCELLED"
                 delivery.error = "Entry opportunity expired or no longer new"
                 continue
-            if interactive_retry:
-                assert signal is not None
-                sub = await session.get(ShortTermSignalSubscription, (signal.id, str(delivery.chat_id)))
-                if sub is not None and sub.decision != "AWAITING":
-                    delivery.status = "CANCELLED"
-                    delivery.error = "User already decided on this signal"
-                    continue
-                offered_raw = (signal.context or {}).get("first_offered_at")
-                offered = (
-                    aware(datetime.fromisoformat(offered_raw))
-                    if isinstance(offered_raw, str)
-                    else delivery.created_at.replace(tzinfo=UTC)
-                )
-                if now_utc >= decision_deadline(
-                    signal, offered, settings.short_term_decision_timeout_minutes
-                ):
-                    delivery.status = "CANCELLED"
-                    delivery.error = "15-minute decision window elapsed"
-                    if sub is not None and sub.decision == "AWAITING":
-                        sub.decision = "EXPIRED_TIMEOUT"
-                        sub.decision_at = now_utc
-                    continue
-                if signal.status not in {"NEW", *ACTIVE_MONITOR_STATUSES}:
-                    delivery.status = "CANCELLED"
-                    delivery.error = "Signal already closed before retry"
-                    continue
-            elif signal.status != "NEW":
+            if not _is_sniper(signal):
+                delivery.status = "CANCELLED"
+                delivery.error = "Short-term engine retired"
+                continue
+            if signal.status != "NEW":
                 delivery.status = "CANCELLED"
                 delivery.error = "Entry opportunity expired or no longer new"
                 continue
-            if _is_sniper(signal):
-                rejection = _sniper_delivery_rejection(signal, now_utc)
-                if rejection is None:
-                    from titan.modules.notifications.sniper_delivery_cost import check_costs
+            rejection = _sniper_delivery_rejection(signal, now_utc)
+            if rejection is None:
+                from titan.modules.notifications.sniper_delivery_cost import check_costs
 
-                    rejection, estimate = await check_costs(session, signal, now_utc)
-                else:
-                    estimate = None
-                if rejection is not None or estimate is None:
-                    delivery.status = "CANCELLED"
-                    delivery.error = rejection or "sniper_cost_input_missing"
-                    continue
-                contract = await session.get(Contract, signal.contract_id)
-                if contract is None:
-                    delivery.status = "CANCELLED"
-                    delivery.error = "sniper_contract_missing"
-                    continue
-                delivery.payload = {
-                    **(delivery.payload or {}),
-                    "_text": _short_term_text(
-                        signal, contract.symbol, contract.tick_size, estimated_rr=estimate.rr
-                    ),
-                    "rr_cost_estimate": str(estimate.rr),
-                    "spread_at_decision": str(estimate.spread),
-                    "funding_budget_24h": str(estimate.funding_budget),
-                    "funding_period_hours": estimate.funding_period_hours,
-                }
+                rejection, estimate = await check_costs(session, signal, now_utc)
+            else:
+                estimate = None
+            if rejection is not None or estimate is None:
+                delivery.status = "CANCELLED"
+                delivery.error = rejection or "sniper_cost_input_missing"
+                continue
+            contract = await session.get(Contract, signal.contract_id)
+            if contract is None:
+                delivery.status = "CANCELLED"
+                delivery.error = "sniper_contract_missing"
+                continue
+            delivery.payload = {
+                **(delivery.payload or {}),
+                "_text": _short_term_text(
+                    signal, contract.symbol, contract.tick_size, estimated_rr=estimate.rr
+                ),
+                "rr_cost_estimate": str(estimate.rr),
+                "spread_at_decision": str(estimate.spread),
+                "funding_budget_24h": str(estimate.funding_budget),
+                "funding_period_hours": estimate.funding_period_hours,
+            }
             existing = await _existing_signal_deliveries(session, signal, [int(delivery.chat_id)], wait=False)
             if existing is None:
                 continue  # another transaction owns this contract; retry on the next run
             prior = existing.get(int(delivery.chat_id))
             if prior is not None:
-                previous, original = prior
-                if previous.direction != signal.direction:
-                    contract = await session.get(Contract, signal.contract_id)
-                    if contract is not None:
-                        await _send_opposite_warning(
-                            session, settings, signal, previous, original, contract.symbol
-                        )
                 delivery.status = "CANCELLED"
                 delivery.error = "Existing tracked signal for this asset and recipient"
                 continue
-        if delivery.message_type == "SHORT_TERM_WARNING":
-            parent_id = (delivery.payload or {}).get("original_signal_id")
-            new_id = (delivery.payload or {}).get("signal_id")
-            parent = await session.get(ShortTermSignal, parent_id) if parent_id else None
-            candidate = await session.get(ShortTermSignal, new_id) if new_id else None
-            category = await session.scalar(
-                select(NotificationSetting).where(NotificationSetting.category == "TRADE_SIGNALS")
-            )
-            if (
-                parent is None
-                or parent.status not in {"NEW", "ACTIVE", "TP1_HIT", "TP2_HIT"}
-                or candidate is None
-                or candidate.status != "NEW"
-                or (category is not None and not category.enabled)
-            ):
-                delivery.status = "CANCELLED"
-                delivery.error = "Warning is no longer applicable"
-                continue
-            parent_deadline = (
-                parent.expires_at.replace(tzinfo=UTC)
-                if parent.expires_at.tzinfo is None
-                else parent.expires_at
-            )
-            candidate_deadline = (
-                candidate.expires_at.replace(tzinfo=UTC)
-                if candidate.expires_at.tzinfo is None
-                else candidate.expires_at
-            )
-            if (parent.status == "NEW" and datetime.now(tz=UTC) >= parent_deadline) or datetime.now(
-                tz=UTC
-            ) >= candidate_deadline:
-                delivery.status = "CANCELLED"
-                delivery.error = "Warning entry window expired"
-                continue
         text = (delivery.payload or {}).get("_text")
         reply_to = (delivery.payload or {}).get("reply_to_message_id")
-        if delivery.message_type == "SHORT_TERM_INTERACTIVE_OUTCOME":
-            payload = delivery.payload or {}
-            outcome_id = payload.get("signal_id")
-            origin = await session.scalar(
-                select(TelegramDelivery).where(
-                    TelegramDelivery.dedupe_key == f"short-term:{outcome_id}:{delivery.chat_id}",
-                    TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
-                    TelegramDelivery.status == "SENT",
-                )
-            )
-            if (
-                origin is None
-                or not origin.telegram_message_id
-                or reply_to is None
-                or str(reply_to) != origin.telegram_message_id
-            ):
-                delivery.status = "CANCELLED"
-                delivery.error = "Original interactive reply target unavailable"
-                continue
-        if delivery.message_type == "SHORT_TERM_OUTCOME":
-            payload = delivery.payload or {}
-            outcome_id = payload.get("signal_id")
-            outcome_signal = await session.get(ShortTermSignal, outcome_id) if outcome_id else None
-            status = payload.get("status")
-            valid_statuses = {"ACTIVE", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "EXPIRED", "INVALIDATED"}
-            origin = await session.scalar(
-                select(TelegramDelivery).where(
-                    TelegramDelivery.dedupe_key == f"short-term:{outcome_id}:{delivery.chat_id}",
-                    TelegramDelivery.message_type == "SHORT_TERM_SIGNAL",
-                    TelegramDelivery.status == "SENT",
-                )
-            )
-            contract = await session.get(Contract, outcome_signal.contract_id) if outcome_signal else None
-            if (
-                outcome_signal is None
-                or contract is None
-                or status not in valid_statuses
-                or origin is None
-                or not origin.telegram_message_id
-                or reply_to is None
-                or str(reply_to) != origin.telegram_message_id
-            ):
-                delivery.status = "CANCELLED"
-                delivery.error = "Original reply target or outcome unavailable"
-                continue
-            # Stored retry text can predate uncertainty fixes. Rebuild it from
-            # the current signal instead of resending a misleading old claim.
-            text = _short_term_outcome_text(outcome_signal, contract, status)
         if not text:
             continue
         base_key = delivery.dedupe_key.rsplit(":", 1)[0]
@@ -1454,11 +1149,9 @@ async def retry_failed_deliveries(
             "chat_ids": [int(delivery.chat_id)],
             "reply_to_by_chat": ({int(delivery.chat_id): int(reply_to)} if reply_to is not None else None),
         }
-        # Persist all earlier loop mutations (CANCELLED / subscription expiry) and release
-        # every FOR UPDATE + advisory lock before entering _deliver's Telegram HTTP call.
+        # Persist earlier loop mutations and release row locks before the Telegram HTTP call.
         await session.commit()
         result = await _deliver(session, settings, **deliver_kwargs)  # type: ignore[arg-type]
-        # Commit each item immediately so a later item's rollback never loses a SENT receipt.
         await session.commit()
         attempted += 1
         delivered = sum(1 for item in result.get("deliveries", []) if item.get("status") == "SENT")
@@ -1469,26 +1162,7 @@ async def retry_failed_deliveries(
             if sent_signal is not None and sent_delivery is not None:
                 if sent_signal.notified_at is None:
                     sent_signal.notified_at = sent_delivery.sent_at or datetime.now(tz=UTC)
-                from titan.modules.short_term.interactive import ensure_subscriptions, is_interactive
-
-                if is_interactive(sent_signal):
-                    offered_raw = (sent_signal.context or {}).get("first_offered_at")
-                    created = sent_delivery.created_at
-                    created_utc = created.replace(tzinfo=UTC) if created.tzinfo is None else created
-                    offered = (
-                        aware(datetime.fromisoformat(offered_raw))
-                        if isinstance(offered_raw, str)
-                        else created_utc
-                    )
-                    await session.flush()
-                    await ensure_subscriptions(
-                        session,
-                        settings,
-                        sent_signal,
-                        [int(sent_delivery.chat_id)],
-                        first_offered_at=offered,
-                    )
-                    await session.commit()
+                await session.commit()
         if attempted >= limit:
             break
     await session.commit()
@@ -1508,7 +1182,6 @@ __all__ = [
     "notification_dict",
     "notify_atl_alert",
     "notify_short_term_signal",
-    "notify_short_term_transition",
     "notify_signal",
     "notify_trade_event",
     "retry_failed_deliveries",

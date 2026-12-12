@@ -44,8 +44,6 @@
 | `TITAN_HUNTER_DECISION_TIMEOUT_MINUTES` | `15` (پیش‌فرض کد) | پس از این مدت بی‌پاسخ، پیام تصمیم خودکار حذف می‌شود (ثبت `TIMEOUT`) |
 | `TITAN_HUNTER_TELEGRAM_ENABLED` | `true` | ارسال سیگنال Hunter به تلگرام |
 | `TITAN_ATL_NOTIFY_STEP_PCT` | `2` | گام اعلان ATL (درصد) |
-| `TITAN_SHORT_TERM_DECISION_TIMEOUT_MINUTES` | `15` (پیش‌فرض کد) | مهلت تصمیم برای سیگنال کوتاه‌مدت |
-| `TITAN_SHORT_TERM_ENTRY_SLIPPAGE_TOLERANCE_BPS` | `50` | تحمل لغزش قیمت ورود (بیس‌پوینت) |
 | `TITAN_TRADING_ENABLED` | `false` | **معامله‌ی واقعی خاموش** |
 | `TITAN_LEGACY_SIGNALS_ENABLED` | `false` | موتور قدیمی سیگنال خاموش |
 | `TITAN_TELEGRAM_CHAT_IDS` / `ADMIN_CHAT_IDS` | (مالک) | گیرندگان؛ مقادیر در `.env` است و در این سند نیست |
@@ -199,3 +197,11 @@ n=662، و **هر سه بخش** train/val/oos مثبت با PF>1 → حکم `STA
 - `/etc/cron.d/titan-revalidate-monthly`: روز اول هر ماه ۰۴:۳۰ UTC، `live-gated` روی ۶۰ روز اخیر
   (حداکثر پنجرهٔ موجود در DB)، خروجی: `/opt/titan/data/research/revalidate-monthly-live-gated.md`.
 - این گزارش فقط فایل است؛ اعلان تلگرام نمی‌دهد.
+
+## ۱۵. حذف موتور کوتاه‌مدت و شکار روز (مرحله ۲)
+
+- موتور کوتاه‌مدت (`modules/short_term`)، شکار روز (`modules/dayhunt`)، صف رویدادهای چرخه عمر، دستورهای `/short`، `/short_toggle`، `/scan` و دکمه‌های مربوط حذف شدند.
+- تنها مسیر سیگنال زنده اسنایپر است (`titan.modules.sniper.scanner`، job `sniper-signals`، دستور CLI `sniper-scan`). طبق سیاست فعلی با `TITAN_LEGACY_SIGNALS_ENABLED=false` این اسکن رد می‌شود.
+- ۱۶ سیگنال باز کوتاه‌مدت به‌صورت ردیف در `short_term_signals` باقی مانده و ارسال آن‌ها متوقف است. جدول‌ها و داده‌های تاریخی حذف نشده‌اند.
+- تنظیمات `TITAN_SHORT_TERM_INTERACTIVE_GATE_ENABLED`، `TITAN_SHORT_TERM_DECISION_TIMEOUT_MINUTES`، `TITAN_SHORT_TERM_ENTRY_SLIPPAGE_TOLERANCE_BPS` و `TITAN_DAY_HUNT_SCAN_INTERVAL_SECONDS` دیگر استفاده نمی‌شوند.
+- پیام‌های نتیجه (`SHORT_TERM_OUTCOME`) و هشدار مخالف جهت (`SHORT_TERM_WARNING`) دیگر ارسال نمی‌شوند.

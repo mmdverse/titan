@@ -1,0 +1,333 @@
+"""Sniper scan: universe → closed-candle frames → Sniper candidates → persisted signals → Telegram.
+
+This is the only live signal producer after the short-term engine and Day Hunt were
+removed. Persisted rows reuse the ``short_term_signals`` table (sniper rows carry
+``context.engine == "sniper"``). Only validated (setup, direction, timeframe) slices
+can produce a candidate; everything else is suppressed and silent.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import pandas as pd
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from titan.core.config import Settings
+from titan.db.models import Contract, MarketTicker, ShortTermSettings, ShortTermSignal
+from titan.db.session import Database
+from titan.exchange.toobit.client import INTERVAL_MS
+from titan.modules.market_data.collector import candles_to_frame, recent_candles
+from titan.modules.market_data.validation import validate_candles
+from titan.modules.sniper.live import (
+    SHORT_TERM_TIMEFRAMES,
+    SniperCandidate,
+    evaluate_sniper_candidates,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _decimal(value: Any) -> Decimal:
+    return Decimal(str(round(float(value), 12)))
+
+
+async def get_sniper_settings(session: AsyncSession) -> ShortTermSettings:
+    """Return the single sniper settings row (created with defaults on first use)."""
+    row = await session.scalar(select(ShortTermSettings).order_by(ShortTermSettings.id).limit(1))
+    if row is None:
+        row = ShortTermSettings(
+            id=1,
+            enabled=True,
+            min_score=68,
+            min_risk_reward=1.5,
+            timeframes=list(SHORT_TERM_TIMEFRAMES),
+            cooldown_minutes=30,
+            max_signals_per_scan=25,
+            max_spread_bps=30,
+            min_quote_volume_24h=100_000,
+        )
+        session.add(row)
+        await session.flush()
+    return row
+
+
+async def _latest_tickers(session: AsyncSession) -> dict[int, MarketTicker]:
+    from titan.modules.market_data.queries import latest_tickers_by_contract
+
+    return await latest_tickers_by_contract(session)
+
+
+async def select_signal_universe(
+    session: AsyncSession, *, limit: int
+) -> list[tuple[Contract, MarketTicker | None]]:
+    """Select liquid crypto perpetuals without using Core/Watchlist membership."""
+    contracts = (
+        await session.scalars(
+            select(Contract).where(
+                Contract.is_active.is_(True),
+                Contract.is_crypto.is_(True),
+                Contract.contract_type == "PERPETUAL",
+            )
+        )
+    ).all()
+    tickers = await _latest_tickers(session)
+
+    def volume(contract: Contract) -> float:
+        ticker = tickers.get(contract.id)
+        return float(ticker.quote_volume_24h or 0) if ticker is not None else -1.0
+
+    ordered = sorted(contracts, key=lambda item: (-volume(item), item.symbol))
+    return [(contract, tickers.get(contract.id)) for contract in ordered[: max(1, limit)]]
+
+
+def _load_frame(
+    candles: list[Any], timeframe: str, *, now: datetime, min_bars: int = 210
+) -> tuple[pd.DataFrame | None, dict[str, Any]]:
+    validation = validate_candles(candles, timeframe, now=now)
+    health = {
+        "timeframe": timeframe,
+        "status": validation.status,
+        "score": validation.score,
+        "bars": validation.valid_count,
+        "missing": validation.missing_bar_count,
+    }
+    if not validation.is_usable or validation.valid_count < min_bars or validation.score < 85:
+        health["usable"] = False
+        return None, health
+    frame = candles_to_frame(validation.candles)
+    if frame.empty:
+        health["usable"] = False
+        return None, health
+    last_open = frame.index[-1].to_pydatetime()
+    if last_open.tzinfo is None:
+        last_open = last_open.replace(tzinfo=UTC)
+    last_close = last_open + timedelta(milliseconds=INTERVAL_MS[timeframe])
+    allowed = max(timedelta(minutes=3), timedelta(milliseconds=INTERVAL_MS[timeframe] * 2))
+    if now - last_close > allowed:
+        health["usable"] = False
+        health["reason"] = "STALE_CLOSED_CANDLES"
+        return None, health
+    health["usable"] = True
+    return frame, health
+
+
+async def _cooldown_active(
+    session: AsyncSession,
+    contract_id: int,
+    timeframe: str,
+    direction: str,
+    *,
+    now: datetime,
+    cooldown_minutes: int,
+) -> bool:
+    if cooldown_minutes <= 0:
+        return False
+    since = now - timedelta(minutes=cooldown_minutes)
+    existing = await session.scalar(
+        select(ShortTermSignal.id)
+        .where(
+            ShortTermSignal.contract_id == contract_id,
+            ShortTermSignal.timeframe == timeframe,
+            ShortTermSignal.direction == direction,
+            ShortTermSignal.created_at >= since,
+        )
+        .limit(1)
+    )
+    return existing is not None
+
+
+async def scan_contract_sniper(
+    session: AsyncSession,
+    contract: Contract,
+    settings_row: ShortTermSettings,
+    *,
+    now: datetime,
+    ticker: MarketTicker | None = None,
+    timeframes: tuple[str, ...] | None = None,
+    history_bars: int = 400,
+) -> dict[str, Any]:
+    selected = tuple(timeframes or tuple(settings_row.timeframes or SHORT_TERM_TIMEFRAMES))
+    invalid = set(selected) - set(SHORT_TERM_TIMEFRAMES)
+    if invalid:
+        raise ValueError(f"unsupported sniper timeframes: {sorted(invalid)}")
+    if ticker is not None:
+        if ticker.is_stale:
+            return {"symbol": contract.symbol, "status": "SKIPPED", "reason": "STALE_TICKER"}
+        if ticker.spread_bps is not None and float(ticker.spread_bps) > float(settings_row.max_spread_bps):
+            return {"symbol": contract.symbol, "status": "SKIPPED", "reason": "SPREAD_TOO_WIDE"}
+        if ticker.quote_volume_24h is not None and float(ticker.quote_volume_24h) < float(
+            settings_row.min_quote_volume_24h
+        ):
+            return {"symbol": contract.symbol, "status": "SKIPPED", "reason": "INSUFFICIENT_LIQUIDITY"}
+
+    # Structural context frames required by the Sniper Always-In gate.
+    context_timeframes = tuple(dict.fromkeys((*selected, "1h", "4h", "1d")))
+    frames: dict[str, pd.DataFrame] = {}
+    health: dict[str, Any] = {}
+    for timeframe in context_timeframes:
+        candles = await recent_candles(session, contract.id, timeframe, limit=history_bars, closed_only=True)
+        frame, frame_health = _load_frame(candles, timeframe, now=now)
+        health[timeframe] = frame_health
+        if frame is not None:
+            frames[timeframe] = frame
+    candidates, suppressed = evaluate_sniper_candidates(frames, timeframes=selected, now=now)
+    created: list[ShortTermSignal] = []
+    for candidate in candidates:
+        if await _cooldown_active(
+            session,
+            contract.id,
+            candidate.timeframe,
+            candidate.direction,
+            now=now,
+            cooldown_minutes=settings_row.cooldown_minutes,
+        ):
+            suppressed.append(
+                {
+                    "timeframe": candidate.timeframe,
+                    "setup": candidate.setup,
+                    "direction": candidate.direction,
+                    "reason": "COOLDOWN",
+                }
+            )
+            continue
+        row = await _persist_candidate(session, contract, candidate)
+        if row is not None:
+            await session.flush()
+            created.append(row)
+    await session.flush()
+    if suppressed:
+        logger.info(
+            "sniper_scan_suppressed",
+            extra={
+                "symbol": contract.symbol,
+                "suppressed": suppressed[:20],
+                "suppressed_count": len(suppressed),
+            },
+        )
+    return {
+        "symbol": contract.symbol,
+        "status": "SCANNED",
+        "timeframes_scanned": list(frames),
+        "health": health,
+        "candidates_suppressed": len(suppressed),
+        "suppressed": suppressed,
+        "signals_created": len(created),
+        "signal_ids": [row.id for row in created],
+    }
+
+
+async def _persist_candidate(
+    session: AsyncSession,
+    contract: Contract,
+    candidate: SniperCandidate,
+) -> ShortTermSignal | None:
+    dedupe = (
+        f"sniper:{contract.id}:{candidate.timeframe}:{candidate.direction}:"
+        f"{candidate.setup}:{candidate.signal_time.isoformat()}"
+    )
+    existing = await session.scalar(select(ShortTermSignal.id).where(ShortTermSignal.dedupe_key == dedupe))
+    if existing is not None:
+        return None
+    row = ShortTermSignal(
+        contract_id=contract.id,
+        setup=candidate.setup,
+        direction=candidate.direction,
+        timeframe=candidate.timeframe,
+        status="NEW",
+        score=_decimal(candidate.score),
+        entry_low=_decimal(candidate.entry_low),
+        entry_high=_decimal(candidate.entry_high),
+        stop_loss=_decimal(candidate.stop_loss),
+        tp1=_decimal(candidate.tp1),
+        tp2=_decimal(candidate.tp2),
+        tp3=_decimal(candidate.tp3),
+        risk_reward=_decimal(candidate.risk_reward),
+        signal_time=candidate.signal_time,
+        data_timestamp=candidate.signal_time,
+        expires_at=candidate.expires_at,
+        reasons=candidate.reasons,
+        indicators=candidate.indicators,
+        context=dict(candidate.context),
+        dedupe_key=dedupe,
+    )
+    session.add(row)
+    return row
+
+
+async def scan_sniper_market(
+    database: Database,
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    timeframes: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Scan the universe, persist validated Sniper signals, and send them to Telegram.
+
+    Live contract (owner order, 2026-12-07): only (setup, direction, timeframe)
+    slices with a VALIDATED verdict in ``sniper/validation.py`` can finalize a
+    signal; everything else is suppressed and silent. Validated signals are sent
+    immediately on creation; there is no send-rate budget and no selection
+    window — hours or weeks of silence between signals is correct behavior.
+    """
+    from titan.modules.notifications.telegram import notify_short_term_signal
+
+    now = now or datetime.now(tz=UTC)
+    async with database.session() as session:
+        settings_row = await get_sniper_settings(session)
+        if not settings_row.enabled:
+            return {"status": "DISABLED", "observed_at": now}
+        universe = await select_signal_universe(session, limit=settings.short_term_max_contracts)
+        all_ids: list[str] = []
+        reports: list[dict[str, Any]] = []
+        suppressed_total = 0
+        sent_results: list[dict[str, Any]] = []
+        for contract, ticker in universe:
+            try:
+                async with session.begin_nested():
+                    report = await scan_contract_sniper(
+                        session,
+                        contract,
+                        settings_row,
+                        now=now,
+                        ticker=ticker,
+                        timeframes=timeframes,
+                        history_bars=settings.short_term_history_bars,
+                    )
+            except Exception as exc:
+                report = {
+                    "symbol": contract.symbol,
+                    "status": "FAILED",
+                    "error": str(exc)[:500],
+                    "signals_created": 0,
+                    "signal_ids": [],
+                }
+            reports.append(report)
+            suppressed_total += int(report.get("candidates_suppressed") or 0)
+            new_ids = list(report.get("signal_ids", []))
+            all_ids.extend(new_ids)
+            if new_ids:
+                # Make validated signals durable before any network send.
+                await session.commit()
+                for signal_id in new_ids:
+                    try:
+                        sent_results.append(await notify_short_term_signal(session, settings, signal_id))
+                    except Exception:
+                        # One Telegram failure must not stop the rest of the scan.
+                        sent_results.append({"status": "DISPATCH_FAILED", "signal_id": signal_id})
+        return {
+            "status": "COMPLETED",
+            "observed_at": now,
+            "universe_candidates": len(universe),
+            "contracts_scanned": len(reports),
+            "failed_contracts": sum(1 for item in reports if item.get("status") == "FAILED"),
+            "signals_created": len(all_ids),
+            "signal_ids": all_ids,
+            "candidates_suppressed": suppressed_total,
+            "notifications": sent_results,
+            "reports": reports,
+        }

@@ -236,7 +236,7 @@ async def test_delivery_records_safe_telegram_response_class(settings, database)
                 session,
                 configured,
                 dedupe_key="debug-failure",
-                message_type="SHORT_TERM_OUTCOME",
+                message_type="TEST",
                 text="test",
                 payload={},
                 chat_ids=[12345],

@@ -155,7 +155,8 @@ async def test_scan_persists_only_validated_candidates(database, monkeypatch) ->
 
     from tests.unit.test_expanded_engines import _contract, _store_frame
     from titan.db.models import MarketCandle, ShortTermSignal
-    from titan.modules.short_term.service import get_short_term_settings, scan_contract_short_term
+    from titan.modules.sniper.scanner import get_sniper_settings as get_short_term_settings
+    from titan.modules.sniper.scanner import scan_contract_sniper as scan_contract_short_term
 
     now = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
 
