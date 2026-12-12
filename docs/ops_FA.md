@@ -108,8 +108,8 @@
 7. بررسی: `docker inspect -f '{{.Config.Image}} {{.State.Health.Status}}' titan-worker-1`
    باید `titan-worker:<sha> healthy` باشد.
 
-**Rollback:** تگ قبلی سالم را در `.env` برگردانید و `docker compose up -d worker` بزنید.
-ایمیج‌های قبلی روی سرور نگه داشته می‌شوند (`docker images titan-worker`).
+**Rollback:** commit قبلی سالم را build کنید (ایمیج قبلی روی سرور نگه داشته نمی‌شود) و تگ را در `.env` تنظیم کنید.
+سیاست نگهداری ایمیج (مالک، ۱۲ دسامبر): فقط ایمیج جاری نگه داشته می‌شود و rollback به ایمیج قدیمی‌تر لازم نیست؛ برای برگشت، commit قبلی را از GitHub دوباره build کنید. پس از هر دیپلوی ایمیج‌های قدیمی `titan-worker` را حذف کنید.
 
 ---
 
