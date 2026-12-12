@@ -207,6 +207,7 @@ def run(tf: str, vol_ratios: list[float], out_dir: str, max_bars: int,
             "gate_plan": funnel[vr].gate_plan,
             "gate_consumed": funnel[vr].gate_consumed,
             "gate_time": funnel[vr].gate_time,
+            "gate_zone": funnel[vr].gate_zone,
             "unfilled": funnel[vr].unfilled,
         }
         report["run"] = {"tf": tf, "vol_ratio_min": vr, "symbols": n_syms,

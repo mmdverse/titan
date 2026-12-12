@@ -27,6 +27,7 @@ from titan.hunter.trigger.risk import (
     MAX_MOVE_CONSUMED,
     MIN_NET_RR,
     cost_pct,
+    executable_zone,
     plan_trade,
 )
 
@@ -121,16 +122,10 @@ class SignalRecord:
                 else (self.entry - self.partial_price)
             )
             leg2 = (
-                (self.exit_price - self.entry)
-                if self.direction == "up"
-                else (self.entry - self.exit_price)
+                (self.exit_price - self.entry) if self.direction == "up" else (self.entry - self.exit_price)
             )
             return (0.5 * leg1 + 0.5 * leg2) / risk
-        gross = (
-            (self.exit_price - self.entry)
-            if self.direction == "up"
-            else (self.entry - self.exit_price)
-        )
+        gross = (self.exit_price - self.entry) if self.direction == "up" else (self.entry - self.exit_price)
         return gross / risk
 
     @property
@@ -157,18 +152,34 @@ class ReplayResult:
     gate_plan: int = 0
     gate_consumed: int = 0
     gate_time: int = 0  # passed every gate but decision time is skipped (quality)
+    gate_zone: int = 0  # executable entry zone invalid (too wide / stop or target inside)
 
     def add_funnel(self, other: ReplayResult) -> None:
-        for name in ("gate_moving", "gate_pressure", "gate_pa", "gate_evidence",
-                     "gate_drift", "gate_plan", "gate_consumed", "gate_time",
-                     "unfilled", "bars"):
+        for name in (
+            "gate_moving",
+            "gate_pressure",
+            "gate_pa",
+            "gate_evidence",
+            "gate_drift",
+            "gate_plan",
+            "gate_zone",
+            "gate_consumed",
+            "gate_time",
+            "unfilled",
+            "bars",
+        ):
             setattr(self, name, getattr(self, name) + getattr(other, name))
 
 
 def _tf_minutes(tf: str) -> float:
     return {
-        "5m": 5.0, "15m": 15.0, "30m": 30.0,
-        "1h": 60.0, "4h": 240.0, "12h": 720.0, "1d": 1440.0,
+        "5m": 5.0,
+        "15m": 15.0,
+        "30m": 30.0,
+        "1h": 60.0,
+        "4h": 240.0,
+        "12h": 720.0,
+        "1d": 1440.0,
     }.get(tf, 5.0)
 
 
@@ -192,9 +203,7 @@ def _features_at(candles: list[Candle], i: int) -> tuple[dict[str, float], float
         close_48_back=window[-49].close if len(window) >= 49 else 0.0,
     )
     try:
-        feats = compute_context_features(
-            [c.volume for c in pre], stats, price=candles[i].close
-        )
+        feats = compute_context_features([c.volume for c in pre], stats, price=candles[i].close)
     except ValueError:
         return None
     feats["high_window"] = stats.high_window
@@ -274,9 +283,7 @@ def replay_symbol(
         for direction in ("up", "down"):
             if direction in active:
                 continue
-            assess = evaluate_direction(
-                direction, feats, vol_ratio_min=config.vol_ratio_min
-            )
+            assess = evaluate_direction(direction, feats, vol_ratio_min=config.vol_ratio_min)
             if assess.readiness >= config.min_readiness:
                 ep = EpisodeRecord(
                     direction=direction,
@@ -310,18 +317,14 @@ def replay_symbol(
             if pressure < config.pressure_min:
                 continue
             result.gate_pressure += 1
-            pa_bars = [
-                (c.open, c.high, c.low, c.close)
-                for c in candles[max(0, i - PA_BAR_LOOKBACK) : i + 1]
-            ]
+            pa_bars = [(c.open, c.high, c.low, c.close) for c in candles[max(0, i - PA_BAR_LOOKBACK) : i + 1]]
             try:
                 pa = analyze_price_action(pa_bars, direction)
             except ValueError:
                 continue
             result.gate_pa += 1
-            contradicts = (
-                (direction == "up" and pa.trend_state == "TREND_DOWN")
-                or (direction == "down" and pa.trend_state == "TREND_UP")
+            contradicts = (direction == "up" and pa.trend_state == "TREND_DOWN") or (
+                direction == "down" and pa.trend_state == "TREND_UP"
             )
             if contradicts or (not pa.confirmed and not config.allow_momentum):
                 continue
@@ -331,18 +334,14 @@ def replay_symbol(
                 k2 = bisect_right(ref_times, bar.open_ms - 24 * 3600 * 1000) - 1
                 if k >= 0 and k2 >= 0 and ref_closes[k2] > 0:
                     ret24 = (ref_closes[k] / ref_closes[k2] - 1.0) * 100.0
-                    if (direction == "up" and ret24 < 0.0) or (
-                        direction == "down" and ret24 > 0.0
-                    ):
+                    if (direction == "up" and ret24 < 0.0) or (direction == "down" and ret24 > 0.0):
                         continue
             result.gate_evidence += 1
             retest = config.entry_style == "retest" and pa.confirmed and bool(pa.retest_ref)
             if retest:
                 entry_ref = float(pa.retest_ref)
                 # a resting limit: the close must stay on the trade's side of the zone
-                if (direction == "up" and price <= entry_ref) or (
-                    direction == "down" and price >= entry_ref
-                ):
+                if (direction == "up" and price <= entry_ref) or (direction == "down" and price >= entry_ref):
                     continue
             elif pa.confirmed and pa.confirmation_extreme:
                 entry_ref = pa.confirmation_extreme
@@ -373,14 +372,23 @@ def replay_symbol(
             if plan is None or plan.net_rr < config.min_net_rr:
                 continue
             result.gate_plan += 1
+            # same executable-zone rule as the live engine (parity)
+            zone = executable_zone(
+                direction=direction,
+                entry_ref=entry_ref,
+                price=price,
+                plan_sl=plan.sl,
+                plan_tp=plan.tp,
+            )
+            if not zone.valid:
+                result.gate_zone += 1
+                continue
             total = abs(plan.tp - ep.predicted_price)
             consumed = abs(price - ep.predicted_price) / total if total > 0 else 1.0
             if consumed > MAX_MOVE_CONSUMED:
                 continue
             result.gate_consumed += 1
-            if not passes_time_gate(
-                candles[i].open_ms, config.skip_hours_utc, config.skip_weekdays_utc
-            ):
+            if not passes_time_gate(candles[i].open_ms, config.skip_hours_utc, config.skip_weekdays_utc):
                 result.gate_time += 1
                 continue
             signal = SignalRecord(

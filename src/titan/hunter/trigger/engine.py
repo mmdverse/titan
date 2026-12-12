@@ -15,7 +15,9 @@ from titan.hunter.trigger.risk import (
     MAX_ENTRY_DRIFT_PCT,
     MAX_MOVE_CONSUMED,
     MIN_NET_RR,
+    EntryZone,
     TradePlan,
+    executable_zone,
     plan_trade,
 )
 
@@ -54,6 +56,7 @@ class TriggerDecision:
     plan: TradePlan
     gates: dict[str, bool] = field(default_factory=dict)
     evidence: dict[str, object] = field(default_factory=dict)
+    entry_zone: EntryZone | None = None
 
 
 def derive_structure(features: dict[str, float], reference: float) -> tuple[float, float]:
@@ -63,7 +66,7 @@ def derive_structure(features: dict[str, float], reference: float) -> tuple[floa
     if high > 0 and low > 0:
         return high, low
     dist_high = features.get("dist_high_24h_pct", 0.0)  # ≤ 0
-    dist_low = features.get("dist_low_24h_pct", 0.0)    # ≥ 0
+    dist_low = features.get("dist_low_24h_pct", 0.0)  # ≥ 0
     high = reference / (1.0 + dist_high / 100.0) if dist_high > -99.9 else reference
     low = reference / (1.0 + dist_low / 100.0) if dist_low > -99.9 else reference
     return high, low
@@ -78,9 +81,7 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
     high_w, low_w = derive_structure(inp.features, inp.predicted_price)
 
     # 1. pressure forming (live 60s trade volume vs per-minute baseline)
-    pressure_ok = (
-        inp.pressure_ratio is not None and inp.pressure_ratio >= PRESSURE_RATIO_MIN
-    )
+    pressure_ok = inp.pressure_ratio is not None and inp.pressure_ratio >= PRESSURE_RATIO_MIN
     # 2. price moving as expected (beyond the launch zone edge)
     if inp.direction == "up":
         moving_ok = inp.price >= inp.start_zone_high
@@ -96,9 +97,7 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         entry_ref = inp.pa.retest_ref
         style = "setup_retest"
         drift_pct = 0.0
-        executable_ok = (
-            inp.price > entry_ref if inp.direction == "up" else inp.price < entry_ref
-        )
+        executable_ok = inp.price > entry_ref if inp.direction == "up" else inp.price < entry_ref
     elif inp.pa.confirmed and inp.pa.confirmation_extreme:
         entry_ref = inp.pa.confirmation_extreme
         style = "setup"
@@ -127,6 +126,15 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         horizon_hours=inp.horizon_hours,
     )
     rr_ok = plan is not None and plan.net_rr >= inp.min_net_rr
+    zone: EntryZone | None = None
+    if plan is not None:
+        zone = executable_zone(
+            direction=inp.direction,
+            entry_ref=entry_ref,
+            price=inp.price,
+            plan_sl=plan.sl,
+            plan_tp=plan.tp,
+        )
 
     # 4. move not mostly done: fraction of predicted→target already consumed
     not_late_ok = False
@@ -136,9 +144,8 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         not_late_ok = consumed <= MAX_MOVE_CONSUMED
     # 5. evidence valid: fresh episode + (confirmed setup OR — only when
     #    explicitly allowed — a non-contradicting chart for momentum style)
-    contradicts = (
-        (inp.direction == "up" and inp.pa.trend_state == "TREND_DOWN")
-        or (inp.direction == "down" and inp.pa.trend_state == "TREND_UP")
+    contradicts = (inp.direction == "up" and inp.pa.trend_state == "TREND_DOWN") or (
+        inp.direction == "down" and inp.pa.trend_state == "TREND_UP"
     )
     evidence_ok = inp.episode_age_hours <= inp.horizon_hours and (
         inp.pa.confirmed or (not contradicts and inp.allow_momentum)
@@ -154,6 +161,7 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         "move_not_mostly_done": not_late_ok,
         "evidence_valid": evidence_ok,
         "invalidation_defined": invalidation_ok,
+        "entry_zone_valid": zone is not None and zone.valid,
     }
     if not all(gates.values()) or plan is None:
         return None
@@ -162,6 +170,7 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
         timeframe=inp.timeframe,
         plan=plan,
         gates=gates,
+        entry_zone=zone,
         evidence={
             "pa_setup": inp.pa.setup,
             "pa_trend": inp.pa.trend_state,
@@ -172,5 +181,8 @@ def evaluate(inp: TriggerInput) -> TriggerDecision | None:
             "entry_drift_pct": round(drift_pct, 4),
             "high_window": round(high_w, 8),
             "low_window": round(low_w, 8),
+            "entry_zone": [round(zone.low, 8), round(zone.high, 8)] if zone else None,
+            "zone_width_pct": zone.width_pct if zone else None,
+            "zone_reason": zone.reason if zone else "no_plan",
         },
     )

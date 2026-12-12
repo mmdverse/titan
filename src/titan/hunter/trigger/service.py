@@ -30,7 +30,6 @@ from titan.hunter.trigger.engine import TriggerInput, evaluate
 from titan.hunter.trigger.gates import parse_csv_ints, passes_time_gate
 from titan.hunter.trigger.monitor import check_signal_managed
 from titan.hunter.trigger.price_action import analyze_price_action
-from titan.hunter.trigger.risk import MAX_ENTRY_DRIFT_PCT
 
 EPISODE_RELOAD_SECONDS = 60
 PRESSURE_WINDOW_SECONDS = 60
@@ -110,9 +109,16 @@ class HunterTriggerService:
         self._cooldown_until: dict[tuple[int, str], datetime] = {}
         self._pa_cache: dict[tuple[int, str, str], tuple[datetime, object]] = {}
         self.counters = {
-            "ticks": 0, "candidates_checked": 0, "signals_created": 0,
-            "sl_hits": 0, "tp_hits": 0, "expired": 0, "quality_finalized": 0,
-            "be_armed": 0, "partials": 0, "timeout_dismissed": 0,
+            "ticks": 0,
+            "candidates_checked": 0,
+            "signals_created": 0,
+            "sl_hits": 0,
+            "tp_hits": 0,
+            "expired": 0,
+            "quality_finalized": 0,
+            "be_armed": 0,
+            "partials": 0,
+            "timeout_dismissed": 0,
         }
 
     # ------------------------------------------------------------------ setup
@@ -135,9 +141,7 @@ class HunterTriggerService:
                 )
             ).all()
         allowed_tfs = {
-            t.strip()
-            for t in (self.settings.hunter_trigger_timeframes or "").split(",")
-            if t.strip()
+            t.strip() for t in (self.settings.hunter_trigger_timeframes or "").split(",") if t.strip()
         }
         episodes: dict[int, dict[str, _Episode]] = {}
         for r in rows:
@@ -146,10 +150,15 @@ class HunterTriggerService:
             predicted_at = _as_datetime(r[6])
             feat_raw = _as_dict(r[10])
             episodes.setdefault(int(r[1]), {})[str(r[3])] = _Episode(
-                episode_id=int(r[0]), contract_id=int(r[1]), symbol=str(r[2]),
-                direction=str(r[3]), timeframe=str(r[4]),
-                predicted_price=float(r[5]), predicted_at=predicted_at,
-                start_zone_low=float(r[7]), start_zone_high=float(r[8]),
+                episode_id=int(r[0]),
+                contract_id=int(r[1]),
+                symbol=str(r[2]),
+                direction=str(r[3]),
+                timeframe=str(r[4]),
+                predicted_price=float(r[5]),
+                predicted_at=predicted_at,
+                start_zone_low=float(r[7]),
+                start_zone_high=float(r[8]),
                 horizon_hours=float(r[9] or 2.0),
                 features={k: float(v) for k, v in feat_raw.items() if isinstance(v, (int, float))},
                 signs=_as_dict(r[11]),
@@ -182,9 +191,14 @@ class HunterTriggerService:
             ).all()
         for r in rows:
             self._active[int(r[1])] = _ActiveSignal(
-                signal_id=int(r[0]), contract_id=int(r[1]), symbol=str(r[2]),
-                direction=str(r[3]), sl=float(r[4]), tp=float(r[5]),
-                detected_at=_as_datetime(r[6]), expire_at=None,
+                signal_id=int(r[0]),
+                contract_id=int(r[1]),
+                symbol=str(r[2]),
+                direction=str(r[3]),
+                sl=float(r[4]),
+                tp=float(r[5]),
+                detected_at=_as_datetime(r[6]),
+                expire_at=None,
                 entry=float(r[7]),
             )
         if rows:
@@ -253,11 +267,17 @@ class HunterTriggerService:
     async def _monitor_active(self, active: _ActiveSignal, price: float, ts: datetime) -> None:
         now = datetime.now(tz=UTC)
         status, note, be_armed, partial_taken, event = check_signal_managed(
-            direction=active.direction, entry_price=active.entry, sl_price=active.sl,
-            tp_price=active.tp, price=price, now=now, detected_at=active.detected_at,
+            direction=active.direction,
+            entry_price=active.entry,
+            sl_price=active.sl,
+            tp_price=active.tp,
+            price=price,
+            now=now,
+            detected_at=active.detected_at,
             expire_at=active.expire_at,
             management=self.settings.hunter_trigger_management,
-            be_armed=active.be_armed, partial_taken=active.partial_taken,
+            be_armed=active.be_armed,
+            partial_taken=active.partial_taken,
         )
         active.be_armed, active.partial_taken = be_armed, partial_taken
         if event is not None:
@@ -266,8 +286,11 @@ class HunterTriggerService:
             # TP/SL/expiry replies).
             self.counters[{"BREAKEVEN_ARMED": "be_armed", "PARTIAL_2R": "partials"}[event]] += 1
             self.log.info(
-                "hunter_signal_managed", signal_id=active.signal_id, symbol=active.symbol,
-                event=event, price=price,
+                "hunter_signal_managed",
+                signal_id=active.signal_id,
+                symbol=active.symbol,
+                event=event,
+                price=price,
             )
         if status is None:
             return
@@ -295,22 +318,22 @@ class HunterTriggerService:
                         else:
                             # Never entered -> no follow-ups: the message itself
                             # disappears instead of announcing an outcome.
-                            await delete_hunter_messages(
-                                session, self.settings, active.signal_id
-                            )
+                            await delete_hunter_messages(session, self.settings, active.signal_id)
                         await session.commit()
                     except Exception:  # noqa: BLE001 — notification must never break monitoring
-                        self.log.warning(
-                            "hunter_telegram_send_failed", signal_id=active.signal_id
-                        )
+                        self.log.warning("hunter_telegram_send_failed", signal_id=active.signal_id)
         self._active.pop(active.contract_id, None)
         self._cooldown_until[(active.contract_id, active.direction)] = now + timedelta(
             minutes=COOLDOWN_MINUTES
         )
         self.counters[{"SL_HIT": "sl_hits", "TP_HIT": "tp_hits", "EXPIRED": "expired"}[status]] += 1
         self.log.info(
-            "hunter_signal_closed", signal_id=active.signal_id, symbol=active.symbol,
-            direction=active.direction, status=status, price=price,
+            "hunter_signal_closed",
+            signal_id=active.signal_id,
+            symbol=active.symbol,
+            direction=active.direction,
+            status=status,
+            price=price,
         )
 
     async def _maybe_trigger(self, ep: _Episode, price: float, ts: datetime) -> None:
@@ -371,8 +394,11 @@ class HunterTriggerService:
         ):
             self.counters["signals_time_gated"] = self.counters.get("signals_time_gated", 0) + 1
             return
-        edge = ep.start_zone_high if ep.direction == "up" else ep.start_zone_low
-        band = edge * MAX_ENTRY_DRIFT_PCT / 100.0
+        zone = decision.entry_zone
+        if zone is None or not zone.valid:
+            # geometry/width invalid: no signal row, no message (silence is valid)
+            self.counters["signals_zone_invalid"] = self.counters.get("signals_zone_invalid", 0) + 1
+            return
         plan = decision.plan
         async with self._database.session() as session:
             row = HunterSignal(
@@ -384,8 +410,8 @@ class HunterTriggerService:
                 status="SIGNALLED",
                 detected_at=ts,
                 detected_price=Decimal(str(price)),
-                entry_zone_low=Decimal(str(min(edge - band, price))),
-                entry_zone_high=Decimal(str(max(edge + band, price))),
+                entry_zone_low=Decimal(str(zone.low)),
+                entry_zone_high=Decimal(str(zone.high)),
                 sl_price=Decimal(str(plan.sl)),
                 tp_price=Decimal(str(plan.tp)),
                 target_basis=plan.target_basis,
@@ -413,16 +439,25 @@ class HunterTriggerService:
             signal_id = int(row.id)
             await session.commit()
         self._active[ep.contract_id] = _ActiveSignal(
-            signal_id=signal_id, contract_id=ep.contract_id, symbol=ep.symbol,
-            direction=ep.direction, sl=plan.sl, tp=plan.tp, detected_at=ts,
-            expire_at=None, entry=float(price),
+            signal_id=signal_id,
+            contract_id=ep.contract_id,
+            symbol=ep.symbol,
+            direction=ep.direction,
+            sl=plan.sl,
+            tp=plan.tp,
+            detected_at=ts,
+            expire_at=None,
+            entry=float(price),
         )
         data_service = get_trigger_data_service()
         if data_service is not None:
             data_service.quality.register(
-                str(signal_id), ep.symbol,
+                str(signal_id),
+                ep.symbol,
                 "LONG" if ep.direction == "up" else "SHORT",
-                ts, Decimal(str(price)), price_at_detection=Decimal(str(price)),
+                ts,
+                Decimal(str(price)),
+                price_at_detection=Decimal(str(price)),
             )
         self.counters["signals_created"] += 1
         if self.settings.hunter_telegram_enabled:
@@ -435,9 +470,16 @@ class HunterTriggerService:
             except Exception:  # noqa: BLE001 — notification must never break the engine
                 self.log.warning("hunter_telegram_send_failed", signal_id=signal_id)
         self.log.info(
-            "hunter_signal_created", signal_id=signal_id, symbol=ep.symbol,
-            direction=ep.direction, timeframe=ep.timeframe, price=price,
-            sl=plan.sl, tp=plan.tp, net_rr=plan.net_rr, basis=plan.target_basis,
+            "hunter_signal_created",
+            signal_id=signal_id,
+            symbol=ep.symbol,
+            direction=ep.direction,
+            timeframe=ep.timeframe,
+            price=price,
+            sl=plan.sl,
+            tp=plan.tp,
+            net_rr=plan.net_rr,
+            basis=plan.target_basis,
         )
 
     # --------------------------------------------------------- maintenance
