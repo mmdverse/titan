@@ -134,36 +134,25 @@ def fetch_coverage(tf: str) -> dict[str, Any] | None:
 
 
 def verdict(report: dict[str, Any]) -> tuple[str, str]:
+    """STABLE only when train, val AND oos each show positive expectancy with PF > 1.
+
+    Combining val+oos would let one strong block hide a failing out-of-sample block.
+    """
     overall = report.get("overall", {}) or {}
     n = int(overall.get("signals") or 0)
     if n < MIN_SIGNALS:
         return "INSUFFICIENT", f"تعداد سیگنال کم است (n={n} < {MIN_SIGNALS})"
     splits = report.get("splits", {}) or {}
-    train = splits.get("train", {}) or {}
-    rest_pf_ok = _split_ok(splits.get("val", {}), splits.get("oos", {}))
-    train_ok = _ok(train)
-    if train_ok and rest_pf_ok:
-        return "STABLE", "train و val+oos هر دو انتظار مثبت و PF>1 دارند (هنوز اثبات نیست)"
-    return "UNSTABLE", "حداقل یکی از بخش‌های train یا val+oos منفی یا بدون برتری است"
+    failing = [name for name in ("train", "val", "oos") if not _ok(splits.get(name, {}) or {})]
+    if not failing:
+        return "STABLE", "هر سه بخش زمانی انتظار مثبت و PF>1 دارند (هنوز اثبات نیست)"
+    return "UNSTABLE", "بخش‌های بدون برتری: " + ", ".join(failing)
 
 
 def _ok(section: dict[str, Any]) -> bool:
     exp = section.get("expectancy_r_net")
     pf = section.get("profit_factor")
     return exp is not None and pf is not None and exp > 0 and pf > 1
-
-
-def _split_ok(val: dict[str, Any], oos: dict[str, Any]) -> bool:
-    # combined expectancy weighted by signal count
-    n_val = int(val.get("signals") or 0)
-    n_oos = int(oos.get("signals") or 0)
-    if n_val + n_oos == 0:
-        return False
-    e_val = float(val.get("expectancy_r_net") or 0.0)
-    e_oos = float(oos.get("expectancy_r_net") or 0.0)
-    exp = (e_val * n_val + e_oos * n_oos) / (n_val + n_oos)
-    gross_ok = (val.get("profit_factor") or 0) > 1 or (oos.get("profit_factor") or 0) > 1
-    return exp > 0 and gross_ok
 
 
 def _fmt(value: Any, digits: int = 3) -> str:

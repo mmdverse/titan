@@ -163,6 +163,6 @@
   - اجرای بازه: `python3 /opt/titan/scripts/revalidate.py --preset live-gated --since 2026-12-01 --until 2026-12-13`
   - اجرای طولانی در پس‌زمینه (محدودیت SSH): همان دستور با `--detach` و لاگ در `/opt/titan/data/research/revalidate-<tag>.log`
 - خروجی: `revalidate-<tag>.md` با پوشش واقعی داده، KPIها، پایداری train/val/oos و **حکم**:
-  `INSUFFICIENT` (n<100)، `STABLE` (train و val+oos هر دو مثبت با PF>1 — باز هم اثبات نیست)، `UNSTABLE`.
+  `INSUFFICIENT` (n<100)، `STABLE` (هر سه بخش train، val و oos جداگانه مثبت با PF>1 — باز هم اثبات نیست؛ ترکیب val+oos برای این حکم ملاک نیست)، `UNSTABLE`.
 - قاعدهٔ ضدبیش‌برازش: حکم «بهبود» فقط وقتی معتبر است که هم train و هم بخش‌های بعدی تأیید کنند.
 - هشدار پوشش: اگر بازهٔ درخواستی جلوتر از داده‌ی واقعی باشد، گزارش صریحاً اعلام می‌کند.

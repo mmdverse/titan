@@ -69,6 +69,10 @@ def test_verdict_insufficient_stable_unstable() -> None:
     assert rv.verdict(_report(400, 0.5, 1.4, 0.4, 0.3))[0] == "STABLE"
     assert rv.verdict(_report(400, -0.1, 0.7, 0.4, 0.3))[0] == "UNSTABLE"
     assert rv.verdict(_report(400, 0.5, 1.4, -0.4, -0.3))[0] == "UNSTABLE"
+    # the live-run pattern that exposed the old rule: strong val, failing oos -> must NOT be STABLE
+    label, reason = rv.verdict(_report(679, 0.514, 1.467, 1.25, -0.286))
+    assert label == "UNSTABLE"
+    assert "oos" in reason and "val" not in reason.split(":")[-1]
 
 
 def test_build_command_gated_vs_ungated_and_window_flags() -> None:
