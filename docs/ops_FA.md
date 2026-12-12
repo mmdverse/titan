@@ -142,3 +142,27 @@
 - ارتباط جهت سیگنال با رژیم بازار (آینه‌ای) ثابت شده، اما گیت جهتی **عمداً** پیاده نشده است.
 - کارمزد تخمینی است؛ لغزش واقعی در اجرای دستی ممکن است بیشتر باشد.
 - هیچ سیگنالی «سودآور» تضمین‌شده نیست و نتایج گذشته تضمین آینده نیستند.
+
+---
+
+## ۹. پایش و خرابی سرویس (Watchdog)
+
+- اسکریپت: `scripts/service_watchdog.py` که **روی میزبان** (بیرون کانتینر) اجرا می‌شود.
+- زمان‌بندی: `/etc/cron.d/titan-watchdog` هر ۵ دقیقه:
+  `*/5 * * * * root python3 /opt/titan/scripts/service_watchdog.py >> /var/log/titan-watchdog.log 2>&1`
+- **فقط خرابی بحرانی** اعلان می‌دهد: بعد از ۲ بررسی ناسالم پیاپی (`running/healthy` نباشد) یک هشدار
+  به ادمین؛ یادآوری حداکثر ساعتی؛ و یک پیام بازیابی. وقتی سالم است، **هیچ پیامی** نمی‌فرستد.
+- وضعیت: `/var/lib/titan-watchdog/state.json`. بررسی دستی بدون ارسال: `python3 /opt/titan/scripts/service_watchdog.py --dry-run`.
+
+## ۱۰. بازاعتبارسنجی یک‌دستوری (Revalidation)
+
+- اسکریپت: `scripts/revalidate.py` (روی میزبان، فقط کتابخانهٔ استاندارد).
+- پیش‌تنظیم‌ها: `live-gated` (سیاست زنده: RR≥۶، ساعت‌های ۴ و ۲۳، دوشنبه‌ها) و `live-ungated` (مبنای پیش‌از‌گیت).
+- نمونه:
+  - فقط پوشش داده: `python3 /opt/titan/scripts/revalidate.py --coverage-only`
+  - اجرای بازه: `python3 /opt/titan/scripts/revalidate.py --preset live-gated --since 2026-12-01 --until 2026-12-13`
+  - اجرای طولانی در پس‌زمینه (محدودیت SSH): همان دستور با `--detach` و لاگ در `/opt/titan/data/research/revalidate-<tag>.log`
+- خروجی: `revalidate-<tag>.md` با پوشش واقعی داده، KPIها، پایداری train/val/oos و **حکم**:
+  `INSUFFICIENT` (n<100)، `STABLE` (train و val+oos هر دو مثبت با PF>1 — باز هم اثبات نیست)، `UNSTABLE`.
+- قاعدهٔ ضدبیش‌برازش: حکم «بهبود» فقط وقتی معتبر است که هم train و هم بخش‌های بعدی تأیید کنند.
+- هشدار پوشش: اگر بازهٔ درخواستی جلوتر از داده‌ی واقعی باشد، گزارش صریحاً اعلام می‌کند.
