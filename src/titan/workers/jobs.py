@@ -526,9 +526,7 @@ async def run_hunter_trigger_status(database: Database, settings: Settings) -> d
 
     async with database.session() as session:
         rows = (
-            await session.execute(
-                select(HunterSignal.status, func.count()).group_by(HunterSignal.status)
-            )
+            await session.execute(select(HunterSignal.status, func.count()).group_by(HunterSignal.status))
         ).all()
     service = get_trigger_service()
     return {
@@ -596,9 +594,7 @@ async def run_fast_short_term_lifecycle(
     }
 
 
-async def sweep_expired_short_term_decisions(
-    database: Database, settings: Settings
-) -> dict[str, Any]:
+async def sweep_expired_short_term_decisions(database: Database, settings: Settings) -> dict[str, Any]:
     from titan.modules.short_term.interactive import sweep_expired_decisions
 
     return await sweep_expired_decisions(database, settings)
@@ -752,14 +748,16 @@ async def run_atl_monitor(
 
 
 async def run_market_overview(database: Database, settings: Settings) -> dict[str, Any]:
+    """Record market conditions as telemetry only.
+
+    Realtime Telegram pushes for market conditions were retired with the anomaly
+    pushes (2026-12-07): the once-daily digest is the only market message. Conditions
+    are still written to ``market_conditions`` for monitoring and the daily report.
+    """
     from titan.modules.monitoring.overview import capture_market_overview
-    from titan.modules.notifications.telegram import dispatch_market_conditions
 
     result = await capture_market_overview(database)
     notifications: list[Any] = []
-    if result.get("condition_ids"):
-        async with database.session() as session:
-            notifications = await dispatch_market_conditions(session, settings, list(result["condition_ids"]))
     return {
         **result,
         "notifications": {
