@@ -261,6 +261,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tag", default="", help="run tag; default derived from preset and window")
     parser.add_argument("--coverage-only", action="store_true", help="print data coverage and exit")
     parser.add_argument("--detach", action="store_true", help="run in background; log to <out-dir>/<tag>.log")
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="skip the battery; rebuild the report from an existing summary",
+    )
     args = parser.parse_args(argv)
 
     since = validate_date(args.since, "--since")
@@ -293,17 +298,28 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.detach:
+        # The child runs this same script without --detach, so battery AND report both finish.
+        child_argv = [a for a in (argv if argv is not None else sys.argv[1:]) if a != "--detach"]
         log = out_dir / f"revalidate-{tag}.log"
         with open(log, "w", encoding="utf-8") as fh:
-            proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)  # noqa: S603
+            proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+                [sys.executable, str(Path(__file__).resolve()), *child_argv],
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         print(f"[detached] pid={proc.pid} log={log}")
         return 0
 
-    completed = subprocess.run(cmd, check=False)  # noqa: S603 - fixed argv, no shell
-    if completed.returncode != 0:
-        print(f"[error] battery exited with {completed.returncode}")
-        return completed.returncode
     summary_path = out_dir / f"battery-{tf}{tag}-summary.json"
+    if not args.report_only:
+        completed = subprocess.run(cmd, check=False)  # noqa: S603 - fixed argv, no shell
+        if completed.returncode != 0:
+            print(f"[error] battery exited with {completed.returncode}")
+            return completed.returncode
+    if not summary_path.exists():
+        print(f"[error] summary not found: {summary_path}")
+        return 1
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     report_path = out_dir / f"revalidate-{tag}.md"
     report_path.write_text(
