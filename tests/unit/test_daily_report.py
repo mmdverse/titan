@@ -83,7 +83,10 @@ def test_report_lists_outcomes_and_uses_only_gated_era_for_live_kpi() -> None:
         new_24h=4,
         decisions_24h={"ENTERED": 1, "SKIPPED": 1, "TIMEOUT": 1, "AWAITING": 1},
         open_now=2,
-        resolved_24h=[HunterOutcome("CCC-SWAP-USDT", "down", "TP_HIT", 4.0, NOW, False)],
+        resolved_24h=[HunterOutcome("CCC-SWAP-USDT", "down", "TP_HIT", 4.0, NOW, True)],
+        pre_gate_new_24h=179,
+        pre_gate_resolved_24h=63,
+        pre_gate_r_24h=-24.08,
         gated_resolved=gated,
     )
     text = build_daily_results_report(
@@ -94,6 +97,9 @@ def test_report_lists_outcomes_and_uses_only_gated_era_for_live_kpi() -> None:
     assert "PF 9.00" in text  # 30 wins x +3R over 10 losses x -1R
     assert "مرجع: n=662" in text
     assert "TP1: 2" in text
+    assert "پیش از استقرار گیت" in text
+    assert "179 جدید" in text
+    assert "۲۴ساعت (تنها" not in text
 
 
 @pytest.mark.asyncio
@@ -140,12 +146,16 @@ async def test_hunter_snapshot_from_db_counts_gated_only_and_window(database) ->
         await session.flush()
         snap = await collect_hunter_snapshot(session, now=NOW)
 
-    assert snap.new_24h == 3
+    # gated-only 24h figures; the ungated SL is counted as pre-gate, never as KPI
+    assert snap.new_24h == 2
+    assert snap.pre_gate_new_24h == 1
     assert snap.decisions_24h.get("ENTERED") == 1
     assert snap.decisions_24h.get("AWAITING") == 1
     assert snap.open_now == 1
-    assert len(snap.resolved_24h) == 2
-    assert len(snap.gated_resolved) == 2  # TP gated + old TP gated; the 24h SL is ungated
+    assert len(snap.resolved_24h) == 1
+    assert snap.pre_gate_resolved_24h == 1
+    assert snap.pre_gate_r_24h < 0
+    assert len(snap.gated_resolved) == 2  # gated TP (24h) + gated TP (5 days ago)
 
 
 @pytest.mark.asyncio

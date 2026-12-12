@@ -61,11 +61,19 @@ class HunterOutcome:
 
 @dataclass(frozen=True)
 class HunterSnapshot:
+    """Gated-era figures only (signals carrying quality_gates evidence).
+
+    Pre-gate signals are counted separately so they never leak into KPIs.
+    """
+
     new_24h: int = 0
     decisions_24h: dict[str, int] = field(default_factory=dict)
     open_now: int = 0
     resolved_24h: list[HunterOutcome] = field(default_factory=list)
     gated_resolved: list[HunterOutcome] = field(default_factory=list)
+    pre_gate_new_24h: int = 0
+    pre_gate_resolved_24h: int = 0
+    pre_gate_r_24h: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -174,7 +182,6 @@ def build_daily_results_report(
     """Compose the Persian HTML digest. Always returns text (a quiet day is still reported)."""
     since = now - timedelta(hours=WINDOW_HOURS)
     gated_kpi = kpis([o.net_r for o in hunter.gated_resolved])
-    day_kpi = kpis([o.net_r for o in hunter.resolved_24h])
     decisions = hunter.decisions_24h
     tp_24h = sum(1 for o in hunter.resolved_24h if o.status == "TP_HIT")
     sl_24h = sum(1 for o in hunter.resolved_24h if o.status == "SL_HIT")
@@ -187,7 +194,7 @@ def build_daily_results_report(
         f"۲۴ ساعت: {_pct(btc.ret_24h_pct)} · ۷ روز: {_pct(btc.ret_7d_pct)} · وضعیت: {regime_label(btc)}",
         "ℹ️ توصیفی است؛ مبنای جهت‌گیری یا فیلتر جهت نیست.",
         "",
-        "<b>🏹 موتور Hunter (سیگنال‌های 15m)</b>",
+        "<b>🏹 موتور Hunter (سیگنال‌های 15m، فقط دورهٔ گیت‌دار)</b>",
         (
             f"• سیگنال جدید ۲۴ساعته: {hunter.new_24h} · "
             f"✅ وارد شدم: {decisions.get('ENTERED', 0)} · ⛔ رد: {decisions.get('SKIPPED', 0)} · "
@@ -198,6 +205,13 @@ def build_daily_results_report(
             f"جمع R خالص: {_num(sum(o.net_r for o in hunter.resolved_24h))}R"
         ),
         f"• در حال اجرا (باز): {hunter.open_now}",
+    ]
+    if hunter.pre_gate_new_24h or hunter.pre_gate_resolved_24h:
+        parts.append(
+            f"• پیش از استقرار گیت (از KPI و نتایج حذف‌شده): {hunter.pre_gate_new_24h} جدید · "
+            f"{hunter.pre_gate_resolved_24h} بسته‌شده · جمع R خالص: {_num(hunter.pre_gate_r_24h)}R"
+        )
+    parts += [
         "",
         "<b>📐 KPI زنده در برابر مرجع بک‌تست (گیت‌دار)</b>",
         f"• زنده: {_sample_note(int(gated_kpi['n'] or 0))}",
@@ -209,7 +223,6 @@ def build_daily_results_report(
             f"• مرجع: n={ANCHOR_N} · WR {ANCHOR_WR:.1f}% · PF {ANCHOR_PF:.2f} · "
             f"avgR +{ANCHOR_AVG_R:.2f}R (بک‌تست روی بازهٔ بحرانی ۳ نوامبر تا ۱۱ دسامبر ۲۰۲۶)"
         ),
-        f"• ۲۴ساعت (تنها برای اطلاع): n={int(day_kpi['n'] or 0)} · avgR {_num(day_kpi['avg_r'])}R",
     ]
     if hunter.resolved_24h:
         parts += ["", "<b>🔎 نتایج بسته‌شدهٔ ۲۴ساعت اخیر</b>"]
@@ -251,6 +264,10 @@ def _aware(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
+def _is_gated(row: HunterSignal) -> bool:
+    return ((row.evidence or {}).get("quality_gates")) is not None
+
+
 def _hunter_outcome(row: HunterSignal) -> HunterOutcome | None:
     evidence = row.evidence or {}
     costs = evidence.get("costs_pct")
@@ -270,15 +287,16 @@ def _hunter_outcome(row: HunterSignal) -> HunterOutcome | None:
         status=row.status,
         net_r=net_r,
         closed_at=_aware(row.closed_at),
-        gated=evidence.get("quality_gates") is not None,
+        gated=_is_gated(row),
     )
 
 
 async def collect_hunter_snapshot(session: AsyncSession, *, now: datetime) -> HunterSnapshot:
     since = now - timedelta(hours=WINDOW_HOURS)
     new_rows = (await session.scalars(select(HunterSignal).where(HunterSignal.detected_at >= since))).all()
+    gated_new = [r for r in new_rows if _is_gated(r)]
     decisions: dict[str, int] = {}
-    for row in new_rows:
+    for row in gated_new:
         key = row.user_decision or "AWAITING"
         decisions[key] = decisions.get(key, 0) + 1
     open_now = int(
@@ -295,13 +313,18 @@ async def collect_hunter_snapshot(session: AsyncSession, *, now: datetime) -> Hu
         )
     ).all()
     outcomes = [o for o in (_hunter_outcome(r) for r in resolved_rows) if o is not None]
-    resolved_24h = [o for o in outcomes if o.closed_at is not None and o.closed_at >= since]
+    closed_24h = [o for o in outcomes if o.closed_at is not None and o.closed_at >= since]
+    resolved_24h = [o for o in closed_24h if o.gated]
+    pre_gate_24h = [o for o in closed_24h if not o.gated]
     return HunterSnapshot(
-        new_24h=len(new_rows),
+        new_24h=len(gated_new),
         decisions_24h=decisions,
         open_now=open_now,
         resolved_24h=resolved_24h,
         gated_resolved=[o for o in outcomes if o.gated],
+        pre_gate_new_24h=len(new_rows) - len(gated_new),
+        pre_gate_resolved_24h=len(pre_gate_24h),
+        pre_gate_r_24h=sum(o.net_r for o in pre_gate_24h),
     )
 
 
