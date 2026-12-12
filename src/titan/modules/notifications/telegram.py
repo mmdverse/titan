@@ -33,7 +33,7 @@ from titan.modules.notifications.templates import (
     timeframe_fa,
 )
 
-CATEGORIES = ("TRADE_SIGNALS", "MARKET_ANOMALIES", "ATL_ALERTS")
+CATEGORIES = ("TRADE_SIGNALS", "MARKET_ANOMALIES", "ATL_ALERTS", "DAILY_REPORT")
 DELIVERY_CATEGORIES = {
     "SIGNAL": "TRADE_SIGNALS",
     "SHORT_TERM_SIGNAL": "TRADE_SIGNALS",
@@ -47,6 +47,7 @@ DELIVERY_CATEGORIES = {
     "ATL_ALERT": "ATL_ALERTS",
     "MARKET_ANOMALY": "MARKET_ANOMALIES",
     "MARKET_CONDITION": "MARKET_ANOMALIES",
+    "DAILY_REPORT": "DAILY_REPORT",
 }
 _send_lock = asyncio.Lock()
 _last_chat_send: dict[int, float] = {}

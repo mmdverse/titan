@@ -356,6 +356,7 @@ class TelegramCommandBot:
         atl_on = bool(notify["ATL_ALERTS"].enabled) if "ATL_ALERTS" in notify else False
         trade_on = bool(notify["TRADE_SIGNALS"].enabled) if "TRADE_SIGNALS" in notify else False
         anom_on = bool(notify["MARKET_ANOMALIES"].enabled) if "MARKET_ANOMALIES" in notify else False
+        daily_on = bool(notify["DAILY_REPORT"].enabled) if "DAILY_REPORT" in notify else False
         short_on = bool(short.get("enabled", False))
         dayhunt_on = bool(dayhunt.get("enabled", False))
 
@@ -363,7 +364,8 @@ class TelegramCommandBot:
             "⚙️ تنظیمات ربات و اعلان‌ها\n\n"
             f"🔔 هشدارهای کف تاریخی (ATL): {icon(atl_on)}\n"
             f"🎯 سیگنال‌ها: {icon(trade_on)}\n"
-            f"📋 خلاصهٔ روزانهٔ ناهنجاری‌ها: {icon(anom_on)}\n\n"
+            f"📋 خلاصهٔ روزانهٔ ناهنجاری‌ها: {icon(anom_on)}\n"
+            f"📊 گزارش روزانهٔ نتایج زنده: {icon(daily_on)}\n\n"
             f"⚡ موتور کوتاه‌مدت: {icon(short_on)}\n"
             f"🏹 موتور شکار روز: {icon(dayhunt_on)}"
         )
@@ -380,6 +382,12 @@ class TelegramCommandBot:
                     {
                         "text": f"📋 خلاصهٔ روزانه: {icon(anom_on)}",
                         "callback_data": "cb:notify:MARKET_ANOMALIES",
+                    }
+                ],
+                [
+                    {
+                        "text": f"📊 گزارش نتایج زنده: {icon(daily_on)}",
+                        "callback_data": "cb:notify:DAILY_REPORT",
                     }
                 ],
                 [
@@ -436,21 +444,15 @@ class TelegramCommandBot:
                     await session.commit()
             except Exception as exc:  # noqa: BLE001 — callback must never crash the bot
                 self.log.error("hunter_decision_failed", action=action, error=type(exc).__name__)
-                await self.answer_callback_query(
-                    cq_id, "یه خطای موقت پیش اومد؛ چند ثانیه دیگه دوباره بزن."
-                )
+                await self.answer_callback_query(cq_id, "یه خطای موقت پیش اومد؛ چند ثانیه دیگه دوباره بزن.")
                 return
             status = result.get("status")
             if status == "ENTERED":
-                await self.answer_callback_query(
-                    cq_id, "✅ ثبت شد؛ هر اتفاقی بیفته همین‌جا خبرت می‌دم. 🎯"
-                )
+                await self.answer_callback_query(cq_id, "✅ ثبت شد؛ هر اتفاقی بیفته همین‌جا خبرت می‌دم. 🎯")
             elif status == "DISMISSED":
                 await self.answer_callback_query(cq_id, "👌 باشه، حذف شد؛ پیگیری نمی‌شه.")
             elif status == "ALREADY_DECIDED":
-                await self.answer_callback_query(
-                    cq_id, "قبلاً انتخابش کردی.", show_alert=True
-                )
+                await self.answer_callback_query(cq_id, "قبلاً انتخابش کردی.", show_alert=True)
             elif status == "ALREADY_CLOSED":
                 await self.answer_callback_query(
                     cq_id, "این سیگنال بسته شده؛ دیگه قابل انتخاب نیست.", show_alert=True
@@ -885,12 +887,14 @@ class TelegramCommandBot:
 
     async def _notify(self, args: str) -> str:
         parts = args.lower().split()
-        if len(parts) != 2 or parts[0] not in {"market", "trade"}:
+        if len(parts) != 2 or parts[0] not in {"market", "trade", "report"}:
             return "مثلاً بزن: /notify trade on"
         enabled = _parse_on_off(parts[1])
         if enabled is None:
             return "باید on یا off رو بزنی."
-        category = {"market": "MARKET_ANOMALIES", "trade": "TRADE_SIGNALS"}[parts[0]]
+        category = {"market": "MARKET_ANOMALIES", "trade": "TRADE_SIGNALS", "report": "DAILY_REPORT"}[
+            parts[0]
+        ]
         async with self.database.session() as session:
             rows = await get_notification_settings(session, self.settings)
             rows[category].enabled = enabled

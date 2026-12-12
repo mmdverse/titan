@@ -479,6 +479,14 @@ async def run_market_anomaly_digest(database: Database, settings: Settings) -> d
         return await dispatch_market_anomaly_digest(session, settings, now=now)
 
 
+async def run_daily_results_report(database: Database, settings: Settings) -> dict[str, Any]:
+    from titan.modules.notifications.daily_report import dispatch_daily_results_report
+
+    now = datetime.now(tz=UTC)
+    async with database.session() as session:
+        return await dispatch_daily_results_report(session, settings, now=now)
+
+
 async def run_premove_c1_shadow(database: Database, settings: Settings) -> dict[str, Any]:
     if not settings.premove_shadow_enabled:
         return {"status": "DISABLED"}

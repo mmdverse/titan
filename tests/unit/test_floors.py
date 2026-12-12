@@ -51,7 +51,12 @@ async def test_floor_api_retired_but_shared_monitor_and_atl_remain(api_client, d
     assert "crypto_contracts_monitored" in response.json()
     response = await api_client.get("/api/v1/notifications/settings")
     assert response.status_code == 200
-    assert set(response.json()["categories"]) == {"TRADE_SIGNALS", "MARKET_ANOMALIES", "ATL_ALERTS"}
+    assert set(response.json()["categories"]) == {
+        "TRADE_SIGNALS",
+        "MARKET_ANOMALIES",
+        "ATL_ALERTS",
+        "DAILY_REPORT",
+    }
     assert (
         await api_client.put("/api/v1/notifications/settings/FLOOR_ALERTS", json={"enabled": True})
     ).status_code == 404

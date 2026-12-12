@@ -16,6 +16,7 @@ from titan.workers.jobs import (
     run_anomaly_monitor,
     run_atl_monitor,
     run_core_intelligence,
+    run_daily_results_report,
     run_day_hunt_signals,
     run_fast_short_term_lifecycle,
     run_hunter_data_flush,
@@ -155,6 +156,16 @@ class TitanWorker:
             cron_minute="0",
             cron_hour="5",
             cron_second="30",
+            default_seconds=86400,
+        )
+        self._add(
+            "daily-results-report",
+            lambda: run_daily_results_report(self.database, self.settings),
+            86400,
+            900,
+            cron_minute="30",
+            cron_hour="4",
+            cron_second="0",
             default_seconds=86400,
         )
         self._add(
