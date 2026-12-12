@@ -15,8 +15,6 @@ from titan.db.models import (
     ATLContractState,
     Contract,
     HunterSignal,
-    MarketAnomaly,
-    MarketCondition,
     NotificationSetting,
     ShortTermSignal,
     Signal,
@@ -25,15 +23,13 @@ from titan.db.models import (
 from titan.modules.atl.engine import is_meaningful_new_low
 from titan.modules.notifications.templates import (
     atl_message,
-    market_message,
     signal_message,
     signal_outcome,
     symbol_fa,
-    technical_name_fa,
     timeframe_fa,
 )
 
-CATEGORIES = ("TRADE_SIGNALS", "MARKET_ANOMALIES", "ATL_ALERTS", "DAILY_REPORT")
+CATEGORIES = ("TRADE_SIGNALS", "ATL_ALERTS")
 DELIVERY_CATEGORIES = {
     "SIGNAL": "TRADE_SIGNALS",
     "SHORT_TERM_SIGNAL": "TRADE_SIGNALS",
@@ -45,9 +41,6 @@ DELIVERY_CATEGORIES = {
     "PAPER_TRADE": "TRADE_SIGNALS",
     "FLOOR_ALERT": "FLOOR_ALERTS",
     "ATL_ALERT": "ATL_ALERTS",
-    "MARKET_ANOMALY": "MARKET_ANOMALIES",
-    "MARKET_CONDITION": "MARKET_ANOMALIES",
-    "DAILY_REPORT": "DAILY_REPORT",
 }
 _send_lock = asyncio.Lock()
 _last_chat_send: dict[int, float] = {}
@@ -514,42 +507,6 @@ async def notify_atl_alert(session: AsyncSession, settings: Settings, alert_id: 
     return result
 
 
-async def notify_anomaly(session: AsyncSession, settings: Settings, anomaly_id: int) -> dict[str, Any]:
-    row = await session.get(MarketAnomaly, anomaly_id)
-    if row is None:
-        return {"status": "NOT_FOUND"}
-    contract = await session.get(Contract, row.contract_id)
-    if contract is None:
-        return {"status": "NOT_FOUND"}
-    categories = await get_notification_settings(session, settings)
-    category = categories["MARKET_ANOMALIES"]
-    if not category.enabled:
-        return {"status": "DISABLED", "category": "MARKET_ANOMALIES"}
-    if float(row.score) < float(category.min_score):
-        return {"status": "FILTERED", "reason": "score"}
-    text = market_message(
-        "⚠️ یه اتفاق غیرعادی توی بازار",
-        [
-            f"ارز: {contract.symbol}",
-            f"نوع: {technical_name_fa(row.anomaly_type)}",
-            f"شدت: {technical_name_fa(row.severity)}",
-            f"امتیاز: {float(row.score):.1f} از ۱۰۰",
-        ],
-    )
-    result = await _deliver(
-        session,
-        settings,
-        dedupe_key=f"anomaly:{row.id}",
-        message_type="MARKET_ANOMALY",
-        text=text,
-        payload={"anomaly_id": row.id, "symbol": contract.symbol, "type": row.anomaly_type},
-        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
-    )
-    if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
-        row.notified_at = datetime.now(tz=UTC)
-    return result
-
-
 def _is_sniper(signal: ShortTermSignal) -> bool:
     return (signal.context or {}).get("engine") == "sniper"
 
@@ -617,51 +574,6 @@ def _short_term_text(
             " زمان صدور، زمان بسته‌شدن کندل مبنای سیگناله."
         )
     return text
-
-
-async def notify_market_condition(
-    session: AsyncSession, settings: Settings, condition_id: int
-) -> dict[str, Any]:
-    row = await session.get(MarketCondition, condition_id)
-    if row is None:
-        return {"status": "NOT_FOUND"}
-    categories = await get_notification_settings(session, settings)
-    category = categories["MARKET_ANOMALIES"]
-    if not category.enabled:
-        return {"status": "DISABLED", "category": "MARKET_ANOMALIES"}
-    if float(row.score) < float(category.min_score):
-        return {"status": "FILTERED", "reason": "score"}
-    text = market_message(
-        "📊 اوضاع بازار",
-        [
-            f"شرط بازار: {technical_name_fa(row.condition_type)}",
-            f"شدت: {technical_name_fa(row.severity)}",
-            f"امتیاز: {float(row.score):.1f} از ۱۰۰",
-        ],
-    )
-    result = await _deliver(
-        session,
-        settings,
-        dedupe_key=f"market-condition:{row.id}",
-        message_type="MARKET_CONDITION",
-        text=text,
-        payload={
-            "condition_id": row.id,
-            "type": row.condition_type,
-            "score": float(row.score),
-        },
-        chat_ids=list(category.chat_ids or settings.telegram_chat_ids),
-    )
-    if any(item.get("status") == "SENT" for item in result.get("deliveries", [])):
-        row.notified_at = datetime.now(tz=UTC)
-        await session.flush()
-    return result
-
-
-async def dispatch_market_conditions(
-    session: AsyncSession, settings: Settings, condition_ids: list[int]
-) -> list[dict[str, Any]]:
-    return [await notify_market_condition(session, settings, item) for item in condition_ids]
 
 
 async def _existing_signal_deliveries(
@@ -1589,22 +1501,12 @@ async def dispatch_atl_alerts(
     return [await notify_atl_alert(session, settings, alert_id) for alert_id in alert_ids]
 
 
-async def dispatch_anomalies(
-    session: AsyncSession, settings: Settings, anomaly_ids: list[int]
-) -> list[dict[str, Any]]:
-    return [await notify_anomaly(session, settings, anomaly_id) for anomaly_id in anomaly_ids]
-
-
 __all__ = [
     "CATEGORIES",
-    "dispatch_anomalies",
     "dispatch_atl_alerts",
-    "dispatch_market_conditions",
     "get_notification_settings",
     "notification_dict",
-    "notify_anomaly",
     "notify_atl_alert",
-    "notify_market_condition",
     "notify_short_term_signal",
     "notify_short_term_transition",
     "notify_signal",

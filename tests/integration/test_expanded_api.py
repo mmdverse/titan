@@ -2,7 +2,7 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_short_term_and_market_overview_endpoints(api_client) -> None:
+async def test_short_term_endpoints(api_client) -> None:
     response = await api_client.get("/api/v1/short-term/settings")
     assert response.status_code == 200
     body = response.json()
@@ -25,17 +25,6 @@ async def test_short_term_and_market_overview_endpoints(api_client) -> None:
     assert response.status_code == 200
     assert response.json()["independent_engine"] is True
 
-    response = await api_client.get("/api/v1/market/overview")
-    assert response.status_code == 200
-    assert response.json()["status"] == "NO_DATA"
-
-    response = await api_client.get("/api/v1/market/conditions")
-    assert response.status_code == 200
-    assert response.json()["items"] == []
-
-    response = await api_client.get("/api/v1/market/overview/history")
-    assert response.status_code == 200
-    assert response.json()["items"] == []
 
 
 @pytest.mark.asyncio

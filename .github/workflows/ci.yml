@@ -32,8 +32,5 @@ jobs:
       - name: Lint (ruff)
         run: ruff check src tests
 
-      - name: Format check (ruff)
-        run: ruff format --check src/titan/modules/notifications/daily_report.py tests/unit/test_daily_report.py
-
       - name: Test (pytest)
         run: pytest -q

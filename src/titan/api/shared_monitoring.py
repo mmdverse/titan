@@ -1,6 +1,6 @@
 """Shared market monitoring and notification settings."""
 
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from titan.api.deps import get_database, get_settings, get_toobit
 from titan.core.config import Settings
-from titan.db.models import Contract, MarketAnomaly, MarketTicker
+from titan.db.models import Contract, MarketTicker
 from titan.db.session import Database
 from titan.exchange.toobit.client import ToobitPublicClient
 from titan.modules.notifications.telegram import CATEGORIES, get_notification_settings, notification_dict
@@ -149,14 +149,6 @@ async def monitor_summary(database: Database = Depends(get_database)) -> dict[st
             .select_from(Contract)
             .where(Contract.is_active.is_(True), Contract.is_crypto.is_(False))
         )
-        recent_anomalies = await session.scalar(
-            select(func.count())
-            .select_from(MarketAnomaly)
-            .where(
-                MarketAnomaly.observed_at
-                >= datetime.now(tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-            )
-        )
         core = await session.scalar(
             select(func.count())
             .select_from(Contract)
@@ -166,44 +158,7 @@ async def monitor_summary(database: Database = Depends(get_database)) -> dict[st
         "crypto_contracts_monitored": crypto or 0,
         "active_non_crypto_excluded": non_crypto or 0,
         "deep_trading_core": min(core or 0, 50),
-        "anomalies_today": recent_anomalies or 0,
         "note": "Market monitoring is independent of the deep-trading Core universe.",
-    }
-
-
-@router.get("/market/anomalies")
-async def market_anomalies(
-    symbol: str | None = None,
-    anomaly_type: str | None = None,
-    limit: int = Query(100, ge=1, le=500),
-    database: Database = Depends(get_database),
-) -> dict[str, Any]:
-    conditions = []
-    if anomaly_type:
-        conditions.append(MarketAnomaly.anomaly_type == anomaly_type)
-    async with database.session() as session:
-        query = select(MarketAnomaly, Contract).join(Contract)
-        if symbol:
-            conditions.append(Contract.symbol == symbol.upper())
-        rows = (
-            await session.execute(
-                query.where(*conditions).order_by(MarketAnomaly.observed_at.desc()).limit(limit)
-            )
-        ).all()
-    return {
-        "items": [
-            {
-                "id": row.id,
-                "symbol": contract.symbol,
-                "anomaly_type": row.anomaly_type,
-                "severity": row.severity,
-                "score": _json(row.score),
-                "observed_at": _json(row.observed_at),
-                "details": row.details,
-                "notified_at": _json(row.notified_at),
-            }
-            for row, contract in rows
-        ]
     }
 
 

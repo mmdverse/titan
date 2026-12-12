@@ -13,7 +13,7 @@ Every cutoff is strictly above the maximum lookback verified across ``src/``:
 - ``4h``: 270d floor AND >= 2,200 closed bars (= 366.7d) >> 250d (1,500-bar) feature lookback.
 - ``1d``/``1w`` and ``atl_historical_candles`` and ``funding_history``: never pruned.
 - ``market_tickers``: every reader is latest-only; 24h retention (was unbounded in practice).
-- ``open_interest_history``: 7d >> 2d scoring lookback (anomalies use latest 2 points).
+- ``open_interest_history``: 7d >> 2d scoring lookback (scoring uses latest 2 points).
 - Trade/signal/lifecycle/selection audit records are never pruned here.
 """
 
@@ -33,10 +33,7 @@ from titan.db.models import (
     DataQualityReport,
     HunterTickStat,
     JobRun,
-    MarketAnomaly,
     MarketCandle,
-    MarketCondition,
-    MarketOverviewSnapshot,
     MarketRegime,
     MarketTicker,
     OpenInterestHistory,
@@ -85,9 +82,6 @@ class RetentionPolicy:
     api_health_retention_days: int = 7
     system_events_retention_days: int = 14
     system_events_error_retention_days: int = 30
-    overview_snapshots_retention_days: int = 7
-    market_conditions_retention_days: int = 14
-    market_anomalies_retention_days: int = 14
     portfolio_risk_retention_days: int = 30
     telegram_terminal_retention_days: int = 30
     st_subscription_terminal_retention_days: int = 14
@@ -411,24 +405,6 @@ async def apply_retention(
                 & (SystemEvent.observed_at >= now - timedelta(days=base.system_events_error_retention_days))
             ),
             now - timedelta(days=base.system_events_retention_days),
-        ),
-        (
-            "overview_snapshots",
-            MarketOverviewSnapshot,
-            MarketOverviewSnapshot.observed_at < now - timedelta(days=base.overview_snapshots_retention_days),
-            now - timedelta(days=base.overview_snapshots_retention_days),
-        ),
-        (
-            "market_conditions",
-            MarketCondition,
-            MarketCondition.observed_at < now - timedelta(days=base.market_conditions_retention_days),
-            now - timedelta(days=base.market_conditions_retention_days),
-        ),
-        (
-            "market_anomalies",
-            MarketAnomaly,
-            MarketAnomaly.observed_at < now - timedelta(days=base.market_anomalies_retention_days),
-            now - timedelta(days=base.market_anomalies_retention_days),
         ),
         (
             "portfolio_risk",

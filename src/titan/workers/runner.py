@@ -13,17 +13,13 @@ from titan.workers.jobs import (
     capture_snapshot,
     discover_universe,
     retry_telegram_notifications,
-    run_anomaly_monitor,
     run_atl_monitor,
     run_core_intelligence,
-    run_daily_results_report,
     run_day_hunt_signals,
     run_fast_short_term_lifecycle,
     run_hunter_data_flush,
     run_hunter_premove_scan,
     run_hunter_trigger_status,
-    run_market_anomaly_digest,
-    run_market_overview,
     run_paper_trading,
     run_premove_c1_shadow,
     run_short_term_outcomes,
@@ -141,34 +137,6 @@ class TitanWorker:
             default_seconds=60,
         )
         self._add(
-            "market-anomalies",
-            lambda: run_anomaly_monitor(self.database, self.settings),
-            self.settings.market_anomaly_interval_seconds,
-            300,
-            cron_second="30",
-            default_seconds=60,
-        )
-        self._add(
-            "market-anomalies-digest",
-            lambda: run_market_anomaly_digest(self.database, self.settings),
-            86400,
-            900,
-            cron_minute="0",
-            cron_hour="5",
-            cron_second="30",
-            default_seconds=86400,
-        )
-        self._add(
-            "daily-results-report",
-            lambda: run_daily_results_report(self.database, self.settings),
-            86400,
-            900,
-            cron_minute="30",
-            cron_hour="4",
-            cron_second="0",
-            default_seconds=86400,
-        )
-        self._add(
             "premove-c1-shadow",
             lambda: run_premove_c1_shadow(self.database, self.settings),
             86400,
@@ -200,15 +168,6 @@ class TitanWorker:
             300,
             60,
             cron_second="36",
-            default_seconds=300,
-        )
-        self._add(
-            "market-overview",
-            lambda: run_market_overview(self.database, self.settings),
-            self.settings.market_overview_interval_seconds,
-            max(300, self.settings.market_overview_interval_seconds * 2),
-            cron_minute="2-59/5",
-            cron_second="32",
             default_seconds=300,
         )
         self._add(
@@ -310,7 +269,6 @@ class TitanWorker:
                 "shared-market-data",
                 lambda: sync_shared_market_data(self.database, self.client, self.settings),
             ),
-            ("market-overview", lambda: run_market_overview(self.database, self.settings)),
         )
         for name, function in steps:
             try:

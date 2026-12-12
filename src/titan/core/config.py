@@ -57,7 +57,6 @@ class Settings(BaseSettings):
     floor_scan_interval_seconds: int = Field(default=60, ge=30)
     floor_scan_batch_size: int = Field(default=100, ge=1, le=514)
     floor_history_bars: int = Field(default=600, ge=100, le=5000)
-    market_anomaly_interval_seconds: int = Field(default=60, ge=30)
     floor_evaluation_interval_seconds: int = Field(default=21_600, ge=3600)
     short_term_scan_interval_seconds: int = Field(default=120, ge=30)
     short_term_max_contracts: int = Field(default=100, ge=1, le=514)
@@ -101,7 +100,6 @@ class Settings(BaseSettings):
     short_term_interactive_gate_enabled: bool = True
     short_term_decision_timeout_minutes: int = Field(default=15, ge=1, le=120)
     short_term_entry_slippage_tolerance_bps: int = Field(default=50, ge=0, le=500)
-    market_overview_interval_seconds: int = Field(default=300, ge=60)
 
     # Risk limits are deliberately conservative and cannot enable live order routing.
     risk_per_trade: float = Field(default=0.005, gt=0, le=0.02)

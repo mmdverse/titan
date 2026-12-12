@@ -753,23 +753,6 @@ class NotificationSetting(Base, TimestampMixin):
     chat_ids: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
 
 
-class MarketAnomaly(Base):
-    __tablename__ = "market_anomalies"
-    __table_args__ = (
-        UniqueConstraint("dedupe_key", name="uq_market_anomaly_dedupe"),
-        Index("ix_anomaly_type_time", "anomaly_type", "observed_at"),
-    )
-    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    contract_id: Mapped[int] = mapped_column(ForeignKey("contracts.id"), nullable=False, index=True)
-    anomaly_type: Mapped[str] = mapped_column(String(40), nullable=False)
-    severity: Mapped[str] = mapped_column(String(20), nullable=False)
-    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
-    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
-    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
 class FloorEvaluationRun(Base):
     __tablename__ = "floor_evaluation_runs"
     id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
@@ -859,41 +842,6 @@ class DayHuntSettings(Base, TimestampMixin):
     min_quote_volume_24h: Mapped[Decimal] = mapped_column(Price, default=1_000_000, nullable=False)
     cooldown_minutes: Mapped[int] = mapped_column(Integer, default=1440, nullable=False)
     max_signals_per_scan: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
-
-
-class MarketOverviewSnapshot(Base):
-    __tablename__ = "market_overview_snapshots"
-    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
-    contracts_observed: Mapped[int] = mapped_column(Integer, nullable=False)
-    advancers: Mapped[int] = mapped_column(Integer, nullable=False)
-    decliners: Mapped[int] = mapped_column(Integer, nullable=False)
-    unchanged: Mapped[int] = mapped_column(Integer, nullable=False)
-    median_change_percent: Mapped[Decimal | None] = mapped_column(Price)
-    average_change_percent: Mapped[Decimal | None] = mapped_column(Price)
-    total_quote_volume_24h: Mapped[Decimal | None] = mapped_column(Price)
-    btc_change_percent: Mapped[Decimal | None] = mapped_column(Price)
-    eth_change_percent: Mapped[Decimal | None] = mapped_column(Price)
-    stale_tickers: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    strongest: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
-    weakest: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
-    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
-
-
-class MarketCondition(Base):
-    __tablename__ = "market_conditions"
-    __table_args__ = (
-        UniqueConstraint("dedupe_key", name="uq_market_condition_dedupe"),
-        Index("ix_market_condition_type_time", "condition_type", "observed_at"),
-    )
-    id: Mapped[int] = mapped_column(BigIntId, primary_key=True, autoincrement=True)
-    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
-    condition_type: Mapped[str] = mapped_column(String(50), nullable=False)
-    severity: Mapped[str] = mapped_column(String(20), nullable=False)
-    score: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
-    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    details: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)
-    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ShortTermSelectionWindow(Base):

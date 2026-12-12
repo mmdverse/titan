@@ -23,7 +23,7 @@
 | **Trading / Order routing** | **خاموش** | خیر | نیازمند تأیید صریح مالک |
 
 جدول `notification_settings` دسته‌های اعلان را نگه می‌دارد:
-`TRADE_SIGNALS`، `MARKET_ANOMALIES`، `ATL_ALERTS`، `DAILY_REPORT`.
+`TRADE_SIGNALS`، `ATL_ALERTS`. (دسته‌های گزارش روزانه و ناهنجاری بازار در ۱۲ دسامبر حذف شدند.)
 
 ---
 
@@ -67,7 +67,7 @@
 - **🏹 موتور شکار روز** — روشن/خاموش موتور Day Hunt. **روشن کردن آن بدون تأیید مالک مجاز نیست.**
 - **➕ افزودن کاربر** — افزودن گیرنده.
 
-دستور معادل برای اعلان‌ها: `/notify trade on|off`، `/notify market on|off`، `/notify report on|off`.
+دستور معادل برای اعلان‌ها: `/notify trade on|off`.
 
 ---
 
@@ -117,8 +117,7 @@
 
 - `hunter-trigger-status` هر ۵ دقیقه؛ `hunter-premove-scan` و `hunter-data-flush` هر دقیقه.
 - `short-term-outcomes` هر ۱۰ ثانیه؛ `short-term-live-lifecycle` هر ۱۵ ثانیه.
-- `market-anomalies` هر دقیقه (تله‌متری)؛ `market-anomalies-digest` ۰۵:۰۰ UTC.
-- **`daily-results-report` ۰۴:۳۰ UTC** (گزارش روزانه).
+- (حذف‌شده در ۱۲ دسامبر: گزارش روزانه، خلاصهٔ ناهنجاری‌ها، تشخیص ناهنجاری و اعلان شرط بازار.)
 - `premove-c1-shadow` ۰۰:۴۰ UTC؛ `retention` و `funding-sync` دوره‌ای.
 
 ---

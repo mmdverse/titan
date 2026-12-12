@@ -16,8 +16,6 @@ from titan.modules.notifications import telegram
         ("TRADE_SIGNALS", "PAPER_TRADE"),
         ("FLOOR_ALERTS", "FLOOR_ALERT"),
         ("ATL_ALERTS", "ATL_ALERT"),
-        ("MARKET_ANOMALIES", "MARKET_ANOMALY"),
-        ("MARKET_ANOMALIES", "MARKET_CONDITION"),
     ],
 )
 async def test_retry_does_not_send_when_its_category_is_disabled(
@@ -117,7 +115,7 @@ async def test_missing_reply_is_retained_without_retry_and_other_failures_still_
                 error="Telegram HTTP 400: reply_not_found",
             ))
         session.add(TelegramDelivery(
-            dedupe_key="transient:123", chat_id="123", message_type="MARKET_CONDITION",
+            dedupe_key="transient:123", chat_id="123", message_type="SIGNAL",
             payload={"_text": "test", "reply_to_message_id": 7}, status="FAILED", attempts=1,
             error="temporary network error",
         ))

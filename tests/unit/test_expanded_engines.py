@@ -9,16 +9,11 @@ from sqlalchemy import select
 from titan.db.models import (
     Contract,
     Exchange,
-    MarketAnomaly,
     MarketCandle,
-    MarketCondition,
-    MarketOverviewSnapshot,
     MarketTicker,
 )
 from titan.exchange.toobit.schemas import Candle
 from titan.modules.market_data.collector import derive_candles
-from titan.modules.monitoring.anomalies import detect_market_anomalies
-from titan.modules.monitoring.overview import capture_market_overview
 from titan.modules.short_term.service import (
     get_short_term_settings,
     scan_contract_short_term,
@@ -53,8 +48,6 @@ def _trend_frame(rows: int = 300, *, direction: str = "UP") -> pd.DataFrame:
         {"open": open_, "high": high, "low": low, "close": close, "volume": volume},
         index=index,
     )
-
-
 
 
 def test_derivation_requires_every_component_bar() -> None:
@@ -254,80 +247,6 @@ async def test_short_term_service_persists_and_manages_lifecycle(database) -> No
 
 
 @pytest.mark.asyncio
-async def test_anomaly_detection_does_not_require_a_ticker(database) -> None:
-    now = datetime.now(tz=UTC).replace(second=0, microsecond=0)
-    async with database.session() as session:
-        contract = await _contract(session, symbol="NO-TICKER-SWAP-USDT")
-        for position in range(25):
-            opened = now - timedelta(minutes=25 - position)
-            price = Decimal("10") + Decimal(position) / Decimal("100")
-            session.add(
-                MarketCandle(
-                    contract_id=contract.id,
-                    timeframe="1m",
-                    open_time=opened,
-                    close_time=opened + timedelta(minutes=1),
-                    open=price,
-                    high=price + Decimal("0.1"),
-                    low=price - Decimal("0.1"),
-                    close=price,
-                    volume=Decimal("1000") if position == 24 else Decimal("100"),
-                    is_closed=True,
-                    quality_flags=[],
-                    source="test",
-                )
-            )
-        await session.commit()
-        result = await detect_market_anomalies(database, now=now)
-        assert result["anomalies"] >= 1
-        assert result["by_type"].get("VOLUME_SPIKE", 0) >= 1
-        anomaly = await session.scalar(select(MarketAnomaly))
-        assert anomaly is not None
-
-
-@pytest.mark.asyncio
-async def test_market_overview_is_market_wide_and_excludes_non_crypto(database) -> None:
-    now = datetime.now(tz=UTC)
-    async with database.session() as session:
-        for index in range(10):
-            contract = await _contract(session, symbol=f"COIN{index}-SWAP-USDT")
-            session.add(
-                MarketTicker(
-                    contract_id=contract.id,
-                    observed_at=now,
-                    last_price=Decimal("10"),
-                    price_change_percent=Decimal("-5"),
-                    quote_volume_24h=Decimal("1000000"),
-                    is_stale=False,
-                    quality_flags=[],
-                )
-            )
-        metal = await _contract(session, symbol="XAU-SWAP-USDT", is_crypto=False)
-        session.add(
-            MarketTicker(
-                contract_id=metal.id,
-                observed_at=now,
-                last_price=Decimal("2000"),
-                price_change_percent=Decimal("-99"),
-                quote_volume_24h=Decimal("999999999"),
-                is_stale=False,
-                quality_flags=[],
-            )
-        )
-        await session.commit()
-        result = await capture_market_overview(database, now=now)
-        assert result["contracts_observed"] == 10
-        assert result["decliners"] == 10
-        assert result["condition_ids"]
-        overview = await session.scalar(select(MarketOverviewSnapshot))
-        assert overview is not None
-        assert overview.contracts_observed == 10
-        condition_types = set((await session.scalars(select(MarketCondition.condition_type))).all())
-        assert "MARKET_BROAD_DECLINE" in condition_types
-        assert "MARKET_HIGH_VOLATILITY" in condition_types
-
-
-@pytest.mark.asyncio
 async def test_short_term_same_bar_dedupe_and_zero_cooldown(database) -> None:
     from titan.modules.short_term.service import SetupCandidate, _cooldown_active, _persist_candidate
 
@@ -414,68 +333,6 @@ async def test_short_term_gap_through_entry_does_not_count_as_fill(database) -> 
         assert row.status == "NEW"
 
 
-@pytest.mark.asyncio
-async def test_anomaly_detection_ignores_old_candles_inside_query_window(database) -> None:
-    now = datetime.now(tz=UTC).replace(second=0, microsecond=0)
-    async with database.session() as session:
-        contract = await _contract(session, symbol="OLD-CANDLES-SWAP-USDT")
-        for position in range(25):
-            opened = now - timedelta(minutes=34 - position)
-            session.add(
-                MarketCandle(
-                    contract_id=contract.id,
-                    timeframe="1m",
-                    open_time=opened,
-                    close_time=opened + timedelta(minutes=1),
-                    open=Decimal("10"),
-                    high=Decimal("10.1"),
-                    low=Decimal("9.9"),
-                    close=Decimal("10"),
-                    volume=Decimal("1000") if position == 24 else Decimal("100"),
-                    is_closed=True,
-                    quality_flags=[],
-                    source="test",
-                )
-            )
-        await session.commit()
-        result = await detect_market_anomalies(database, now=now)
-        assert result["anomalies"] == 0
-
-
-@pytest.mark.asyncio
-async def test_market_overview_excludes_stale_and_old_tickers(database) -> None:
-    now = datetime.now(tz=UTC)
-    async with database.session() as session:
-        for index in range(3):
-            contract = await _contract(session, symbol=f"FRESH{index}-SWAP-USDT")
-            session.add(
-                MarketTicker(
-                    contract_id=contract.id,
-                    observed_at=now,
-                    last_price=Decimal("10"),
-                    price_change_percent=Decimal("1"),
-                    quote_volume_24h=Decimal("1000"),
-                    is_stale=False,
-                    quality_flags=[],
-                )
-            )
-        stale = await _contract(session, symbol="STALE-SWAP-USDT")
-        session.add(
-            MarketTicker(
-                contract_id=stale.id,
-                observed_at=now - timedelta(minutes=10),
-                last_price=Decimal("10"),
-                price_change_percent=Decimal("-50"),
-                quote_volume_24h=Decimal("1000"),
-                is_stale=False,
-                quality_flags=[],
-            )
-        )
-        await session.commit()
-        result = await capture_market_overview(database, now=now)
-        assert result["contracts_observed"] == 3
-        assert result["stale_tickers"] == 1
-        assert result["advancers"] == 3
 
 
 @pytest.mark.asyncio

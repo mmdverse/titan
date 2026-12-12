@@ -24,8 +24,6 @@ from titan.workers.jobs import (
     apply_retention,
     capture_snapshot,
     discover_universe,
-    run_anomaly_monitor,
-    run_market_overview,
     run_short_term_signals,
     score_assets,
     sync_core_candles,
@@ -323,22 +321,6 @@ async def command_short_term_scan(settings: Settings, *, timeframes: list[str] |
         await database.dispose()
 
 
-async def command_market_overview(settings: Settings) -> dict[str, Any]:
-    database = Database(settings)
-    try:
-        return await run_market_overview(database, settings)
-    finally:
-        await database.dispose()
-
-
-async def command_anomaly_scan(settings: Settings) -> dict[str, Any]:
-    database = Database(settings)
-    try:
-        return await run_anomaly_monitor(database, settings)
-    finally:
-        await database.dispose()
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="titan", description="TITAN signal-only market intelligence")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -390,8 +372,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     short_term = sub.add_parser("short-term-scan", help="Generate independent short-term futures scenarios")
     short_term.add_argument("--timeframes", default="")
-    sub.add_parser("anomaly-scan", help="Detect abnormal crypto-market conditions")
-    sub.add_parser("market-overview", help="Capture market breadth and market-wide conditions")
     sub.add_parser("retention", help="Apply configured market-data retention")
     sub.add_parser("worker", help="Run the scheduled worker")
     sub.add_parser("bot", help="Run only the Telegram control plane (long polling)")
@@ -564,10 +544,6 @@ def main() -> None:
                 timeframes=[item.strip() for item in args.timeframes.split(",") if item.strip()] or None,
             )
         )
-    elif args.command == "anomaly-scan":
-        result = asyncio.run(command_anomaly_scan(settings))
-    elif args.command == "market-overview":
-        result = asyncio.run(command_market_overview(settings))
     elif args.command == "retention":
         database = Database(settings)
         result = asyncio.run(apply_retention(database))
